@@ -9,6 +9,9 @@ Use vLLM 0.34.0, vLLM-Ascend at `7dcdb690` and the native MXFP4 expert
 checkpoint. Install the A5 operators and configure HCCL for the node before
 starting the services. See the [Mega connector guide](../../../../docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
 
+Keep `enable_force_eplb` off for accuracy tests. The [forced routing option](../../../../docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#configuration-contract)
+is for synthetic load experiments only.
+
 In both Bash terminals, set `MODEL_PATH` to the checkpoint directory and run:
 
 ```bash

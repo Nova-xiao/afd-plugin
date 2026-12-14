@@ -212,7 +212,7 @@ def test_both_ubatches_share_one_window_and_one_sequence_ring(connector_class):
             atten_recv=combine,
             split_sequence=lambda value: (value - 1) % 32 + 1,
         )
-        rank.lane = SimpleNamespace(buffer=0, sequence=32)
+        rank.lane = SimpleNamespace(buffer=0, sequence=32, force_eplb_ids=None)
         for stage in (0, 1):
             ctx = SimpleNamespace(
                 metadata=SimpleNamespace(stage_idx=stage, layer_idx=7)

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -188,6 +189,47 @@ def _send(connector, stage):
         topk_weights=torch.zeros(2, 1),
     )
     return context
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_mega_send_routes_small_batches_by_ffn_rank(monkeypatch, enabled):
+    # Eight experts on four contiguous FFN ranks. One native cycle is
+    # [0, 2, 4, 6, 1, 3, 5, 7]. Attention rank 1 starts at (rows * 2 + 1) % 8.
+    def table(**kwargs):
+        return torch.tensor([0, 2, 4, 6, 1, 3, 5, 7] * 2, dtype=torch.int32)
+
+    config = SimpleNamespace(enable_force_eplb=enabled)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_config",
+        SimpleNamespace(get_ascend_config=lambda: config),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.fused_moe.force_eplb",
+        SimpleNamespace(_build_round_robin_topk=table),
+    )
+    monkeypatch.setattr(connector_module, "dbo_enabled", lambda: False)
+    connector = _attention_connector()
+    connector.role_rank = 1
+    connector.model_spec = SimpleNamespace(num_experts=8)
+    connector.lane.buffer = SimpleNamespace(
+        layout=SimpleNamespace(experts=8, top_k=2, capacity=4, moe_ranks=4),
+        context=torch.empty(0),
+    )
+    connector.lane.prepare_force_eplb()
+    connector.ops.atten_send = lambda h, ids, w, *a, **kw: (ids, w)
+    connector.ops.atten_recv = lambda ticket, buffer: ticket
+    for stage, expected in enumerate(([[6, 1]], [[7, 0], [2, 4], [6, 1]])):
+        ctx = SimpleNamespace(metadata=SimpleNamespace(stage_idx=stage, layer_idx=0))
+        ids = torch.tensor([[0, 1]] * len(expected), dtype=torch.int32)
+        weights = torch.tensor([[0.25, 0.75]] * len(expected))
+        connector.send_attn_output(
+            torch.zeros(len(expected), 4), ctx, topk_ids=ids, topk_weights=weights
+        )
+        sent_ids, sent_weights = connector.recv_ffn_output(ubatch_idx=stage)
+        assert sent_ids.tolist() == (expected if enabled else ids.tolist())
+        torch.testing.assert_close(sent_weights, weights)
 
 
 def test_both_ubatches_share_one_window_and_one_sequence_ring(monkeypatch):

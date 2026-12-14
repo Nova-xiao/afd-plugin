@@ -72,6 +72,26 @@ class MegaLane:
     sequence: int = 0
     stream: Stream | None = None
     completions: deque[Event] = field(default_factory=deque)
+    force_eplb_ids: torch.Tensor | None = None
+
+    def prepare_force_eplb(self) -> None:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if not get_ascend_config().enable_force_eplb:
+            return
+        from vllm_ascend.ops.fused_moe.force_eplb import _build_round_robin_topk
+
+        layout = self.buffer.layout
+        # One extra expert cycle covers every source offset for all batch sizes.
+        self.force_eplb_ids = _build_round_robin_topk(
+            num_tokens=layout.capacity + cdiv(layout.experts, layout.top_k),
+            top_k=layout.top_k,
+            num_logical_experts=layout.experts,
+            ep_size=layout.moe_ranks,
+            ep_rank=0,
+            dtype=torch.int32,
+            device=self.buffer.context.device,
+        ).flatten()
 
 
 def validate_mega_config(
@@ -325,6 +345,8 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                 )
             lane = MegaLane(group, buffer)
             self.lane = lane
+            if attention:
+                lane.prepare_force_eplb()
             self.num_ubatches = 1 + int(use_ubatching)
             self.ubatch_tickets = [None] * self.num_ubatches
             self.ubatch_outputs = [None] * self.num_ubatches
@@ -364,9 +386,14 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             members = self.dp_members(dp)
             layer_slot = self.layer_slots[context.metadata.layer_idx]
             sequence = self.ops.split_sequence(lane.sequence + 1)
+            ids = kwargs["topk_ids"]
+            if lane.force_eplb_ids is not None:
+                # Match Ascend's expanded_offset using the sending Attention rank.
+                start = (ids.numel() + 1) * self.role_rank % self.model_spec.num_experts
+                ids = lane.force_eplb_ids.narrow(0, start, ids.numel()).view_as(ids)
             ticket = self.ops.atten_send(
                 hidden_states.contiguous(),
-                kwargs["topk_ids"].int().contiguous(),
+                ids.int().contiguous(),
                 kwargs["topk_weights"].float().contiguous(),
                 lane.buffer,
                 members,

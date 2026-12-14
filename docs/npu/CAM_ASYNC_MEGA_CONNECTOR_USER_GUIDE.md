@@ -44,6 +44,11 @@ Pass settings through `--additional-config` under `afd` (see the
 - `connector_extra_config.attn_ranks_per_dp` (optional `int`): the number of Attention ranks
   in one DP replica (TP for V4, prefill CP for V4.1 with TP1).
 
+For synthetic load tests only, `enable_force_eplb` in `--additional-config`
+alongside `afd` enables round-robin IDs over the static FFN ranks. Attention
+keeps the weights and uses the same IDs for send and receive. Leave it off
+for real routing and accuracy tests. Dynamic expert placement remains unsupported.
+
 Required vLLM / Ascend settings:
 
 - `VLLM_USE_V2_MODEL_RUNNER=1` and `--enforce-eager` on both roles (no graphs,

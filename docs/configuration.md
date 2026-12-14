@@ -69,6 +69,10 @@ Each guide owns its extra fields, topology rules and launch examples:
   Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
   `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.
 
+For Async Mega load experiments, set Ascend's top-level `enable_force_eplb`
+to `true` on Attention. This replaces the model's expert IDs and invalidates
+accuracy measurements. See the [routing details](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#configuration-contract).
+
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.
 
