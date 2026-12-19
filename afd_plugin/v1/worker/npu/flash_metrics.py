@@ -9,6 +9,8 @@ from statistics import median
 
 GIB = 1 << 30
 PROMPT = 4096
+# Flash 1017 C1 needs 2048 candidate blocks of 8 tokens even for 4K prompts.
+MAX_MODEL_LEN = 16384
 A_RANKS = 4
 TOTAL_CARDS = 8
 MIN_STEPS = 100

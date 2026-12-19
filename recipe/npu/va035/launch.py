@@ -18,6 +18,7 @@ from pathlib import Path
 from afd_plugin.v1.worker.npu.flash_metrics import (
     A_RANKS,
     GIB,
+    MAX_MODEL_LEN,
     MIN_STEPS,
     TOTAL_CARDS,
     check_forced_load,
@@ -118,6 +119,13 @@ def preflight(native):
         config == "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
         "Wrong Flash config",
     )
+    model = read(MODEL / "config.json")
+    text = model.get("text_config", model)
+    candidates = int(text["candidate_topk_blocks"]) * int(text["candidate_block_size"])
+    check(
+        int(text["index_topk"]) <= candidates <= MAX_MODEL_LEN,
+        f"DeepSelect requires C1 candidate tokens {candidates} <= {MAX_MODEL_LEN}",
+    )
     check(
         digest(MODEL / "tokenizer.json")
         == "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
@@ -147,6 +155,8 @@ def preflight(native):
         manifest=manifest,
         model=str(MODEL.resolve()),
         config=config,
+        max_model_len=MAX_MODEL_LEN,
+        chunked_prefill=True,
         index=digest(index),
         tokenizer=digest(MODEL / "tokenizer.json"),
         template=digest(MODEL / "tokenizer_config.json"),
@@ -164,6 +174,7 @@ def preflight(native):
     check(all("950" in name for name in signature["hw"]), "Expected A5")
     save(RUN / "preflight.json", signature)
     print("CHECK_OK", len(files), "shards", signature["hw"][0], MODEL)
+    print("C1 candidate_tokens", candidates, "max_model_len", MAX_MODEL_LEN)
 
 
 def supervise(mode, native):
@@ -265,6 +276,11 @@ def summary(mode, native, signature):
     common = {k: v for k, v in attrs.items() if k not in {"source", "shape", "role"}}
     identity = hashlib.sha256(json.dumps(common, sort_keys=True).encode()).hexdigest()
     results = dict(mode=mode, run=str(RUN), signature=signature, compare_key=identity)
+    if mode != "smoke":
+        results["first_generate_min_calls"] = {
+            op: min(report["path"].get(op, 0) for report in reports)
+            for op in ("prefill", "packed_qkv", "packed_c2", "mqa", "topk")
+        }
     if not native:
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check(len({f["submissions"] for f in ffn}) == 1, "F post counts disagree")

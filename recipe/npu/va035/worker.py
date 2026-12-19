@@ -18,6 +18,8 @@ from roles import RANK, ROOT, RUN, memory, save, standalone
 
 from afd_plugin.v1.worker.npu.flash_metrics import (
     A_RANKS,
+    LAYERS,
+    MAX_MODEL_LEN,
     PROMPT,
     TOTAL_CARDS,
     verify_stages,
@@ -240,12 +242,14 @@ def options(native, force):
             step_interval=1000000,
             communicator="torch_gloo",
         ),
-        max_model_len=8192,
+        max_model_len=MAX_MODEL_LEN,
         max_num_batched_tokens=4096 if native else 8192,
         max_num_seqs=2 if native else 4,
         block_size=128,
         gpu_memory_utilization=0.92,
-        enable_chunked_prefill=native,
+        # Both token budgets are smaller than the C1 candidate span.
+        # The full batches still fit in a single scheduler step.
+        enable_chunked_prefill=True,
         enable_prefix_caching=False,
         enforce_eager=True,
         async_scheduling=True,
@@ -408,6 +412,8 @@ def observe_path(stack):
         def count(*args, **kwargs):
             value = original(*args, **kwargs)
             stats[name] += 1
+            if name.endswith("_mqa_logits"):
+                stats["mqa"] += 1
             if name == "_project_prefill_qkv" and value is not None:
                 stats["packed_qkv"] += 1
             if name == "_can_project_c2" and value:
@@ -435,6 +441,7 @@ def run(mode):
     from vllm import LLM, SamplingParams
     from vllm.distributed.parallel_state import get_dp_group
     from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.utils import use_deepselect_indexer
 
     native = mode.startswith("native-")
     accuracy = mode.endswith("accuracy")
@@ -462,6 +469,7 @@ def run(mode):
         depth=core.batch_queue_size,
         slots=core.scheduler.max_num_active_reqs,
         budget=core.scheduler.max_num_scheduled_tokens,
+        max_model_len=cfg.model_config.max_model_len,
         async_scheduling=sc.async_scheduling,
         chunked=sc.enable_chunked_prefill,
         thresholds=[p.dbo_prefill_token_threshold, p.dbo_decode_token_threshold],
@@ -470,6 +478,7 @@ def run(mode):
         engram=cfg.engram_config.dp_shared_memory,
         backend=cfg.kernel_config.moe_backend,
         indexer=cfg.kernel_config.sparse_indexer_topk_backend,
+        deepselect_eligible=use_deepselect_indexer(cfg),
         attention=str(cfg.attention_config.backend),
         redundant=p.eplb_config.num_redundant_experts,
         runner=type(runner).__name__,
@@ -477,6 +486,10 @@ def run(mode):
         kv=cfg.cache_config.kv_cache_memory_bytes,
     )
     save(RUN / f"effective{RANK}.json", effective)
+    check(
+        effective["deepselect_eligible"],
+        f"VA rejected MQA + DeepSelect despite the requested backend: {effective}",
+    )
     check(
         p.data_parallel_size == width
         and p.data_parallel_rank == RANK == torch.npu.current_device()
@@ -488,7 +501,8 @@ def run(mode):
         and effective["engram"]
         and effective["budget"] == opts["max_num_batched_tokens"]
         and effective["slots"] == opts["max_num_seqs"]
-        and effective["chunked"] == native
+        and effective["max_model_len"] == MAX_MODEL_LEN
+        and effective["chunked"] == opts["enable_chunked_prefill"]
         and p.enable_eplb == native
         and effective["backend"] == "deep_gemm_mega_moe"
         and effective["indexer"] == "deep_select"
@@ -527,14 +541,25 @@ def run(mode):
                 conn.audit = FusionAudit()
         out = llm.generate(requests, sp, use_tqdm=False)
         report["path"] = dict(counts)
+        save(RUN / f"path{RANK}.json", report["path"])
+        # Each 4K forward visits eight index sources. The C1 producer
+        # additionally selects candidate blocks before selecting positions.
+        sources = len(cfg.model_config.hf_text_config.index_source_layer_ids)
         check(
-            counts["prefill"] >= batch * 40
-            and counts["topk"] >= 8 * batch
-            and counts["mega_mhc"] > 0
-            and (not conn or counts["bf16_mega_gate"] == batch * 40)
+            counts["mqa"] >= batch * sources
+            and counts["topk"] >= batch * (sources + 1),
+            f"Missing MQA + DeepSelect calls for {batch} x 4K: {counts}",
+        )
+        check(
+            counts["prefill"] >= batch * LAYERS
             and counts["packed_qkv"]
             and counts["packed_c2"],
-            f"Missing packed attention path {counts}",
+            f"Missing FlashMLA or packed QKV/C2 calls: {counts}",
+        )
+        check(counts["mega_mhc"] > 0, f"Missing MegaMHC: {counts}")
+        check(
+            not conn or counts["bf16_mega_gate"] == batch * LAYERS,
+            f"Unexpected AFD MegaGate calls: {counts}",
         )
         if conn:
             report["stages"].append(verify_stages(conn.trace, [PROMPT] * 2))

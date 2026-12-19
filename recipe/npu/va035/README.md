@@ -32,6 +32,14 @@ bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
 `bash afd_va035_offline.sh opp && bash afd_va035_offline.sh check`。这会复用当前 Python 版本的绑定并重新生成 OPP 工程。
 当绑定源码、共享接口或容器环境有变时，重新执行完整的 `build`。
 
+## 4K 请求与 DeepSelect
+
+Flash 1017 的 C1 索引候选覆盖 `2048 × 8 = 16384` 个 token。VA 9191355f 在
+`max_model_len` 小于该值时会禁用 MQA + DeepSelect，即使后端配置仍显示 `deep_select`。
+两组都设 `max_model_len=16384` 并开启 chunked prefill，以满足 vLLM 对上下文上限和调度预算的校验。
+原生每个 DP 的预算仍为 4096，AFD 每个 A 的预算为 8192。两条 4K 请求能在同一步调度，
+AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数。旧配置的原生结果和 KV 校准需重新生成。
+
 ## 建议顺序
 
 每次只运行一条。确认 8 卡空闲、宿主机有足够内存容纳约 190 GiB 的共享 Engram 表及其他进程，检查共享内存、memlock 和容器内存额度。构建及预检不执行模型。首次 JIT 可能较慢。每条命令均打印新的 `RUN_DIR`。
@@ -60,6 +68,7 @@ bash afd_va035_offline.sh profile
 
 ## 结果解释
 
+- `effective0.json` 中的 `deepselect_eligible` 记录 VA 的实际选择条件。每个 A 进程的 `path*.json` 保存首次 4K generate 的调用计数，`first_generate_min_calls` 取各项的跨进程最小值。每个 4K 微批应至少有 8 次 MQA 和 9 次 DeepSelect TopK，C1 生产层额外选一次候选块。异步排空可能引入额外调用。
 - VA035 的 A/F 联合通信域用 `get_hccl_comm_name(init_comm=True)` 初始化，省去单元素预热 AllReduce。MTE 数据仍通过 HCCL 注册的设备窗口传输。联合域的启动和退出同步使用同一个 TCPStore，正常推理循环不增加同步点。可在 `A.log` 搜索 `AFD_UNION_OK`，其中 `comm`、`mte`、`drain` 分别表示八个进程均已取得通信域、完成窗口初始化、完成设备排空。最终仍以启动器的 `PASS` 为准。
 - `effective0.json` 记录生效配置。VA 原生配置阶段不启用双微批，专用 Worker 在分配工作区之前启用，创建两个微批。A 先装载语言模型和共享专家，F 只加载 MXFP4 分片。F 就绪后 A 才能做早期试跑。
 - `A0.json` 至 `A3.json` 记录路径、微批行数、调度、NPU 耗时和墙钟完成时间。单条 4K 应拆成 2048+2048 行，尾部 0+128 行。两条 4K 应拆成 4096+4096 行，尾部 128+128 行。异步调度下对照 `probe.schedules` 中的在途请求和分配量。计时覆盖第一个微批进入语言模型至最后一个微批退出。每步不加跨 DP 屏障。
