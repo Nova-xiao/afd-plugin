@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")" && pwd -P)
 cd "$root"
 mode=${1:-check}
 case "$mode" in
-  build|check|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
+  build|opp|check|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
 if [[ ${2:-} != inside ]]; then
@@ -55,6 +55,14 @@ if [[ $mode == build ]]; then
         -DPYTHON_EXECUTABLE="$(command -v python3)" -DCMAKE_PREFIX_PATH="$pybind" \
         -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$root/afd_plugin" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
     cmake --build "$AFD_RUN/cmake" --target afd_plugin_mega_C -j "$MAX_JOBS"
+fi
+if [[ $mode == build || $mode == opp ]]; then
+    binding="$root/afd_plugin/_C_afd_async_mega$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
+    if [[ ! -s $binding ]]; then
+        echo "Missing $binding. Run bash afd_va035_offline.sh build first." >&2
+        exit 1
+    fi
+    echo "MEGA_BINDING=$binding"
     bash csrc/npu/build_aclnn.sh "$root" 950
     echo BUILD_OK
     exit

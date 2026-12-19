@@ -28,6 +28,10 @@ bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
 
 脚本在宿主机调用 `docker exec`。编译只在此 checkout 重建 AFD 自有 OPP 和 Mega 绑定，复用容器内的依赖。没有全局 pip 安装。已有构建产物若需留存，请使用独立 checkout。缺少 pybind11 时，可将`pybind11-2.13.6-py3-none-any.whl` 放在仓库上一层。脚本会核对哈希并离线安装到当次构建目录。沿用默认 HCCL 拓扑及自动端口，不需要额外定义 shell 函数。
 
+如果同一容器中已编好 `afd_plugin_mega_C`，仅自定义算子包构建失败，修复后可在原目录执行
+`bash afd_va035_offline.sh opp && bash afd_va035_offline.sh check`。这会复用当前 Python 版本的绑定并重新生成 OPP 工程。
+当绑定源码、共享接口或容器环境有变时，重新执行完整的 `build`。
+
 ## 建议顺序
 
 每次只运行一条。确认 8 卡空闲、宿主机有足够内存容纳约 190 GiB 的共享 Engram 表及其他进程，检查共享内存、memlock 和容器内存额度。构建及预检不执行模型。首次 JIT 可能较慢。每条命令均打印新的 `RUN_DIR`。

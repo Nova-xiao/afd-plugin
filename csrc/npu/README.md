@@ -204,7 +204,9 @@ MTE window and host compatibility. Build them against a CANN 9.2+
 installation that includes the ops-transformer source headers under
 `opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common`:
 Blaze, Tensor API (both `include` and `impl`), and the MC2/OpBase kernel
-headers in `op_kernel`. Host tiling also requires
+headers in `op_kernel`. CMake resolves `quantize_functions.h` in
+`moe/op_kernel` or `op_kernel` under the same common directory and passes
+that include path to OPC. Host tiling also requires
 `op_common/op_host/util/math_util.h` from the SDK `include` or `pkg_inc`
 directory. Set `ASCEND_CANN_PACKAGE_PATH` to that installation. CMake checks
 the required entry headers and reports missing components before OPC runs.

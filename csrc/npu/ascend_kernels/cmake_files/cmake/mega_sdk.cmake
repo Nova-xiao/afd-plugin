@@ -24,7 +24,7 @@ find_path(MEGA_TRANSFORMER_COMMON_DIR
     NO_DEFAULT_PATH)
 if(NOT MEGA_TRANSFORMER_COMMON_DIR)
     message(FATAL_ERROR
-        "Split Mega requires CANN 9.2 ops-transformer source headers. "
+        "Split Mega requires CANN 9.2+ ops-transformer source headers. "
         "Set ASCEND_CANN_PACKAGE_PATH or MEGA_TRANSFORMER_COMMON_DIR "
         "to the installed ascendc/common directory.")
 endif()
@@ -33,8 +33,7 @@ endif()
 # Do not silently mix the removed vendored headers with a different SDK copy.
 foreach(header
     op_kernel/mc2_moe_context.h op_kernel/mc2_kernel_utils.h
-    op_kernel/quantize_functions.h op_kernel/mc2_exception_dump.h
-    op_kernel/math_util.h
+    op_kernel/mc2_exception_dump.h op_kernel/math_util.h
     blaze/gemm/block/block_mmad_qbmm_mx.h blaze/gemm/utils/layout_struct.h
     blaze/gemm/tile/copy_weight_ub_to_l1.h blaze/gemm/tile/shift_w4_to_w8.h
     blaze/gemm/tile/tile_trait.h blaze/gemm/tile/copy_gm_to_ub.h
@@ -45,6 +44,18 @@ foreach(header
 endforeach()
 if(NOT IS_DIRECTORY "${MEGA_TRANSFORMER_COMMON_DIR}/tensor_api/impl")
     message(FATAL_ERROR "Split Mega requires the SDK Tensor API impl directory")
+endif()
+
+# Updated ops-transformer packages move the MoE quantization helpers while
+# leaving MC2 in op_kernel. Resolve both within the selected SDK on every run.
+if(EXISTS "${MEGA_TRANSFORMER_COMMON_DIR}/moe/op_kernel/quantize_functions.h")
+    set(MEGA_QUANT_INCLUDE_DIR "${MEGA_TRANSFORMER_COMMON_DIR}/moe/op_kernel")
+elseif(EXISTS "${MEGA_TRANSFORMER_COMMON_DIR}/op_kernel/quantize_functions.h")
+    set(MEGA_QUANT_INCLUDE_DIR "${MEGA_TRANSFORMER_COMMON_DIR}/op_kernel")
+else()
+    message(FATAL_ERROR
+        "Split Mega SDK header quantize_functions.h missing under "
+        "${MEGA_TRANSFORMER_COMMON_DIR} (checked moe/op_kernel and op_kernel)")
 endif()
 
 find_path(MEGA_OPBASE_INCLUDE_DIR
@@ -61,9 +72,12 @@ endif()
 
 set(MEGA_KERNEL_SDK_INCLUDES
     "${MEGA_TRANSFORMER_COMMON_DIR}"
+    "${MEGA_QUANT_INCLUDE_DIR}"
     "${MEGA_TRANSFORMER_COMMON_DIR}/op_kernel"
     "${MEGA_TRANSFORMER_COMMON_DIR}/tensor_api/include"
     "${MEGA_TRANSFORMER_COMMON_DIR}/tensor_api"
     "${MEGA_OPBASE_INCLUDE_DIR}")
+list(REMOVE_DUPLICATES MEGA_KERNEL_SDK_INCLUDES)
 message(STATUS "Split Mega SDK common headers: ${MEGA_TRANSFORMER_COMMON_DIR}")
+message(STATUS "Split Mega quantization header: ${MEGA_QUANT_INCLUDE_DIR}/quantize_functions.h")
 message(STATUS "Split Mega SDK OpBase headers: ${MEGA_OPBASE_INCLUDE_DIR}")
