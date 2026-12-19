@@ -8,7 +8,6 @@ import time
 from typing import TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_yield
 
 from afd_plugin.config import VA035_CONNECTOR
@@ -16,6 +15,7 @@ from afd_plugin.connectors.metadata import AFDTransferContext, AFDTransferMetada
 
 from .connector import FFN_SUBMISSION_DEPTH, STARTUP_TIMEOUT, CAMAsyncMegaAFDConnector
 from .mega_layers import MegaModelSpec
+from .mega_startup import wait_for_mega_peers
 
 if TYPE_CHECKING:
     from .mega_layers import LayerWeights
@@ -26,6 +26,7 @@ class DSV41AsyncMegaAFDConnector(CAMAsyncMegaAFDConnector):
     """Every Send reserves a snapshot. Recv uses the corresponding layer and stage."""
 
     shared_experts = 1
+    use_store_barriers = True
 
     @staticmethod
     def model_spec_for(config) -> MegaModelSpec:
@@ -179,5 +180,7 @@ class DSV41AsyncMegaAFDConnector(CAMAsyncMegaAFDConnector):
     def finish(self) -> None:
         assert self.lane is not None
         torch.npu.synchronize()
-        dist.barrier(group=self.lane.group)
+        wait_for_mega_peers(
+            self.store, "drain", self.world_rank, self.attn_size + self.ffn_size
+        )
         self.close()

@@ -471,6 +471,10 @@ Operational material: [NCCL P2P guide](../../gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.m
 
 The [offline A5 connector](../../../recipe/npu/va035/README.md) in
 `async_mega/dsv41.py` binds one shared expert per Recv to the outstanding
-stage ticket. After the last real Recv, all F ranks agree on the maximum posted
-count. A0 sends just enough one-row jobs to retire any outstanding polls.
+stage ticket. It initializes the union HCCL communicator directly for AIV
+channels. All ranks rendezvous on the union TCPStore after communicator
+creation, after MTE window setup and after local drain. These host barriers
+run outside the forward loop. After the last real Recv, all F ranks agree on
+the maximum posted count. A0 sends just enough one-row jobs to retire any
+outstanding polls.
 Warmup and drain jobs are excluded from throughput accounting.

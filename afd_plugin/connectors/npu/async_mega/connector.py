@@ -170,6 +170,7 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
     extra_info: MegaExtraInfo
     shared_experts = 0
     use_router_config = True
+    use_store_barriers = False
 
     @classmethod
     def parse_extra_config(cls, raw: Mapping[str, Any] | None) -> MegaExtraInfo:
@@ -348,6 +349,7 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                     shared_experts=self.shared_experts,
                     combine_quant_mode=0,
                     activation_parameters=model.activation_parameters,
+                    startup_store=store if self.use_store_barriers else None,
                 )
             lane = MegaLane(group, buffer)
             self.lane = lane
@@ -360,11 +362,16 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             if not attention:
                 lane.stream = torch.npu.Stream()
                 lane.stream.wait_stream(torch.npu.current_stream())
-        except Exception:
-            if self.lane is not None:
-                self.lane.buffer.destroy()
-                self.lane = None
-            dist.destroy_process_group(group)
+        except Exception as startup_error:
+            # A failed asynchronous NPU task can fail again during PG shutdown.
+            # Keep the first traceback and preserve the secondary diagnostic.
+            try:
+                if self.lane is not None:
+                    self.lane.buffer.destroy()
+                    self.lane = None
+                dist.destroy_process_group(group)
+            except Exception as cleanup_error:
+                startup_error.add_note(f"Mega startup cleanup failed: {cleanup_error}")
             raise
 
     def send_attn_output(

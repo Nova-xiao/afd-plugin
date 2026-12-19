@@ -60,6 +60,7 @@ bash afd_va035_offline.sh profile
 
 ## 结果解释
 
+- VA035 的 A/F 联合通信域用 `get_hccl_comm_name(init_comm=True)` 初始化，省去单元素预热 AllReduce。MTE 数据仍通过 HCCL 注册的设备窗口传输。联合域的启动和退出同步使用同一个 TCPStore，正常推理循环不增加同步点。可在 `A.log` 搜索 `AFD_UNION_OK`，其中 `comm`、`mte`、`drain` 分别表示八个进程均已取得通信域、完成窗口初始化、完成设备排空。最终仍以启动器的 `PASS` 为准。
 - `effective0.json` 记录生效配置。VA 原生配置阶段不启用双微批，专用 Worker 在分配工作区之前启用，创建两个微批。A 先装载语言模型和共享专家，F 只加载 MXFP4 分片。F 就绪后 A 才能做早期试跑。
 - `A0.json` 至 `A3.json` 记录路径、微批行数、调度、NPU 耗时和墙钟完成时间。单条 4K 应拆成 2048+2048 行，尾部 0+128 行。两条 4K 应拆成 4096+4096 行，尾部 128+128 行。异步调度下对照 `probe.schedules` 中的在途请求和分配量。计时覆盖第一个微批进入语言模型至最后一个微批退出。每步不加跨 DP 屏障。
 - `fusion0.json` 记录 A0 的第 0、20、39 层首行。额外发送路由权重全零的同一行来隔离共享输出，计算观测合并值减共享值，再同 CPU 解包权重计算的 FP32 参考比较。参考没有模拟所有中间舍入。相对 L2 小于 0.15、余弦大于 0.99 为初步排错阈值，不能替代完整精度评测。Gate 排名分和权重的最大误差阈值均为 0.001。
@@ -74,5 +75,5 @@ bash afd_va035_offline.sh profile
 ```bash
 R=$(ls -td ../afd_va035_runs/*/ | head -1)
 tail -40 "$R/run.log"
-grep -Eh 'AFD_READY|AFD_A_MODEL_OK|F_LOAD|Error:|Exception:' "$R"/[AF].log | tail -30
+grep -Eh 'AFD_UNION_OK|AFD_READY|AFD_A_MODEL_OK|F_LOAD|Error:|Exception:' "$R"/[AF].log | tail -30
 ```

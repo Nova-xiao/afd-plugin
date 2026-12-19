@@ -611,5 +611,8 @@ if __name__ == "__main__":
         else:
             run(mode)
     except BaseException:
-        (RUN / f"error_{role}{RANK}.txt").write_text(traceback.format_exc())
+        error = RUN / f"error_{role}{RANK}.txt"
+        pending = error.with_suffix(".tmp")
+        pending.write_text(traceback.format_exc())
+        pending.replace(error)
         raise

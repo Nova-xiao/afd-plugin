@@ -232,7 +232,10 @@ def supervise(mode, native):
             status = {k: p.poll() for k, p in jobs.items()}
             errors = sorted(RUN.glob("error_*.txt"), key=lambda p: p.stat().st_mtime_ns)
             if errors:
-                print("FIRST_WORKER_ERROR", errors[0], errors[0].read_text()[-2400:])
+                detail = errors[0].read_text()
+                if len(detail) > 4800:
+                    detail = detail[:3200] + "\n...\n" + detail[-1600:]
+                print("FIRST_WORKER_ERROR", errors[0], detail)
                 raise RuntimeError(f"Worker failed {status}")
             check(
                 not any(status.values()),

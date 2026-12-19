@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Host startup agreement before Mega creates its HCCL group or window."""
+"""Host agreement for Mega preparation and communication window lifetime."""
 
 from __future__ import annotations
 
@@ -12,6 +12,15 @@ if TYPE_CHECKING:
     from torch.distributed import Store
 
 PREPARATION_ACK_TIMEOUT = timedelta(seconds=30)
+
+
+def wait_for_mega_peers(store: Store, phase: str, rank: int, world_size: int) -> None:
+    """One-shot union barrier after local completion, using the Store timeout."""
+    keys = [f"window/{phase}/{peer}" for peer in range(world_size)]
+    store.set(keys[rank], "1")
+    store.wait(keys)
+    if rank == 0:
+        print("AFD_UNION_OK", phase, "ranks", world_size, flush=True)
 
 
 def agree_layer_selection(

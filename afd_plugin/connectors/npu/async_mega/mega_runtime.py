@@ -11,6 +11,7 @@ import torch.distributed as distributed
 from afd_plugin.compat.npu.ops import ensure_mega_ops_available
 
 from .mega_layout import SplitLayout
+from .mega_startup import wait_for_mega_peers
 
 ensure_mega_ops_available()
 
@@ -46,6 +47,7 @@ class SplitBuffer:
         activation_submode: int = 0,
         activation_parameters: Sequence[float] = (3.4028234663852886e38, 1.702, 1.0),
         attn_ranks_per_dp: int = 1,
+        startup_store: distributed.Store | None = None,
     ) -> None:
         self.rank = distributed.get_rank(group)
         self.layout = SplitLayout(
@@ -104,13 +106,22 @@ class SplitBuffer:
             activation_mode,
             activation_submode,
         ]
-        # Complete the warmup before host-side topology queries and channel creation.
-        check = torch.zeros(1, device="npu")
-        distributed.all_reduce(check, group=group)
+        # VA035 needs an HCCL handle for AIV channels, but no reduction result.
+        # Initialize it directly and rendezvous on the A/F store so a dummy
+        # collective does not launch a separate AICPU algorithm on this group.
+        if startup_store is None:
+            check = torch.zeros(1, device="npu")
+            distributed.all_reduce(check, group=group)
         torch.npu.synchronize()
         name = group._get_backend(torch.device("npu")).get_hccl_comm_name(
             self.rank, init_comm=True
         )
+        if startup_store is not None:
+            if not name:
+                raise RuntimeError("Empty AFD HCCL communicator name")
+            wait_for_mega_peers(
+                startup_store, "comm", self.rank, self.layout.world_size
+            )
         self.manager = CommContextManager(
             name,
             self.layout.world_size,
@@ -125,7 +136,10 @@ class SplitBuffer:
                 "URMA is unchanged"
             )
         torch.npu.synchronize()
-        distributed.barrier(group=group)
+        if startup_store is None:
+            distributed.barrier(group=group)
+        else:
+            wait_for_mega_peers(startup_store, "mte", self.rank, self.layout.world_size)
 
     def configuration(
         self, dp_ranks: list[int], sequence: int, tokens: int
@@ -171,6 +185,7 @@ def create_mega_split_buffer(
     activation_submode: int = 0,
     activation_parameters: Sequence[float] = (3.4028234663852886e38, 1.702, 1.0),
     attn_ranks_per_dp: int = 1,
+    startup_store: distributed.Store | None = None,
 ) -> SplitBuffer:
     return SplitBuffer(
         group=group,
@@ -189,6 +204,7 @@ def create_mega_split_buffer(
         activation_submode=activation_submode,
         activation_parameters=activation_parameters,
         attn_ranks_per_dp=attn_ranks_per_dp,
+        startup_store=startup_store,
     )
 
 
