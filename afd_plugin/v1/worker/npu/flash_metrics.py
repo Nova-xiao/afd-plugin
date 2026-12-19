@@ -19,6 +19,23 @@ CUT = 20
 LAYERS = 40
 
 
+def check_flashmla_workspace(indices, kv, stage: int) -> None:
+    """Check the actual dense views passed to FlashMLA without reading NPU data."""
+    if (
+        not indices.is_contiguous()
+        or not kv.is_contiguous()
+        or indices.device != kv.device
+    ):
+        raise RuntimeError(f"Unexpected FlashMLA workspace layout at stage {stage}")
+    i, k = indices.data_ptr(), kv.data_ptr()
+    overlap = min(i + indices.nbytes, k + kv.nbytes) - max(i, k)
+    if overlap > 0:
+        raise RuntimeError(
+            f"FlashMLA stage {stage} indices and KV overlap by {overlap} bytes "
+            f"(indices={tuple(indices.shape)}, kv={tuple(kv.shape)})"
+        )
+
+
 def physical_budget(samples, initial, margin):
     """Exclude resident KV once. Never subtract KV from a pre-KV peak."""
     if len(samples) != A_RANKS or margin <= 0 or initial <= 0:

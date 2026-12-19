@@ -68,6 +68,8 @@ bash afd_va035_offline.sh profile
 
 ## 结果解释
 
+FlashMLA 工作区按 DBO 微批独立分配。A 侧加载时为微批 0 预留索引和 KV 的合计空间，微批 1 首次进入第 0 层 Attention 时做同样的预留。仅在第一次 4K 生成时检查每次 FlashMLA 调用的索引和 KV 地址区间，重叠则中止。`first_generate_min_calls` 中的 `workspace_s0` 和 `workspace_s1` 是各微批跨 A 卡的最小通过次数，双 4K 输入每个微批至少 40 次。原生对照仅有 `workspace_s0`。稳态计时不做地址检查。
+
 - `effective0.json` 中的 `deepselect_eligible` 记录 VA 的实际选择条件。每个 A 进程的 `path*.json` 保存首次 4K generate 的调用计数，`first_generate_min_calls` 取各项的跨进程最小值。每个 4K 微批应至少有 8 次 MQA 和 9 次 DeepSelect TopK，C1 生产层额外选一次候选块。异步排空可能引入额外调用。
 - VA035 的 A/F 联合通信域用 `get_hccl_comm_name(init_comm=True)` 初始化，省去单元素预热 AllReduce。MTE 数据仍通过 HCCL 注册的设备窗口传输。联合域的启动和退出同步使用同一个 TCPStore，正常推理循环不增加同步点。可在 `A.log` 搜索 `AFD_UNION_OK`，其中 `comm`、`mte`、`drain` 分别表示八个进程均已取得通信域、完成窗口初始化、完成设备排空。最终仍以启动器的 `PASS` 为准。
 - `effective0.json` 记录生效配置。VA 原生配置阶段不启用双微批，专用 Worker 在分配工作区之前启用，创建两个微批。A 先装载语言模型和共享专家，F 只加载 MXFP4 分片。F 就绪后 A 才能做早期试跑。

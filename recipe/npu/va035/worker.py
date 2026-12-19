@@ -22,6 +22,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     MAX_MODEL_LEN,
     PROMPT,
     TOTAL_CARDS,
+    check_flashmla_workspace,
     verify_stages,
 )
 
@@ -400,6 +401,7 @@ def measured(llm, runner, requests, sp, group, *, schedule=False):
 def observe_path(stack):
     import deep_gemm
     import deep_select
+    from vllm.v1.worker.ubatching import dbo_current_ubatch_id
     from vllm_ascend.attention.dsa_v41_flashmla import AscendDSAV41FlashMLAImpl
     from vllm_ascend.third_party import flashmla
 
@@ -410,6 +412,10 @@ def observe_path(stack):
 
         @wraps(original)
         def count(*args, **kwargs):
+            if name == "prefill":
+                stage = dbo_current_ubatch_id()
+                check_flashmla_workspace(kwargs["indices"], kwargs["kv"], stage)
+                stats[f"workspace_s{stage}"] += 1
             value = original(*args, **kwargs)
             stats[name] += 1
             if name.endswith("_mqa_logits"):
@@ -613,6 +619,10 @@ def run(mode):
             f"Missing FlashMLA or packed QKV/C2 calls: {counts}",
         )
         check(counts["mega_mhc"] > 0, f"Missing MegaMHC: {counts}")
+        check(
+            all(counts[f"workspace_s{s}"] >= LAYERS for s in range(batch)),
+            f"Incomplete per-stage FlashMLA workspace checks: {counts}",
+        )
         check(
             not conn or counts["bf16_mega_gate"] == batch * LAYERS,
             f"Unexpected AFD MegaGate calls: {counts}",

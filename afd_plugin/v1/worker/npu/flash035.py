@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 from vllm.v1.worker.dp_utils import skip_dp_coordination
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
@@ -35,6 +36,25 @@ from afd_plugin.model_executor.models.npu.deepseek_v41.flash_weights import (
 from afd_plugin.model_executor.models.npu.deepseek_v41.ubatch import (
     DeepseekV41UBatchRunner,
 )
+
+
+def reserve_flashmla_workspaces(attn, num_ubatches: int) -> None:
+    """Reserve scratch indices and retained KV together in each DBO slot."""
+    if num_ubatches != 2 or dbo_current_ubatch_id() != 0:
+        raise RuntimeError("Expected VA035 two-stage DBO setup outside a microbatch")
+    workspace = attn.flashmla_prefill_workspace
+    workspace.reserve(attn.head_dim)
+
+    # The native metadata-free profile only visits slot 0. Compressed
+    # attention later requests the head and tail separately, so growing
+    # slot 1 on demand can place retained KV inside the live index buffer.
+    # Enter the actual slot before reserving, then leave no steady-state hook.
+    def reserve_second(module, _args):
+        if dbo_current_ubatch_id() == 1:
+            workspace.reserve(module.head_dim)
+            handle.remove()
+
+    handle = attn.register_forward_pre_hook(reserve_second)
 
 
 class FlashAttentionWorker(NPUWorker):
@@ -128,6 +148,9 @@ class FlashRunner(NPUModelRunner):
             or len(model.layers) != LAYERS
         ):
             raise RuntimeError("FlashMLA, Engram or bounded replay contract missing")
+        reserve_flashmla_workspaces(
+            model.layers[0].self_attn, self.parallel_config.num_ubatches
+        )
         for layer_id in model.local_engram_layer_ids:
             table = model.layers[layer_id].engram.embed_tokens
             if table.dp_size != 1 or table._codes_uva is None:

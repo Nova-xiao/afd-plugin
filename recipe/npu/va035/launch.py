@@ -277,9 +277,10 @@ def summary(mode, native, signature):
     identity = hashlib.sha256(json.dumps(common, sort_keys=True).encode()).hexdigest()
     results = dict(mode=mode, run=str(RUN), signature=signature, compare_key=identity)
     if mode != "smoke":
+        workspaces = ("workspace_s0",) if native else ("workspace_s0", "workspace_s1")
         results["first_generate_min_calls"] = {
             op: min(report["path"].get(op, 0) for report in reports)
-            for op in ("prefill", "packed_qkv", "packed_c2", "mqa", "topk")
+            for op in ("prefill", "packed_qkv", "packed_c2", "mqa", "topk", *workspaces)
         }
     if not native:
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]

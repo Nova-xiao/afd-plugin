@@ -5,11 +5,21 @@
 import pytest
 
 from afd_plugin.v1.worker.npu.flash_metrics import (
+    check_flashmla_workspace,
     check_forced_load,
     physical_budget,
     throughput,
     verify_stages,
 )
+
+
+def test_flashmla_workspace_allows_adjacent_views_but_rejects_overlapping_kv():
+    torch = pytest.importorskip("torch")
+    storage = torch.empty(32, dtype=torch.uint8)
+    indices = storage[:20].view(torch.int32)
+    check_flashmla_workspace(indices, storage[20:].view(torch.bfloat16), stage=0)
+    with pytest.raises(RuntimeError, match="stage 1 .*overlap by 12 bytes"):
+        check_flashmla_workspace(indices, storage[8:20].view(torch.bfloat16), stage=1)
 
 
 def test_kv_budget_separates_pre_kv_peak_from_resident_storage():
