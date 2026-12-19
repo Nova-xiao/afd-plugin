@@ -36,16 +36,20 @@ def physical_budget(samples, initial, margin):
     return budget
 
 
-def verify_stages(trace, lengths):
+def verify_stages(trace, lengths, *, parent_lengths):
     """Compare actual A->F launches to intersections in parent coordinates."""
-    total = sum(lengths)
+    if not lengths or sorted(parent_lengths) != sorted(lengths):
+        raise RuntimeError(
+            f"DBO parent lengths {parent_lengths} differ from requests {lengths}"
+        )
+    total = sum(parent_lengths)
     split = total // 2
     rows = [split, total - split]
     tails = []
     for lo, hi in ((0, split), (split, total)):
         end = 0
         kept = 0
-        for length in lengths:
+        for length in parent_lengths:
             end += length
             kept += max(0, min(end, hi) - max(lo, end - min(REPLAY_WINDOW, length)))
         tails.append(kept)
@@ -57,10 +61,19 @@ def verify_stages(trace, lengths):
         ]
         actual = [(layer, n) for layer, s, n in trace if s == stage]
         if expected != actual:
-            raise RuntimeError(f"DBO stage {stage} expected {expected}, got {actual}")
+            raise RuntimeError(
+                f"DBO stage {stage} parent={parent_lengths}, tails={tails}, "
+                f"expected {expected}, got {actual}"
+            )
     if len(trace) != sum(LAYERS if t else CUT for t in tails):
         raise RuntimeError("Unknown stage or duplicate task")
-    return dict(lengths=lengths, rows=rows, tails=tails, tickets=len(trace))
+    return dict(
+        lengths=lengths,
+        parent_lengths=parent_lengths,
+        rows=rows,
+        tails=tails,
+        tickets=len(trace),
+    )
 
 
 def throughput(reports, width):

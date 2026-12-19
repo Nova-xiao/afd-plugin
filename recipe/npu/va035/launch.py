@@ -321,20 +321,45 @@ def summary(mode, native, signature):
             a for kind in ("answers", "choices") for r in reports for a in r[kind]
         ]
         results["answers"] = answers
+        mismatches = [
+            (i, row["expected_id"], row["token"])
+            for i, row in enumerate(answers)
+            if row["token"] != row["expected_id"] or row["actual"] != row["expected"]
+        ]
+        if not native:
+            slot_checks = [
+                row for r in reports for rows in r["slots"].values() for row in rows
+            ]
+            diagnostics = {
+                "long": [[a["token"] for a in r["answers"]] for r in reports],
+                **{
+                    kind: [[a["token"] for a in r["slots"][kind]] for r in reports]
+                    for kind in ("swapped", "twins")
+                },
+            }
+            print("SLOT_IDS", diagnostics)
+            print("TWIN_DIFF", read(RUN / "twin_summary.json"))
+            results["slot_checks"] = diagnostics
         check(
-            len(answers) == 2 * TOTAL_CARDS
-            and all(
-                a["actual"] == a["expected"] and a["token"] == a["expected_id"]
-                for a in answers
-            ),
-            f"Incorrect answers {answers}",
+            len(answers) == 2 * TOTAL_CARDS and not mismatches,
+            f"Answers={len(answers)} mismatches (index, expected, got)={mismatches}",
         )
         reference = RUN.parent / "native-accuracy.json"
         if native:
             save(reference, results)
-        elif reference.exists() and read(reference).get("compare_key") == identity:
-            check(read(reference)["answers"] == answers, "Different native token IDs")
-            results["native_match"] = True
+        else:
+            check(
+                all(
+                    a["actual"] == a["expected"] and a["token"] == a["expected_id"]
+                    for a in slot_checks
+                ),
+                f"Incorrect swapped or repeated requests: {diagnostics}",
+            )
+            if reference.exists() and read(reference).get("compare_key") == identity:
+                check(
+                    read(reference)["answers"] == answers, "Different native token IDs"
+                )
+                results["native_match"] = True
     if mode.endswith("benchmark"):
         results.update(throughput(reports, width))
         reference = RUN.parent / "native-benchmark.json"

@@ -23,24 +23,34 @@ def test_kv_budget_separates_pre_kv_peak_from_resident_storage():
 
 
 @pytest.mark.parametrize(
-    "sizes,front,tails",
+    "sizes,parent,front,tails",
     [
-        ([4096], 2048, [0, 128]),
-        ([4096, 4096], 4096, [128, 128]),
-        ([4096, 3072], 3584, [0, 256]),
-        ([3072, 4096], 3584, [128, 128]),
+        ([4096], [4096], 2048, [0, 128]),
+        ([4096, 4096], [4096, 4096], 4096, [128, 128]),
+        ([4096, 3072], [4096, 3072], 3584, [0, 256]),
+        ([4096, 3072], [3072, 4096], 3584, [128, 128]),
+        ([3072, 4096], [3072, 4096], 3584, [128, 128]),
     ],
 )
-def test_parent_suffix_is_intersected_with_stage_boundaries(sizes, front, tails):
+def test_parent_suffix_is_intersected_with_stage_boundaries(
+    sizes, parent, front, tails
+):
     trace = [
         (layer, stage, front if layer < 20 else tail)
         for layer in range(40)
         for stage, tail in enumerate(tails)
         if layer < 20 or tail
     ]
-    assert verify_stages(trace, sizes)["tails"] == tails
+    result = verify_stages(trace, sizes, parent_lengths=parent)
+    assert result["tails"] == tails
+    assert result["parent_lengths"] == parent
+    if parent != sizes:
+        with pytest.raises(RuntimeError, match="DBO stage"):
+            verify_stages(trace, sizes, parent_lengths=sizes)
+        with pytest.raises(RuntimeError, match="DBO parent lengths"):
+            verify_stages(trace, sizes, parent_lengths=[3584, 3584])
     with pytest.raises(RuntimeError, match="DBO stage"):
-        verify_stages(trace + [(39, 0, 128)], sizes)
+        verify_stages(trace + [(39, 0, 128)], sizes, parent_lengths=parent)
 
 
 def test_ffn_accounting_excludes_prior_calls_and_drain():

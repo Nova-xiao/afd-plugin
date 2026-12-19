@@ -437,6 +437,60 @@ def observe_path(stack):
     return stats
 
 
+def checked_generate(llm, runner, prompts, sp, report):
+    """Observe the real parent order before MRV2 slices this single prefill."""
+    conn = runner.connector
+    ubatches = runner.ubatch_runner
+    prepare = ubatches.prepare
+    parents = []
+    submitted = [len(q["prompt_token_ids"]) for q in prompts]
+
+    @wraps(prepare)
+    def capture(input_batch, *args, **kwargs):
+        if not input_batch.is_dummy:
+            parents.append(
+                input_batch.num_scheduled_tokens[: input_batch.num_reqs].tolist()
+            )
+        return prepare(input_batch, *args, **kwargs)
+
+    trace = []
+    with patch.object(ubatches, "prepare", capture), patch.object(conn, "trace", trace):
+        results = llm.generate(prompts, sp, use_tqdm=False)
+    check(len(parents) == 1, f"Expected one DBO prefill for {submitted}, got {parents}")
+    layout = verify_stages(trace, submitted, parent_lengths=parents[0])
+    report["stages"].append(layout)
+    print("DBO_LAYOUT", RANK, layout, flush=True)
+    return results
+
+
+def compare_slots(llm, runner, requests, expected, sp, tok):
+    """Keep the original answer set intact. Swap slots, then repeat the second input."""
+    swapped = llm.generate(requests[::-1], sp, use_tqdm=False)
+    pairs = [dict(requests[1]), dict(requests[1])]
+    if RANK == 0:
+        from audit import TwinAudit
+
+        audit = TwinAudit()
+        twins = audit.generate(runner, llm, pairs, sp)
+        summary = audit.compare()
+        save(RUN / "twin_summary.json", summary)
+        print("TWIN_DIFF", summary, flush=True)
+    else:
+        twins = llm.generate(pairs, sp, use_tqdm=False)
+    checks = dict(
+        swapped=verify_answers(tok, expected[::-1], swapped),
+        twins=verify_answers(tok, [expected[1]] * 2, twins),
+    )
+    save(RUN / f"slots{RANK}.json", checks)
+    print(
+        "SLOT_CHECK",
+        RANK,
+        {k: [a["token"] for a in v] for k, v in checks.items()},
+        flush=True,
+    )
+    return checks
+
+
 def run(mode):
     from vllm import LLM, SamplingParams
     from vllm.distributed.parallel_state import get_dp_group
@@ -533,13 +587,15 @@ def run(mode):
         report["startup_memory"] = memory(runner.physical_kv_bytes, runner.cold_peak)
     with ExitStack() as stack:
         counts = observe_path(stack)
-        if conn:
-            conn.trace = []
-            if accuracy and RANK == 0:
-                from audit import FusionAudit
+        if conn and accuracy and RANK == 0:
+            from audit import FusionAudit
 
-                conn.audit = FusionAudit()
-        out = llm.generate(requests, sp, use_tqdm=False)
+            conn.audit = FusionAudit()
+        out = (
+            checked_generate(llm, runner, requests, sp, report)
+            if conn
+            else llm.generate(requests, sp, use_tqdm=False)
+        )
         report["path"] = dict(counts)
         save(RUN / f"path{RANK}.json", report["path"])
         # Each 4K forward visits eight index sources. The C1 producer
@@ -561,9 +617,6 @@ def run(mode):
             not conn or counts["bf16_mega_gate"] == batch * LAYERS,
             f"Unexpected AFD MegaGate calls: {counts}",
         )
-        if conn:
-            report["stages"].append(verify_stages(conn.trace, [PROMPT] * 2))
-            conn.trace = None
     if accuracy:
         answers = verify_answers(tok, [item[2] for item in items], out)
         audit = conn.audit if conn else None
@@ -574,22 +627,23 @@ def run(mode):
         report["answers"] = answers
         report["choices"] = verify_answers(tok, [q[1] for q in choices], short)
         save(RUN / f"answers{RANK}.json", dict(long=answers, short=report["choices"]))
+        if conn:
+            report["slots"] = compare_slots(
+                llm, runner, requests, [item[2] for item in items], sp, tok
+            )
         if audit is not None:
             report["fusion"] = audit.verify(conn)
     if mode in ("accuracy", "calibrate"):
         for sizes in ([4096], [4096, 3072]):
-            conn.trace = []
             prompts = [
                 {"prompt_token_ids": q["prompt_token_ids"][:n]}
                 for n, q in zip(sizes, requests, strict=False)
             ]
-            results = llm.generate(prompts, sp, use_tqdm=False)
+            results = checked_generate(llm, runner, prompts, sp, report)
             check(len(results) == len(sizes), "Incomplete replay check")
-            report["stages"].append(verify_stages(conn.trace, sizes))
             if accuracy and len(sizes) == 1:
                 answer = tok.decode(results[0].outputs[0].token_ids).strip()
                 check(answer == items[0][2], f"Empty-tail answer {answer}")
-            conn.trace = None
         # Different DP workloads with no intermediate group synchronization.
         check(
             len(llm.generate(requests[:1] * (1 + RANK), sp, use_tqdm=False))
