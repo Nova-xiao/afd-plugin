@@ -132,3 +132,16 @@ prefixes:
 | `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
 | `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
 | `MAX_JOBS` | CPU count | Both | Parallel build jobs passed to CMake when building native extensions. |
+
+## VA035 offline Flash experiment
+
+The [VA035 launcher](../recipe/npu/va035/README.md) sets
+`AFD_VA035_OFFLINE=1` to isolate the process from the general 0.34 patches
+and assigns a separate loopback `AFD_UNION_PORT`. Its worker selects
+`DSV41AsyncMegaAFDConnector`, async DP and gate-on-Attention.
+Use `CONTAINER` and `MODEL_PATH` for host paths. `AFD_RUN_ROOT` defaults
+to the sibling directory `afd_va035_runs`. `AFD_INITIAL_GIB` and
+`AFD_MARGIN_GIB` each default to 4 per card. `AFD_STEPS` defaults to 120
+full batches per A. Recalibrate after changing these settings. `MAX_JOBS`
+controls the binding build. `AFD_RUN` and `AFD_KV_BYTES` are generated
+internally. This connector is private to the offline worker.

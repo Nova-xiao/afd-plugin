@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Standalone routed FFN worker and one-layer 4A4F communication check."""
+
+import json
+import os
+from dataclasses import asdict
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+import torch.distributed as dist
+import torch_npu  # noqa: F401
+
+from afd_plugin.config import VA035_CONNECTOR, AFDConfig
+from afd_plugin.connectors.factory import AFDConnectorFactory
+from afd_plugin.model_executor.models.npu.deepseek_v41.flash_weights import (
+    EXPERTS,
+    HIDDEN,
+    LAYERS,
+    TOP_K,
+    ExpertCheckpoint,
+)
+from afd_plugin.v1.worker.npu.flash_metrics import A_RANKS, GIB
+
+RUN = Path(os.environ["AFD_RUN"])
+ROOT = Path(os.environ["MODEL_PATH"])
+RANK = int(os.environ["RANK"])
+
+
+def save(path, data):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, indent=2, default=str, ensure_ascii=False))
+    temp.replace(path)
+
+
+def memory(kv=0, cold=0):
+    free, total = torch.npu.mem_get_info()
+    reserved = torch.npu.memory_reserved()
+    peak = torch.npu.max_memory_reserved()
+    external = max(total - free - reserved, 0)
+    return dict(
+        total=total,
+        free=free,
+        reserved=reserved,
+        peak_reserved=peak,
+        torch_peak=torch.npu.max_memory_allocated(),
+        external=external,
+        physical_kv=kv,
+        cold_peak=cold,
+        resident_peak=peak + external,
+        limit=int(total * 0.92),
+    )
+
+
+def standalone(role, smoke):
+    if torch.npu.device_count() != A_RANKS:
+        raise RuntimeError("Expected a four-NPU role mask")
+    torch.npu.set_device(RANK)
+    dist.init_process_group("gloo", timeout=timedelta(minutes=30))
+    cfg = json.loads((ROOT / "config.json").read_text())
+    text = SimpleNamespace(**cfg.get("text_config", cfg))
+    attention = role == "A"
+    afd = AFDConfig(
+        role="attention" if attention else "ffn",
+        connector=VA035_CONNECTOR,
+        async_dp=True,
+        compute_gate_on_attention=True,
+        num_attention_ranks=A_RANKS,
+        num_ffn_ranks=A_RANKS,
+        port=int(os.environ["AFD_UNION_PORT"]),
+        connector_extra_config={"attn_ranks_per_dp": 1},
+    )
+    # F owns no scheduler, KV cache or model runner. Supply only the topology
+    # consumed by the union connector. Smoke uses the same window geometry.
+    parallel = SimpleNamespace(
+        data_parallel_size=A_RANKS,
+        data_parallel_rank=RANK,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        enable_dbo=attention,
+        use_ubatching=attention,
+        num_ubatches=2 if attention else 1,
+        dbo_prefill_token_threshold=8,
+        dbo_decode_token_threshold=2,
+    )
+    config = SimpleNamespace(
+        parallel_config=parallel,
+        model_config=SimpleNamespace(hf_text_config=text),
+        additional_config={"afd": asdict(afd)},
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=4),
+    )
+    connector = AFDConnectorFactory.create_connector(RANK, RANK, config, afd)
+    connector.use_router_config = False
+    layers = 1 if smoke else LAYERS
+    with ExpertCheckpoint(ROOT) as checkpoint:
+        if attention:
+            connector.shared[0] = checkpoint.shared(0)
+        else:
+            bank = {}
+            for layer in range(layers):
+                bank[layer] = checkpoint.routed(layer, RANK, A_RANKS)
+                if layer % 5 == 0:
+                    print("F_LOAD", RANK, layer, flush=True)
+            connector.prepare_layers(bank)
+            torch.npu.synchronize()
+            torch.npu.empty_cache()
+    connector.start()
+    if attention:
+        connector.store.wait([f"serving/{i}" for i in range(A_RANKS)])
+        torch.manual_seed(20261219 + RANK)
+        x = torch.randn(128, HIDDEN, device="npu", dtype=torch.bfloat16)
+        ids = (
+            torch.arange(len(x) * TOP_K, device="npu", dtype=torch.int32).reshape(
+                len(x), TOP_K
+            )
+            % EXPERTS
+        )
+        scores = torch.full_like(ids, 0.25, dtype=torch.float32)
+        first = connector.exchange(0, x, ids, scores)
+        second = connector.exchange(0, x, ids, scores)
+        if (
+            not torch.isfinite(first).all()
+            or not first.abs().max()
+            or not torch.equal(first, second)
+        ):
+            raise RuntimeError("Repeated 128-row exchange failed")
+        connector.drain()
+        result = dict(rank=RANK, repeat=True, shape=list(first.shape))
+    else:
+        connector.serve()
+        load = torch.stack(connector.counts).cpu().long()
+        if (
+            load.shape != (connector.submissions, EXPERTS // A_RANKS)
+            or (load < 0).any()
+        ):
+            raise RuntimeError("Invalid F expert counts")
+        snapshot = memory()
+        if snapshot["free"] < int(os.environ["AFD_MARGIN_GIB"]) * GIB:
+            raise RuntimeError(f"Insufficient F headroom {snapshot}")
+        result = dict(
+            rank=RANK,
+            submissions=connector.submissions,
+            memory=snapshot,
+            per_expert=load.sum(0).tolist(),
+            per_task=load.sum(1).tolist(),
+        )
+    save(RUN / f"{role}{RANK}.json", result)
+    dist.destroy_process_group()

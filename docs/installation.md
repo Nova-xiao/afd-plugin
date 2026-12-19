@@ -106,3 +106,13 @@ PY
 
 After `AFD_OPS_OK`, choose a [deployment recipe](../recipe/README.md).
 Use the [NPU test guide](../tests/npu/README.md) to validate the runtime.
+
+## VA035 offline Flash experiment
+
+The [offline A5 recipe](../recipe/npu/va035/README.md) targets vLLM
+`4cc0dd4c`, vllm-ascend `9191355f`, CANN `9.3.0.P253`, torch
+`2.13.0+cpu`, torch-npu `2.13.0.post1+dev20261216` and DeepGEMM
+`fd5d22d`. In this image `bash afd_va035_offline.sh build` uses CMake,
+pybind11 and msopgen to install the A5 Mega extension and private OPP in
+the checkout. The launcher sets a process-local Python path. Keep the image
+packages intact. The general installation above targets the original stack.

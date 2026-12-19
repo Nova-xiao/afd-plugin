@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 AFD_ADDITIONAL_CONFIG_KEY: Final[str] = "afd"
 AFD_ASYNC_CONNECTOR: Final[str] = "CAMAsyncAFDConnector"
+VA035_CONNECTOR: Final[str] = "DSV41AsyncMegaAFDConnector"
 MEGA_CONNECTOR: Final[str] = "CAMAsyncMegaAFDConnector"
 CAMP2P_CONNECTOR: Final[str] = "CAMP2pAFDConnector"
 DEEPEP_M2N_CONNECTOR: Final[str] = "DeepEPM2NAFDConnector"
@@ -31,6 +32,7 @@ SUPPORTED_AFD_CONNECTORS: Final[tuple[str, ...]] = (
     DEEPEP_M2N_CONNECTOR,
     CAMP2P_CONNECTOR,
     MEGA_CONNECTOR,
+    VA035_CONNECTOR,
     AFD_ASYNC_CONNECTOR,
 )
 
@@ -309,7 +311,7 @@ def is_afd_async_dp(vllm_config: VllmConfig) -> bool:
     return (
         config is not None
         and config.async_dp
-        and config.connector in (AFD_ASYNC_CONNECTOR, MEGA_CONNECTOR)
+        and config.connector in (AFD_ASYNC_CONNECTOR, MEGA_CONNECTOR, VA035_CONNECTOR)
     )
 
 
@@ -336,9 +338,18 @@ def validate_afd_config(
     if config.async_dp and config.connector not in (
         AFD_ASYNC_CONNECTOR,
         MEGA_CONNECTOR,
+        VA035_CONNECTOR,
     ):
         raise ValueError(
             "AFD async mode requires CAMAsyncAFDConnector or CAMAsyncMegaAFDConnector",
+        )
+    if config.connector == VA035_CONNECTOR and (
+        not config.async_dp
+        or not config.compute_gate_on_attention
+        or config.connector_extra_config.get("attn_ranks_per_dp", 1) != 1
+    ):
+        raise ValueError(
+            "DSV41 Async Mega requires async DP, routing on A and TP1 PCP1"
         )
     if config.connector == "P2pNcclAFDConnector":
         from afd_plugin.distributed import validate_p2p_topology

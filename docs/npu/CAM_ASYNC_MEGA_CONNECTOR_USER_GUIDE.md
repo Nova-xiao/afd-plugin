@@ -139,3 +139,9 @@ the following device behaviors beyond the host suite and 2A2F configuration:
   supported.
 - With DBO enabled, send work only to stage 0, then only to stage 1, and verify
   that the active stage returns results while the other stage has no work.
+
+## VA035 offline Flash experiment
+
+Use the [dedicated offline recipe](../../recipe/npu/va035/README.md)
+for fused shared experts on A. The older service commands in this guide
+do not exercise the VA035 offline worker.

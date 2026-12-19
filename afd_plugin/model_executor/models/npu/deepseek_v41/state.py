@@ -103,9 +103,10 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
         with super().forward_context():
             inner = get_forward_context()
             inner.additional_kwargs["afd_valid_rows"] = self.num_actual_tokens
-            inner.additional_kwargs["afd_metadata"] = outer.additional_kwargs[
-                "afd_metadata"
-            ]
+            if "afd_metadata" in outer.additional_kwargs:
+                inner.additional_kwargs["afd_metadata"] = outer.additional_kwargs[
+                    "afd_metadata"
+                ]
             inner.no_compile_layers = outer.no_compile_layers
             if not ubatching.dbo_enabled():
                 yield

@@ -181,6 +181,12 @@ def register_afd() -> None:
         _logger.debug("AFD plugin: register_afd() already completed")
         return
 
+    # The 0.35 offline worker is selected explicitly, never install the
+    # online 0.34 EngineCore and architecture patches into that process.
+    if os.environ.get("AFD_VA035_OFFLINE") == "1":
+        prepare_afd_ascend950_vendor()
+        _registered = True
+        return
     _force_spawn_multiprocessing_if_requested()
     _logger.debug("AFD plugin: register_afd() called")
     if importlib.util.find_spec("vllm") is None:

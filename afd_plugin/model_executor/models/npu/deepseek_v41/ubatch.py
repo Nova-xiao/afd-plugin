@@ -37,7 +37,9 @@ class _StagePCP(AscendPCPManager):
         )
 
 
-def _empty_replay(model, layers, hidden, pre_mix, positions, ids):
+def _empty_replay(
+    model, layers, hidden, pre_mix, positions, ids, image_token_mask=None
+):
     if layers.write_batch_kv is not None:
         layers.write_batch_kv(hidden, pre_mix, positions, ids)
     # Drain the peer's pending receive and preserve its per-layer DBO handoff.
@@ -56,9 +58,14 @@ def _empty_replay(model, layers, hidden, pre_mix, positions, ids):
 
 
 class DeepseekV41UBatchRunner(NPUUBatchRunner):
+    @staticmethod
+    def backbone(model):
+        # 0.35 wraps the language backbone even for language_model_only.
+        return getattr(model, "language_model", model).model
+
     def _init_stages(self):
         parent = self.model_state
-        model = parent.model.model
+        model = self.backbone(parent.model)
         self.stages = []
         self.layer_maps = []
         for idx, groups in enumerate(self.stage_attn_groups):
@@ -110,6 +117,8 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                     if isinstance(buffer, torch.Tensor):
                         replacements[id(buffer)] = torch.empty_like(buffer)
                         setattr(shared, name, replacements[id(buffer)])
+                    elif isinstance(buffer, dict):
+                        setattr(shared, name, {})
                 for layer in model.layers:
                     attn = copy(layer.self_attn)
                     attn.shared_state = shared
@@ -232,10 +241,15 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             zip(contexts, local_batches, self.stages, strict=True)
         ):
             ctx.additional_kwargs["afd_valid_rows"] = batch.num_tokens
+            if i and self.layer_maps[i]:
+                layer = self.backbone(parent.model).layers[0]
+                ctx.additional_kwargs["afd_flash_state"] = self.layer_maps[i][
+                    layer.self_attn.v41_layer_name
+                ].shared_state
             ctx.no_compile_layers = {**ctx.no_compile_layers, **self.layer_maps[i]}
             replay = stage.decoder_replay_state
             if replay is not None and replay.empty_tail:
-                model = parent.model.model
+                model = self.backbone(parent.model)
                 ctx.no_compile_layers[model.decoder_replay_layer_name] = partial(
                     _empty_replay, model, replay.layers
                 )
@@ -276,7 +290,8 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             parent.pcp_manager._hidden_restore_idx = self.sampling_restore
         # Hash against contiguous parent requests and their lookback once. Slice
         # the published buffers as views, retaining the producer's per-layer events.
-        inputs.update(parent.prepare_engram())
+        if parent._engram_inputs is not None:
+            inputs.update(parent.prepare_engram())
 
         def forward(**kwargs):
             part = ubatch_state.slices[get_forward_context().ubatch_idx].token_slice

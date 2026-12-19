@@ -1,0 +1,380 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Single-host role supervisor, calibration manifest and acceptance report."""
+
+import csv
+import hashlib
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, suppress
+from importlib.metadata import version
+from pathlib import Path
+
+from afd_plugin.v1.worker.npu.flash_metrics import (
+    A_RANKS,
+    GIB,
+    MIN_STEPS,
+    TOTAL_CARDS,
+    check_forced_load,
+    physical_budget,
+    throughput,
+)
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+RUN = Path(os.environ["AFD_RUN"]).resolve()
+MODEL = Path(os.environ["MODEL_PATH"])
+BUDGET = RUN.parent / "calibration.json"
+INITIAL = int(os.environ["AFD_INITIAL_GIB"]) * GIB
+MARGIN = int(os.environ["AFD_MARGIN_GIB"]) * GIB
+STEPS = int(os.environ["AFD_STEPS"])
+TIMEOUT = 3600
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def save(path, data):
+    tmp = RUN / (path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    tmp.replace(path)
+
+
+def digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def check(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def preflight(native):
+    import torch
+    import torch_npu
+    import deep_gemm  # isort: skip
+    import vllm
+    import vllm_ascend
+
+    manifest = read(Path("/usr/share/vllm-ascend/build-info.json"))["components"]
+    check(
+        manifest["vllm_ascend"]["commit_sha"]
+        == "9191355fcfe9d1c876b52c290932037c56ccbc44"
+        and manifest["vllm"]["commit_sha"]
+        == "4cc0dd4cb95e7cbe783e2532778520cfda95b914",
+        "Wrong image commits",
+    )
+    check(
+        Path(os.environ["ASCEND_HOME_PATH"]).resolve().name == "cann-9.3.0.P253",
+        "Wrong CANN",
+    )
+    check(
+        torch.__version__ == "2.13.0+cpu"
+        and torch_npu.__version__ == "2.13.0.post1+dev20261216"
+        and version("vllm").startswith("0.35.0")
+        and "9191355f" in version("vllm-ascend")
+        and "fd5d22d" in version("deep-gemm-ascend"),
+        "Incorrect runtime versions",
+    )
+    check(torch.npu.device_count() == TOTAL_CARDS, "Expected eight visible NPUs")
+    for module, folder in ((vllm, "vllm"), (vllm_ascend, "vllm-ascend")):
+        check(
+            Path(module.__file__)
+            .resolve()
+            .is_relative_to(Path("/vllm-workspace") / folder),
+            f"Unexpected import {module.__file__}",
+        )
+    check(
+        all(
+            callable(getattr(deep_gemm, k, None))
+            for k in ("mega_mhc", "bf16_mega_gate")
+        ),
+        "DeepGEMM missing",
+    )
+    if not native:
+        from afd_plugin import __file__ as plugin
+        from afd_plugin.compat.npu.ops import ensure_mega_ops_available
+
+        check(Path(plugin).resolve().parent == ROOT / "afd_plugin", "Wrong AFD import")
+        ensure_mega_ops_available()
+        from afd_plugin.v1.worker.npu.flash035 import FlashAttentionWorker
+
+        print("IMPORT", plugin, FlashAttentionWorker.__name__)
+        for op in (
+            "afd_async_atten_send",
+            "afd_async_atten_recv",
+            "afd_async_mega_ffn",
+        ):
+            check(callable(getattr(torch.ops.afd_ascend, op)), f"Missing {op}")
+    config = digest(MODEL / "config.json")
+    check(
+        config == "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+        "Wrong Flash config",
+    )
+    check(
+        digest(MODEL / "tokenizer.json")
+        == "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+        "Wrong Flash tokenizer",
+    )
+    index = MODEL / "model.safetensors.index.json"
+    files = sorted(set(read(index)["weight_map"].values()))
+    check(len(files) == 48, "Expected Flash 1017 48 shards")
+    weights = {}
+    for name in files:
+        stat = (MODEL / name).stat()
+        check(stat.st_size > 8, f"Invalid shard {name}")
+        weights[name] = [stat.st_size, stat.st_mtime_ns]
+    paths = [
+        *HERE.glob("*.py"),
+        ROOT / "afd_va035_offline.sh",
+        *(ROOT / "afd_plugin").rglob("*.py"),
+    ]
+    if not native:
+        paths.extend((ROOT / "afd_plugin").glob("_C_afd_async_mega*.so"))
+        paths.extend(
+            p
+            for p in (ROOT / "afd_plugin/_cann_ops_custom").rglob("*")
+            if p.is_file() and p.suffix in (".so", ".o", ".json")
+        )
+    signature = dict(
+        manifest=manifest,
+        model=str(MODEL.resolve()),
+        config=config,
+        index=digest(index),
+        tokenizer=digest(MODEL / "tokenizer.json"),
+        template=digest(MODEL / "tokenizer_config.json"),
+        weights=weights,
+        source={str(p.relative_to(ROOT)): digest(p) for p in paths},
+        rootinfo=digest(Path("/etc/hccl_rootinfo.json")),
+        initial=INITIAL,
+        margin=MARGIN,
+        role="native" if native else "4A4F",
+        force=not sys.argv[1].endswith("accuracy"),
+        shape=[4096, 2, 2, 4096] if native else [8192, 4, 2, 4096],
+        steps=STEPS,
+        hw=[torch.npu.get_device_name(rank) for rank in range(TOTAL_CARDS)],
+    )
+    check(all("950" in name for name in signature["hw"]), "Expected A5")
+    save(RUN / "preflight.json", signature)
+    print("CHECK_OK", len(files), "shards", signature["hw"][0], MODEL)
+
+
+def supervise(mode, native):
+    # Hold the three sockets simultaneously to obtain distinct ephemeral ports.
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(3)]
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        a, f, union = [s.getsockname()[1] for s in sockets]
+    jobs = {}
+    roles = (
+        [("A", a, "0,1,2,3,4,5,6,7")]
+        if native
+        else [("F", f, "4,5,6,7"), ("A", a, "0,1,2,3")]
+    )
+    try:
+        for role, port, mask in roles:
+            command = [
+                sys.executable,
+                "-B",
+                "-u",
+                "-m",
+                "torch.distributed.run",
+                "--nnodes=1",
+                "--nproc-per-node",
+                str(len(mask.split(","))),
+                "--master-addr",
+                "127.0.0.1",
+                "--master-port",
+                str(port),
+                "--max-restarts=0",
+                str(HERE / "worker.py"),
+                role,
+                mode,
+            ]
+            env = dict(
+                os.environ, ASCEND_RT_VISIBLE_DEVICES=mask, AFD_UNION_PORT=str(union)
+            )
+            if mode == "profile":
+                folder = RUN / "profile" / role
+                folder.mkdir(parents=True)
+                command = [
+                    "msprof",
+                    f"--output={folder}",
+                    "--task-time=l0",
+                    "--aicore-shape=on",
+                    "--ai-core=on",
+                    "--ascendcl=on",
+                    "--runtime-api=off",
+                    "--task-memory=off",
+                    "--msproftx=off",
+                    "--storage-limit=20000MB",
+                    *command,
+                ]
+            print("START", role, mask, port, union, RUN / f"{role}.log")
+            with (RUN / f"{role}.log").open("wb") as log:
+                jobs[role] = subprocess.Popen(
+                    command,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            status = {k: p.poll() for k, p in jobs.items()}
+            errors = sorted(RUN.glob("error_*.txt"), key=lambda p: p.stat().st_mtime_ns)
+            if errors:
+                print("FIRST_WORKER_ERROR", errors[0], errors[0].read_text()[-2400:])
+                raise RuntimeError(f"Worker failed {status}")
+            check(
+                not any(status.values()),
+                f"Role failure {status}, inspect {RUN}/[AF].log",
+            )
+            if all(value == 0 for value in status.values()):
+                break
+            check(time.monotonic() < deadline, "Job deadline exceeded")
+            time.sleep(0.5)
+    finally:
+        active = (
+            list(jobs.values()) if any(p.poll() != 0 for p in jobs.values()) else []
+        )
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for proc in active:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, sig)
+            for proc in active:
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=40 if sig == signal.SIGTERM else 5)
+
+
+def summary(mode, native, signature):
+    width = TOTAL_CARDS if native else A_RANKS
+    reports = [read(RUN / f"A{i}.json") for i in range(width)]
+    attrs = read(RUN / "preflight.json")
+    common = {k: v for k, v in attrs.items() if k not in {"source", "shape", "role"}}
+    identity = hashlib.sha256(json.dumps(common, sort_keys=True).encode()).hexdigest()
+    results = dict(mode=mode, run=str(RUN), signature=signature, compare_key=identity)
+    if not native:
+        ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
+        check(len({f["submissions"] for f in ffn}) == 1, "F post counts disagree")
+        results["F_free_GiB"] = [round(r["memory"]["free"] / GIB, 2) for r in ffn]
+        results["F_routes_all_phases"] = [sum(f["per_expert"]) for f in ffn]
+        if mode != "smoke":
+            check(
+                sum(r["sent"] + r["drain_tasks"] for r in reports)
+                == ffn[0]["submissions"],
+                "Drain mismatch",
+            )
+            results["stages"] = reports[0]["stages"]
+            results["A_free_GiB"] = [
+                round(r["memory"]["free"] / GIB, 2) for r in reports
+            ]
+            for phase in ("steady", "probe", "profile"):
+                if phase in reports[0]:
+                    results[phase + "_routes_per_F"] = check_forced_load(
+                        reports, ffn, phase
+                    )
+            if mode == "calibrate":
+                budget = physical_budget(
+                    [r["memory"] for r in reports], INITIAL, MARGIN
+                )
+                results["kv_bytes"] = budget
+                save(RUN / "calibration.json", results)
+                save(BUDGET, results)
+            if mode in ("benchmark", "profile"):
+                check(
+                    all(
+                        r["memory"]["resident_peak"] + MARGIN <= r["memory"]["total"]
+                        for r in reports
+                    ),
+                    "Insufficient A memory margin on cold restart",
+                )
+    if mode.endswith("accuracy"):
+        answers = [
+            a for kind in ("answers", "choices") for r in reports for a in r[kind]
+        ]
+        results["answers"] = answers
+        check(
+            len(answers) == 2 * TOTAL_CARDS
+            and all(
+                a["actual"] == a["expected"] and a["token"] == a["expected_id"]
+                for a in answers
+            ),
+            f"Incorrect answers {answers}",
+        )
+        reference = RUN.parent / "native-accuracy.json"
+        if native:
+            save(reference, results)
+        elif reference.exists() and read(reference).get("compare_key") == identity:
+            check(read(reference)["answers"] == answers, "Different native token IDs")
+            results["native_match"] = True
+    if mode.endswith("benchmark"):
+        results.update(throughput(reports, width))
+        reference = RUN.parent / "native-benchmark.json"
+        if native:
+            save(reference, results)
+        elif reference.exists() and read(reference).get("compare_key") == identity:
+            results["native_reference"] = read(reference)["run"]
+            results["ratio_to_native"] = (
+                results["input_tps"] / read(reference)["input_tps"]
+            )
+    if mode == "profile":
+        found = sorted((RUN / "profile").rglob("op_summary*.csv"))
+        check(
+            all(
+                len(list((RUN / "profile" / role).rglob("op_summary*.csv"))) >= A_RANKS
+                for role in ("A", "F")
+            ),
+            "Missing msprof exports",
+        )
+        with (RUN / "profile_index.csv").open("w") as f:
+            writer = csv.writer(f)
+            writer.writerow(["role", "op_summary"])
+            writer.writerows(
+                (p.relative_to(RUN / "profile").parts[0], str(p)) for p in found
+            )
+        results["profile"] = "3 measured forwards, exclude startup/warmup and drain"
+    save(RUN / "summary.json", results)
+    print("PASS", json.dumps(results, ensure_ascii=False))
+
+
+def stop(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
+    mode = sys.argv[1]
+    native = mode.startswith("native-")
+    check(
+        STEPS > MIN_STEPS and min(INITIAL, MARGIN) > 0, "Invalid calibration parameters"
+    )
+    # Release any runtime resources created by imports before torchrun.
+    if len(sys.argv) > 2 and sys.argv[2] == "preflight":
+        preflight(native)
+        raise SystemExit(0)
+    subprocess.run([sys.executable, "-B", __file__, mode, "preflight"], check=True)
+    signature = read(RUN / "preflight.json")
+    fingerprint = hashlib.sha256(
+        json.dumps(signature, sort_keys=True).encode()
+    ).hexdigest()
+    if mode != "check":
+        kv = INITIAL
+        if mode in ("benchmark", "profile"):
+            check(BUDGET.is_file(), "Run calibrate first")
+            budget = read(BUDGET)
+            check(
+                budget["signature"] == fingerprint, "Stale calibration, rerun calibrate"
+            )
+            kv = budget["kv_bytes"]
+        os.environ["AFD_KV_BYTES"] = str(kv)
+        supervise(mode, native)
+        summary(mode, native, fingerprint)

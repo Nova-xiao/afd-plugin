@@ -466,3 +466,11 @@ Operational material: [NCCL P2P guide](../../gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.m
 [CAM async guide](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md),
 [CAM async Mega (A5) guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md), and
 [connector overview](../../../afd_plugin/connectors/README.md).
+
+## VA035 offline Flash experiment
+
+The [offline A5 connector](../../../recipe/npu/va035/README.md) in
+`async_mega/dsv41.py` binds one shared expert per Recv to the outstanding
+stage ticket. After the last real Recv, all F ranks agree on the maximum posted
+count. A0 sends just enough one-row jobs to retire any outstanding polls.
+Warmup and drain jobs are excluded from throughput accounting.

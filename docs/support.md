@@ -72,3 +72,10 @@ for exact stack pins):
 - GPU/NPU rank topology and connector resource rules are owned by
   [connector contracts](design/module/connector_contracts.md). No canonical
   CUDA container image is recorded.
+
+## VA035 offline Flash experiment
+
+The [offline prototype](../recipe/npu/va035/README.md) targets only
+single-node 4A4F Flash 1017 text prefill with shared Host UVA, PCP1,
+eager two-stage DBO and 128-row replay. Real A5 qualification is pending.
+Earlier validation results on other revisions do not cover this path.

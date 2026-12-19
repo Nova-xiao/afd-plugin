@@ -118,6 +118,12 @@ class AFDConnectorFactory:
 
 
 AFDConnectorFactory.register_connector(
+    "DSV41AsyncMegaAFDConnector",
+    "afd_plugin.connectors.npu.async_mega.dsv41",
+    "DSV41AsyncMegaAFDConnector",
+    attention_moe_device="npu",
+)
+AFDConnectorFactory.register_connector(
     "CAMAsyncMegaAFDConnector",
     "afd_plugin.connectors.npu.async_mega",
     "CAMAsyncMegaAFDConnector",

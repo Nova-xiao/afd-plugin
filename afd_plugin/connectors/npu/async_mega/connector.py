@@ -168,6 +168,8 @@ def validate_mega_config(
 
 class CAMAsyncMegaAFDConnector(AFDConnectorBase):
     extra_info: MegaExtraInfo
+    shared_experts = 0
+    use_router_config = True
 
     @classmethod
     def parse_extra_config(cls, raw: Mapping[str, Any] | None) -> MegaExtraInfo:
@@ -190,11 +192,7 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         role_rank: int,
     ) -> None:
         super().__init__(rank, local_rank, vllm_config, afd_config, role_rank)
-        from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
-            get_mega_model_spec,
-        )
-
-        self.model_spec = get_mega_model_spec(vllm_config)
+        self.model_spec = self.model_spec_for(vllm_config)
         self.attn_size = afd_config.num_attention_ranks
         self.ffn_size = afd_config.num_ffn_ranks
         self.world_rank = (
@@ -218,6 +216,14 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         self._step_lock = threading.Lock()
         self._closed = False
         self._shutdown_store: dist.Store | None = None
+
+    @staticmethod
+    def model_spec_for(config: VllmConfig) -> MegaModelSpec:
+        from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+            get_mega_model_spec,
+        )
+
+        return get_mega_model_spec(config)
 
     @property
     def is_initialized(self) -> bool:
@@ -339,13 +345,13 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                     model.intermediate_size,
                     model.top_k,
                     attn_ranks_per_dp=self.attn_ranks_per_dp,
-                    shared_experts=0,
+                    shared_experts=self.shared_experts,
                     combine_quant_mode=0,
                     activation_parameters=model.activation_parameters,
                 )
             lane = MegaLane(group, buffer)
             self.lane = lane
-            if attention:
+            if attention and self.use_router_config:
                 lane.prepare_force_eplb()
             self.num_ubatches = 1 + int(use_ubatching)
             self.ubatch_tickets = [None] * self.num_ubatches
@@ -422,20 +428,25 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                         "Mega combine requires the matching ubatch ticket"
                     )
                 assert self.lane is not None
-                output = self.ops.atten_recv(ticket, self.lane.buffer)
+                output = self.combine(ticket, self.lane.buffer, ubatch_idx)
                 self.ubatch_tickets[ubatch_idx] = None
                 self.ubatch_outputs[ubatch_idx] = output
         return output
+
+    def combine(
+        self, ticket: DispatchTicket, buffer: SplitBuffer, stage: int
+    ) -> torch.Tensor:
+        return self.ops.atten_recv(ticket, buffer)
 
     def recv_ffn_output(
         self, ref_tensor: torch.Tensor | None = None, ubatch_idx: int = 0, **kwargs
     ) -> torch.Tensor:
         return self._receive(ubatch_idx)
 
-    def execute_next_experts(self) -> None:
+    def execute_next_experts(self) -> torch.Tensor | None:
         with self._step_lock:
             if self._closed:
-                return
+                return None
             lane = self.lane
             assert lane is not None
             # In stream order, the oldest event frees the next submission slot.
@@ -444,18 +455,19 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                 assert self.layered_weights is not None
                 args = (*self.layered_weights, lane.buffer)
                 if lane.stream is None:
-                    self.ops.mega_ffn(*args)
+                    counts = self.ops.mega_ffn(*args)
                     torch.npu.synchronize()
                 else:
                     with torch.npu.stream(lane.stream):
-                        self.ops.mega_ffn(*args)
+                        counts = self.ops.mega_ffn(*args)
                         completion = (
                             lane.completions.popleft() if full else torch.npu.Event()
                         )
                         completion.record(lane.stream)
                         lane.completions.append(completion)
-                return
+                return counts
         time.sleep(FFN_QUEUE_POLL_SECONDS)
+        return None
 
     def recv_attn_output(
         self, ubatch_idx: int = 0, **kwargs: Any

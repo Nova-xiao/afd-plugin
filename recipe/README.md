@@ -53,3 +53,9 @@ GPU `prefill_decode_colocation` recipes are short scripts on the shared
 [colocation launcher](gpu/common/README.md): a recipe sets its model,
 connector, default `LAYOUT` and `vllm serve` flags, and the launcher handles
 placement across GPUs and pods. Start a new one from an existing recipe.
+
+## VA035 offline Flash experiment
+
+See the [VA035 A5 4A4F instructions](npu/va035/README.md) for the
+experimental text-only offline entry point and the corresponding native
+comparison.

@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import torch
 from torch.distributed import Backend, Store
@@ -77,13 +79,22 @@ def init_afd_process_group(
     unavailable.
     """
 
-    rendezvous_iterator = rendezvous(
-        init_method,
-        rank,
-        world_size,
-        timeout=timeout,
-    )
-    store, rank, world_size = next(rendezvous_iterator)
+    if (
+        os.environ.get("AFD_VA035_OFFLINE") == "1"
+        and group_name == "afd_mega"
+        and init_method.startswith("tcp://")
+    ):
+        # Torchrun owns only the two role stores. Its agent-store flag would
+        # otherwise make even union rank zero connect as a client.
+        url = urlsplit(init_method)
+        if not url.hostname or not url.port:
+            raise ValueError("Missing AFD rendezvous host or port")
+        store = torch.distributed.TCPStore(
+            url.hostname, url.port, world_size, rank == 0, timeout=timeout
+        )
+    else:
+        rendezvous_iterator = rendezvous(init_method, rank, world_size, timeout=timeout)
+        store, rank, world_size = next(rendezvous_iterator)
     store.set_timeout(timeout)
     prefixed_store = PrefixStore(group_name, store)
     if store_callback is not None:

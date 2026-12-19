@@ -612,3 +612,11 @@ The current `AFDForwardContextMetadata` shape, connector reference, native
 child-context adapters, and architecture aliases remain **draft**. They describe the working
 pinned implementation and must not be used as an independent extension promise
 until the linked issues and owner review are complete.
+
+## VA035 offline Flash experiment
+
+The [offline VA035 path](../../../recipe/npu/va035/README.md) binds
+`flash035.py` only while loading the native VL wrapper. Its remote MoE owns
+the BF16 gate. `flash_weights.py` reads MXFP8 shared weights on A and static
+MXFP4 shards on F. Stage-local FlashMLA plan dictionaries and replay buffers
+are separate. The empty stage still writes the cut KV and yields to its peer.

@@ -1,0 +1,74 @@
+# A5 单机 Flash 1017 离线调测
+
+这是待实机验证的 VA035 专用分支。运行前核对[镜像和构建依赖](../../../docs/installation.md#va035-offline-flash-experiment)以及[环境变量](../../../docs/configuration.md#va035-offline-flash-experiment)。
+A 使用 NPU 0–3，DP4、TP1、PCP1、DCP1。F 使用 NPU 4–7，静态 EP4，每层每卡 96 个路由专家。两组均为 PP1。仅运行文本 prefill，真实权重和 tokenizer，关闭 APC，输出一个 token。不要从通用服务入口启动。
+
+## 准备
+
+在联网机器上可用下列命令从个人 fork 重建单分支 bundle。已下载 bundle 时可跳过此步。
+
+```bash
+GIT_LFS_SKIP_SMUDGE=1 git clone --single-branch -b feat/va035-dsv41-a5 \
+  https://github.com/lqy16/afd-plugin.git afd-export
+git -C afd-export bundle create ../afd-va035.bundle refs/heads/feat/va035-dsv41-a5
+sha256sum afd-va035.bundle > afd-va035.bundle.sha256
+```
+
+将两个文件按二进制传到宿主机与容器同路径挂载的工作目录。进入该目录，将 CONTAINER 设为目标容器名后执行下列命令。历史 LFS 数据集与本次测试无关。无需把任何数据集下载到 A5。
+
+```bash
+sha256sum -c afd-va035.bundle.sha256
+GIT_LFS_SKIP_SMUDGE=1 git clone --single-branch -b feat/va035-dsv41-a5 afd-va035.bundle afd-va035
+cd afd-va035
+git rev-parse HEAD
+export CONTAINER=vllm035_dsv41
+export MODEL_PATH=/mnt/xds/sfs/DeepSeek-V4.1-Flash-1017/v1
+bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
+```
+
+脚本在宿主机调用 `docker exec`。编译只在此 checkout 重建 AFD 自有 OPP 和 Mega 绑定，复用容器内的依赖。没有全局 pip 安装。已有构建产物若需留存，请使用独立 checkout。缺少 pybind11 时，可将`pybind11-2.13.6-py3-none-any.whl` 放在仓库上一层。脚本会核对哈希并离线安装到当次构建目录。沿用默认 HCCL 拓扑及自动端口，不需要额外定义 shell 函数。
+
+## 建议顺序
+
+每次只运行一条。确认 8 卡空闲、宿主机有足够内存容纳约 190 GiB 的共享 Engram 表及其他进程，检查共享内存、memlock 和容器内存额度。构建及预检不执行模型。首次 JIT 可能较慢。每条命令均打印新的 `RUN_DIR`。
+
+```bash
+bash afd_va035_offline.sh smoke
+bash afd_va035_offline.sh native-accuracy
+bash afd_va035_offline.sh accuracy
+bash afd_va035_offline.sh calibrate
+bash afd_va035_offline.sh native-benchmark
+bash afd_va035_offline.sh benchmark
+bash afd_va035_offline.sh profile
+```
+
+| 命令 | 判断依据 |
+| --- | --- |
+| `smoke` | 4A4F 加载第一层真实专家，重复同一 128 行输入，核验输出有限、非零、可复现，观察排空和退出。建议连跑两次 |
+| `native-accuracy` | 可选。DP8 原生 VA 每卡一长一短，保存 16 个首 token |
+| `accuracy` | 关闭专家强均，使用独立的保守 KV。每个 A 两道 4K 题和两道短选择题，验证首 token 和单条 4K 的空尾。已有同配置原生答案时还核对 token ID |
+| `calibrate` | 强均开启，先用保守 KV，覆盖满批、单条、不同长度及不同 DP 进度，再运行连续请求。按最紧张 A 卡生成校准文件 |
+| `native-benchmark` | 可选。原生 VA DP8 每卡每批 4K，保留原生 384+32 专家配置，作为同工作量对照 |
+| `benchmark` | 重新启动，核对校准签名，使用正式 KV。各 A 满批 8192 行、四个请求槽、两级异步队列、两个 DBO 微批。端到端吞吐按整机 8 卡折算 |
+| `profile` | 单独运行 msprof。检查 `profile_index.csv` 和各角色目录，使用预热后最后三次真实满批。采集包含初始化和排空，禁止用此轮计算性能 |
+
+若只调 AFD，可暂时跳过两条 native 命令。缺失对照时不能声称已和原生结果一致。性能模式真实计算 Gate，只替换专家 ID，输出不能用于精度验证。
+
+## 结果解释
+
+- `effective0.json` 记录生效配置。VA 原生配置阶段不启用双微批，专用 Worker 在分配工作区之前启用，创建两个微批。A 先装载语言模型和共享专家，F 只加载 MXFP4 分片。F 就绪后 A 才能做早期试跑。
+- `A0.json` 至 `A3.json` 记录路径、微批行数、调度、NPU 耗时和墙钟完成时间。单条 4K 应拆成 2048+2048 行，尾部 0+128 行。两条 4K 应拆成 4096+4096 行，尾部 128+128 行。异步调度下对照 `probe.schedules` 中的在途请求和分配量。计时覆盖第一个微批进入语言模型至最后一个微批退出。每步不加跨 DP 屏障。
+- `fusion0.json` 记录 A0 的第 0、20、39 层首行。额外发送路由权重全零的同一行来隔离共享输出，计算观测合并值减共享值，再同 CPU 解包权重计算的 FP32 参考比较。参考没有模拟所有中间舍入。相对 L2 小于 0.15、余弦大于 0.99 为初步排错阈值，不能替代完整精度评测。Gate 排名分和权重的最大误差阈值均为 0.001。
+- `F0.json` 至 `F3.json` 记录真实 F 内核导出的接收量。相同窗口内每个 F 对每个 4K 微批应接收 6144 条路由，每个 128 行尾批 192 条。各 F 接收顺序允许不同。结束时 A0 用少量单行任务收回提前投递的 F 内核，计时和有效请求排除这些任务。
+- `calibration.json` 只供同签名的强均压测和采集使用。KV 按物理 storage 去重。取 KV 创建前峰值与 KV 驻留峰值减实际 KV 二者较大值，再从每卡 92% 显存上限扣除该值和安全余量。非 Torch 占用来自边界采样，可能漏掉短时峰值。冷启动必须另验。在进入真实压测前发生 OOM，先核对外部占用、KV 规格和日志，避免直接上调预算。
+- `summary.json` 的 `input_tps` 取所有 A 的首、末完成时间交集，统计左开右闭区间内已完成的输入 token。先预热 10 批，再独立检查每 DP 10 请求，默认稳态 120 批。交集少于每 A 100 个满批工作量时增大 `AFD_STEPS` 并重新校准。`including_drain_tps` 含请求提交和输出排空。原生对照运行后可读 `ratio_to_native`。没有完成实机验收前，所有结果都按调试数据处理。
+
+## 出错时
+
+先看首个 `error_A*.txt` 或 `error_F*.txt`，再看 `A.log`、`F.log` 和 `run.log`。汇总缺失时不要手动拼接旧目录。若进程被外部终止，先用 `npu-smi info` 确认两组已退出，再复测。
+
+```bash
+R=$(ls -td ../afd_va035_runs/*/ | head -1)
+tail -40 "$R/run.log"
+grep -Eh 'AFD_READY|AFD_A_MODEL_OK|F_LOAD|Error:|Exception:' "$R"/[AF].log | tail -30
+```

@@ -152,6 +152,7 @@ def connector_class():
             "send_attn_output",
             "recv_ffn_output",
             "_receive",
+            "combine",
             "dp_members",
             "execute_next_experts",
             "close",

@@ -6,6 +6,8 @@ owners:
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
 primary_code_paths:
+  - "afd_plugin/v1/worker/npu/flash035.py"
+  - "afd_plugin/v1/worker/npu/flash_metrics.py"
   - "afd_plugin/v1/worker/attention_metadata.py"
   - "afd_plugin/v1/worker/attention_model_runner_v2.py"
   - "afd_plugin/v1/worker/attention_worker.py"
@@ -24,6 +26,7 @@ depends_on:
   - "execution_platforms.md"
   - "compatibility_and_patches.md"
 validation_paths:
+  - "tests/unit/v1/worker/npu/test_flash_metrics.py"
   - "tests/unit/v1/worker/npu/test_dspark_speculator.py"
   - "tests/unit/v1/worker/test_attention_model_runner.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
@@ -375,3 +378,11 @@ ownership, or transfer metadata/state shape. See
 [#86](https://github.com/vllm-project/afd-plugin/issues/86),
 [#88](https://github.com/vllm-project/afd-plugin/issues/88), and
 [#105](https://github.com/vllm-project/afd-plugin/issues/105).
+
+## VA035 offline Flash experiment
+
+The [VA035 offline experiment](../../../recipe/npu/va035/README.md) uses
+`FlashAttentionWorker` to allocate two workspaces after Ascend configuration.
+`FlashRunner` keeps native KV planning and uses local dispatch for independent
+A ranks. `flash_metrics.py` checks submitted rows, physical budgets and common
+completion windows. The native early profile is capped at one lane.
