@@ -129,6 +129,8 @@ struct Params {
     WorkspaceInfo workspaceInfo;
     PeermemInfo peermemInfo;
     MegaFusedMoeTilingData *tilingData;
+    // Per-core state. Each launch creates a fresh Params and claims exactly one DP generation.
+    mutable uint32_t combineOutputGrants = 0U;
 #if defined(ENABLE_MEGA_FUSED_MOE_LAYERED_KERNEL)
     CombineCommParams combineCommParams;
 #endif
