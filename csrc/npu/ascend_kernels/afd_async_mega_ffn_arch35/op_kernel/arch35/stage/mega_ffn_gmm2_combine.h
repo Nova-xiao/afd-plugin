@@ -91,7 +91,13 @@ __aicore__ inline void CombineTokens(uint32_t nLoc, uint32_t n, LocalTensor<int3
     ub2GmParams.blockLen = Get<N_VALUE>(actualBlockShape) * sizeof(ElementMMadOut2);
     for (int32_t tileIdx = 0; tileIdx < lenTile; ++tileIdx) {
         CombineTokenRoute route = LoadCombineTokenRoute(metaInfoTensor, static_cast<uint32_t>(tileIdx));
-        SplitWaitOutputSlot(params, route.dstRankId);
+        // Cache successful waits only. Members beyond the mask use the original wait on every row.
+        const uint32_t member = route.dstRankId - params.tilingData->splitDpStart;
+        const uint32_t grant = member < sizeof(uint32_t) * BITS_PER_BYTE ? (1U << member) : 0U;
+        if ((params.combineOutputGrants & grant) == 0U) {
+            SplitWaitOutputSlot(params, route.dstRankId);
+            params.combineOutputGrants |= grant;
+        }
         gmRemoteD.SetGlobalBuffer(
             reinterpret_cast<__gm__ ElementMMadOut2 *>(GetRankWinAddrWithOffset(route.dstRankId, gmRemoteBaseOffset)));
         uint64_t gmDstOffset = GetCombineDstRowIndex(route, params) * n + nLoc;
