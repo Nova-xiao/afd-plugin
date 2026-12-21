@@ -39,8 +39,59 @@ struct TokenDispatchConfig {
     uint32_t quantTokenScaleAlignBytes;
 };
 
+// One descriptor per AIV1, valid only after the prior batch drained to full GM rows.
+// This stores token identity, not the top-k slot. Every new route keeps its own slot.
+struct DrainedDispatchBatch {
+    int32_t source = -1;
+    int32_t count = 0;
+    int32_t row = 0;
+    int32_t first = 0;
+    int32_t step = 0;
+    int32_t next = 0;
+    int32_t last = 0;
+    int32_t stride = 0;
+    bool candidate = false;
+    bool regular = false;
+
+    __aicore__ inline void Begin(int32_t src, int32_t size, int32_t dst, bool supported)
+    {
+        candidate = supported && src == source && size == count && row + count <= dst;
+        regular = supported;
+        next = first;
+        stride = 0;
+    }
+
+    __aicore__ inline bool Match(int32_t i, int32_t token)
+    {
+        // next is the verified old token at i. New data never changes this prediction.
+        bool hit = candidate && token == next;
+        if (candidate && i + 1 < count) {
+            next += step;
+        }
+        if (i == 0) {
+            first = token;
+        } else if (i == 1) {
+            stride = token - last;
+            regular = regular && stride >= 0;
+        } else {
+            regular = regular && token - last == stride;
+        }
+        last = token;
+        return hit;
+    }
+
+    __aicore__ inline void Commit(int32_t src, int32_t size, int32_t dst)
+    {
+        source = regular ? src : -1;
+        count = regular ? size : 0;
+        row = dst;
+        step = stride;
+    }
+};
+
 template <typename ActivationType>
 struct TokenDispatchScratch {
+    DrainedDispatchBatch drained{};
     GlobalTensor<int32_t> expertRevNumsGlobalTensor;
     GlobalTensor<int32_t> cumsumInfoGlobalTensor;
     LocalTensor<int32_t> validTopkIndexTensor;
@@ -88,7 +139,7 @@ template <bool IsBufferReuse, bool TopkWeightsPrefetch, typename ActivationType>
 __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig &context, const Params &params,
                                                      TokenDispatchScratch<ActivationType> &scratch, int32_t bufferIdx,
                                                      int32_t topkIndex, int32_t remoteRankIdx,
-                                                     GlobalTensor<ActivationType> &remoteRankGlobalTensor)
+                                                     GlobalTensor<ActivationType> &remoteRankGlobalTensor, int32_t ordinal)
 {
     TEventID eventId = static_cast<TEventID>(bufferIdx);
     LocalTensor<ActivationType> copyTmpTensor = GetDispatchCopyBuffer(context, scratch, bufferIdx);
@@ -98,7 +149,20 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig &
     if constexpr (IsBufferReuse) {
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
     }
-    DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
+    if (scratch.drained.Match(ordinal, tokenIndex)) {
+        // Source and token were checked on this core. Do not reuse old metadata.
+        uint64_t previous = static_cast<uint64_t>(scratch.drained.row) + static_cast<uint64_t>(ordinal);
+        GlobalTensor<ActivationType> priorData;
+        GlobalTensor<ActivationType> priorScales;
+        priorData.SetGlobalBuffer(reinterpret_cast<__gm__ ActivationType *>(
+            params.workspaceInfo.dispatchRevDataPtr + previous * context.quantTokenAlignBytes));
+        priorScales.SetGlobalBuffer(reinterpret_cast<__gm__ ActivationType *>(
+            params.workspaceInfo.dispatchRevScalePtr + previous * context.quantScaleAlignBytes));
+        DataCopy(copyTmpTensor, priorData, context.quantTokenAlignBytes);
+        DataCopy(copyTmpTensor[context.quantTokenAlignBytes], priorScales, context.quantScaleAlignBytes);
+    } else {
+        DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
+    }
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
 
     if constexpr (IsBufferReuse) {
@@ -176,16 +240,27 @@ __aicore__ inline void CopyTokensAndMetaForDispatch(const TokenDispatchConfig &c
     // The only caller enters this function for a non-empty match interval, so copyNum is at least one.
     // DispatchRankTokens completes the compact-index MTE2-to-S synchronization before the first scalar read;
     // the drain below covers cross-call reuse of the copy and metadata rings.
+    const auto *td = params.tilingData;
+    // A launch claims one DP generation. Key the drained rows by absolute source
+    // rank within that DP, even when other DPs share the same FFN ranks.
+    // Without prefetched weights, data and scales occupy separate full GM rows.
+    const bool supported = !TopkWeightsPrefetch && sizeof(ActivationType) == 1U &&
+        sizeof(QuantScaleType) == 1U && td->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
+        td->splitMoeRanks == 4U && SplitMember(td, static_cast<uint32_t>(remoteRankIdx)) &&
+        td->h == 5120U && td->topK == 6U && td->moeExpertPerRank == 96U &&
+        context.quantTokenAlignBytes == scratch.revTokenElemCnt &&
+        context.quantScaleAlignBytes == scratch.revScaleElemCnt;
+    scratch.drained.Begin(remoteRankIdx, copyNum, rowDstOffset, supported);
     int32_t firstTopkIndex = scratch.validTopkIndexTensor.GetValue(copyStartIdx);
     FetchDispatchTokenAndMetaInfo<false, TopkWeightsPrefetch>(context, params, scratch, 0, firstTopkIndex,
-                                                              remoteRankIdx, remoteRankGlobalTensor);
+                                                              remoteRankIdx, remoteRankGlobalTensor, 0);
 
     int32_t firstUseEnd = copyNum < bufferCount ? copyNum : bufferCount;
     for (int32_t issueIdx = 1; issueIdx < firstUseEnd; ++issueIdx) {
         int32_t copyIdx = issueIdx - 1;
         int32_t topkIndex = scratch.validTopkIndexTensor.GetValue(copyStartIdx + issueIdx);
         FetchDispatchTokenAndMetaInfo<false, TopkWeightsPrefetch>(context, params, scratch, issueIdx, topkIndex,
-                                                                  remoteRankIdx, remoteRankGlobalTensor);
+                                                                  remoteRankIdx, remoteRankGlobalTensor, issueIdx);
         StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
             context, params, scratch, copyIdx, tokenRevGlobalTensor, scaleRevGlobalTensor, metaInfoGlobalTensor,
             copyStartIdx, copyIdx);
@@ -197,7 +272,7 @@ __aicore__ inline void CopyTokensAndMetaForDispatch(const TokenDispatchConfig &c
         int32_t copyBufferIdx = copyIdx % bufferCount;
         int32_t topkIndex = scratch.validTopkIndexTensor.GetValue(copyStartIdx + issueIdx);
         FetchDispatchTokenAndMetaInfo<true, TopkWeightsPrefetch>(context, params, scratch, issueBufferIdx, topkIndex,
-                                                                 remoteRankIdx, remoteRankGlobalTensor);
+                                                                 remoteRankIdx, remoteRankGlobalTensor, issueIdx);
         StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
             context, params, scratch, copyBufferIdx, tokenRevGlobalTensor, scaleRevGlobalTensor, metaInfoGlobalTensor,
             copyStartIdx, copyIdx);
@@ -212,6 +287,7 @@ __aicore__ inline void CopyTokensAndMetaForDispatch(const TokenDispatchConfig &c
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
         WaitFlag<AscendC::HardEvent::MTE3_S>(eventId);
     }
+    scratch.drained.Commit(remoteRankIdx, copyNum, rowDstOffset);
 }
 
 // Publish GMM1 tile-ready counts covered by a source-rank segment.
