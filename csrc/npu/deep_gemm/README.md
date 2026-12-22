@@ -1,0 +1,65 @@
+# A5 同步 MegaMoE 基线
+
+本目录提供独立的 `afd_deep_gemm` 模块，供后续拆分异步算子时对照。它使用本目录下的 C++ 扩展、设备头文件和 Ascend JIT。现有 AFD connector、异步 CANN 算子和镜像安装的 `deep_gemm` 保持原样。
+
+## 来源与范围
+
+- AFD 基线为 `feat/va035-dsv41-a5` 的 `6e5ddcd7d62b8bd5c864d9c73042d775cf9aa1eb`。
+- DeepGEMM-Ascend 为 `fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7`，与目标镜像中的 0.1.6+gfd5d22d 对应。保留 [MIT 许可](LICENSE)。
+- DeepJIT 为其子模块 `18fe520b0473fc45d32d2f0e86923da707de19ab`，保留 [MIT 许可](third-party/deep-jit/LICENSE)。只引入 Ascend 后端、编译、缓存、装载与执行所需的头文件。
+- 以 `csrc/apis/mega_moe.hpp`、DeepJIT 的 `python_api.hpp` 和动态生成代码引用的 `deep_gemm/mega_moe.hpp` 为依赖入口。保留 HCCL 对称缓冲区与 URMA 通道。设备侧 11 个头文件和 Python 的 `mega/inference.py` 均与上游逐字节一致。独立 GEMM、Gate、mHC、注意力、CUDA 和上游测试框架不在范围内。
+- 主机侧改动包括独立模块名、局部 pybind 类型、GCC 12 下使用 Torch 自带的 fmt、可选的 libdwfl 符号解析、显式引用布局的整除函数和无设备预编译入口。内核生成与运行时调用共用 `mega_moe_source`。独立版本签名参与 JIT 缓存键。
+
+## 编译与调用
+
+在已有的 `l00961550_vllm035_dsv41` 容器内，从本分支仓库根目录运行。验证环境为 AArch64、Python 3.12、GCC 12、Torch 2.13、torch_npu 2.13、CANN 9.3.0.P253。请使用不含空格或 shell 特殊字符的源码与缓存路径，上游 JIT 通过 shell 调用编译器。
+
+```bash
+bash csrc/npu/deep_gemm/build.sh
+```
+
+此命令将扩展构建到 `afd_deep_gemm/_C*.so`，用全新缓存为 dav-3510 分别预编译容量为 4096 和 128 的内核，检查 ELF 及二次命中，并检查没有初始化 NPU。成功标志为两条 `JIT_OK` 和 `BUILD_OK`。无需安装到系统 Python。修改主机头文件后重新执行构建。设备头文件参与 JIT 哈希。
+
+在其他脚本中使用时先加载运行环境，再显式选择模块。已编译的扩展可通过以下方式导入。
+
+```bash
+source csrc/npu/deep_gemm/env.sh
+export PYTHONPATH="$PWD/csrc/npu/deep_gemm${PYTHONPATH:+:$PYTHONPATH}"
+python3 -c 'import afd_deep_gemm as dg; print(dg.__version__, dg._C.__file__)'
+```
+
+使用 `dg.SymmBuffer`、`dg.transform_weights_for_mega_moe`、`dg.fp8_fp4_mega_moe`。输入格式、共享专家、累计计数、可选 RMSNorm、低延迟选择和缓冲区复用的约束见 [inference.py](afd_deep_gemm/mega/inference.py)。保留 `set_dry_run` 和 `get_jit`。独立的 `dg.precompile(..., arch=3510)` 只编译并返回缓存目录，无需 HCCL 进程组。正常执行按当前设备探测架构。
+
+## 八卡对比
+
+确认 0–7 卡均已空闲并可独占后再从容器内运行。通过 V6 使用下文的 `--npu` 命令即可自动等候空闲。
+
+```bash
+bash csrc/npu/deep_gemm/compare.sh --warmup 10 --steps 100
+```
+
+从开发机的 `npu-relay6` 目录使用已登记仓库时，等价流程如下。
+
+```bash
+./relay run afd-dg-megamoe --wait --timeout 1800 -- bash csrc/npu/deep_gemm/build.sh
+./relay ranks
+./relay run afd-dg-megamoe --npu --wait --timeout 7200 -- bash csrc/npu/deep_gemm/compare.sh
+```
+
+每个后端使用独立的 8 进程 HCCL 作业和独立缓存。先复制镜像 `/opt/deep-build-cache/dg_jit` 下唯一匹配的预编译项，再分别从空缓存运行镜像版本与迁移版本。脚本针对上述镜像，缺失预编译项会报错。输出目录为 `build/ab.*/`，含三个后端的日志、逐卡 JSON、内核和 `summary.json`。临时的 BF16 参考张量在脚本退出时清理。
+
+- EP8，416 个路由专家、1 个共享专家、Top6、隐藏维 5120、中间维 2304。FP8 激活及共享权重、FP4 路由权重、BF16 输出，SwiGLU clamp 为 7。使用固定种子合成张量，按固定专家排列均衡路由。没有加载模型权重。
+- 实测 4096 行 prefill 及 128 行 bounded replay 对应的单次算子调用，复用同一容量 4096 的缓冲区，使用默认低延迟选择。独立的容量 128 编译检查不参与性能对比。
+- 逐卡核对变换后权重和输入 SHA-256、每个专家实际接收数、输出有限性、重复运行和参考输出 BF16 位模式。还核对生成的内核源码及编译选项。JIT、转换、准备输入和带累计计数的校验调用都在计时区间外。
+- 每步取 8 卡本地 NPU Event 间隔的最大值，再统计均值、p50、p95。吞吐为每卡行数乘 8 再除以平均秒数。只衡量同步算子，不能直接换算成多层模型的端到端吞吐。
+
+## 首次实测
+
+代码提交 `0f40f9b9`，2026-12-22，8 张 Ascend 950。单位为 ms，均值取上述 100 步。两档的路由计数通过，所有输出与镜像参考逐位相同。
+
+| 每卡行数 | 镜像预编译 | 镜像重新 JIT | AFD 重新 JIT | AFD 相对预编译 |
+|---:|---:|---:|---:|---:|
+| 4096 | 2.472083 | 2.471891 | 2.469732 | −0.095% |
+| 128 | 0.618476 | 0.618892 | 0.618751 | +0.045% |
+
+不同目录下编译会将不同的文件路径写入内核。一次独立复核中，仅添加 `-fmacro-prefix-map=<迁移头文件目录>=<镜像头文件目录>`，迁移版 4096 内核就与镜像的整个 `kernel.o` 逐字节相同。正式计时使用各自真实目录，未做映射。

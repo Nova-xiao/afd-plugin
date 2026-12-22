@@ -355,6 +355,10 @@ CMake extension, and packages `_cann_ops_custom`. Loading remains lazy:
 the connector initializes. The package can therefore be imported without the
 NPU extension, but the CAMP2P data path cannot run without it.
 
+The standalone [A5 synchronous MegaMoE reference](../../../csrc/npu/deep_gemm/README.md)
+has its own host extension, Ascend JIT, and EP8 parity test. It is built explicitly
+and leaves the production connector and the image's DeepGEMM installation unchanged.
+
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
 the four compact dispatch and combine operators built for Ascend 910C.
 Attention owns shared experts and FFN owns routed experts.
