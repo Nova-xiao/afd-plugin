@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack, suppress
+from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     MAX_MODEL_LEN,
     MIN_STEPS,
     TOTAL_CARDS,
+    FlashWorkload,
     check_forced_load,
     physical_budget,
     throughput,
@@ -58,6 +60,11 @@ def check(ok, message):
 
 
 def preflight(native):
+    # Preserve the fixed smoke geometry and original accuracy questions.
+    fixed = sys.argv[1] == "smoke" or sys.argv[1].endswith("accuracy")
+    env = {} if fixed else os.environ
+    workload = FlashWorkload.parse(env, native=native)
+    print("WORKLOAD", asdict(workload), flush=True)
     import torch
     import torch_npu
     import deep_gemm  # isort: skip
@@ -167,7 +174,7 @@ def preflight(native):
         margin=MARGIN,
         role="native" if native else "4A4F",
         force=not sys.argv[1].endswith("accuracy"),
-        shape=[4096, 2, 2, 4096] if native else [8192, 4, 2, 4096],
+        shape=asdict(workload),
         steps=STEPS,
         hw=[torch.npu.get_device_name(rank) for rank in range(TOTAL_CARDS)],
     )
@@ -274,8 +281,20 @@ def summary(mode, native, signature):
     reports = [read(RUN / f"A{i}.json") for i in range(width)]
     attrs = read(RUN / "preflight.json")
     common = {k: v for k, v in attrs.items() if k not in {"source", "shape", "role"}}
+    # Allow different budgets for a uniform input length. Skewed experiments
+    # require an explicit comparison, never reuse an unrelated native result.
+    shape = attrs["shape"]
+    common["input_length"] = shape["lengths"][0]
+    if len(set(shape["lengths"])) > 1 or len(set(shape["batches"])) > 1:
+        common["dp_load"] = shape
     identity = hashlib.sha256(json.dumps(common, sort_keys=True).encode()).hexdigest()
-    results = dict(mode=mode, run=str(RUN), signature=signature, compare_key=identity)
+    results = dict(
+        mode=mode,
+        run=str(RUN),
+        signature=signature,
+        compare_key=identity,
+        workload=shape,
+    )
     if mode != "smoke":
         workspaces = ("workspace_s0",) if native else ("workspace_s0", "workspace_s1")
         results["first_generate_min_calls"] = {
@@ -368,6 +387,7 @@ def summary(mode, native, signature):
             save(reference, results)
         elif reference.exists() and read(reference).get("compare_key") == identity:
             results["native_reference"] = read(reference)["run"]
+            results["native_workload"] = read(reference)["workload"]
             results["ratio_to_native"] = (
                 results["input_tps"] / read(reference)["input_tps"]
             )

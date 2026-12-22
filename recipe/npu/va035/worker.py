@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """One torchrun child. All workload inputs are local and tokenized."""
 
+import json
 import os
 import random
 import sys
@@ -18,10 +19,13 @@ from roles import RANK, ROOT, RUN, memory, save, standalone
 
 from afd_plugin.v1.worker.npu.flash_metrics import (
     A_RANKS,
+    ASYNC_DEPTH,
+    CUT,
     LAYERS,
     MAX_MODEL_LEN,
     PROMPT,
     TOTAL_CARDS,
+    FlashWorkload,
     check_flashmla_workspace,
     verify_stages,
 )
@@ -213,7 +217,7 @@ def verify_answers(tok, expected, results):
     return rows
 
 
-def options(native, force):
+def options(native, force, workload: FlashWorkload):
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     kv = int(os.environ["AFD_KV_BYTES"])
@@ -244,23 +248,26 @@ def options(native, force):
             communicator="torch_gloo",
         ),
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=4096 if native else 8192,
-        max_num_seqs=2 if native else 4,
+        max_num_batched_tokens=workload.mbt,
+        max_num_seqs=workload.slots,
         block_size=128,
         gpu_memory_utilization=0.92,
-        # Both token budgets are smaller than the C1 candidate span.
-        # The full batches still fit in a single scheduler step.
         enable_chunked_prefill=True,
         enable_prefix_caching=False,
         enforce_eager=True,
         async_scheduling=True,
-        async_scheduling_depth=2,
+        async_scheduling_depth=ASYNC_DEPTH,
         swa_bounded_replay=True,
         moe_backend="deep_gemm_mega_moe",
         sparse_indexer_topk_backend="deep_select",
         attention_backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41,
         additional_config={"enable_force_eplb": force, "force_eplb_peak_to_mean": 1.0},
     )
+    # Allocation geometry stays identical on all ranks. Limit the scheduler
+    # itself so a continuously queued short rank cannot refill up to MBT.
+    scheduled = workload.lengths[RANK] * workload.batches[RANK]
+    if scheduled < workload.mbt:
+        opts["max_num_scheduled_tokens"] = scheduled
     if not native:
         opts.update(
             worker_cls="afd_plugin.v1.worker.npu.flash035.FlashAttentionWorker",
@@ -271,8 +278,10 @@ def options(native, force):
     return opts
 
 
-def measured(llm, runner, requests, sp, group, *, schedule=False):
+def measured(llm, runner, requests, sp, group, workload, *, schedule=False):
     """One pair of NPU markers around all child forwards of each MRV2 call."""
+    length, batch = workload.lengths[RANK], workload.batches[RANK]
+    tokens = length * batch
     engine = llm.llm_engine
     core = engine.engine_core.engine_core
     language = runner.model.language_model
@@ -356,7 +365,7 @@ def measured(llm, runner, requests, sp, group, *, schedule=False):
     check(
         len(completed) == len(results) == len(requests)
         and all(
-            len(q.prompt_token_ids) == PROMPT
+            len(q.prompt_token_ids) == length
             and not q.num_cached_tokens
             and len(q.outputs[0].token_ids) == 1
             for q in results
@@ -379,15 +388,17 @@ def measured(llm, runner, requests, sp, group, *, schedule=False):
         last = stop
         if pair["tokens"]:
             real = stop
-            expected = [4096] if not hasattr(runner, "connector") else [4096, 4096]
+            expected = [tokens] if connector is None else [tokens // 2] * 2
             check(
                 pair["rows"] == expected and pair["tokens"] == sum(expected),
                 f"Actual batch {pair}",
             )
     check(
-        sum(c["tokens"] for c in calls) == len(requests) * PROMPT, "Real token mismatch"
+        sum(c["tokens"] for c in calls) == len(requests) * length, "Real token mismatch"
     )
     return dict(
+        input_len=length,
+        batch_size=batch,
         first_task=first_task,
         end_task=connector.dispatched if connector else 0,
         start_ns=t0,
@@ -497,7 +508,7 @@ def compare_slots(llm, runner, requests, expected, sp, tok):
     return checks
 
 
-def run(mode):
+def run(mode, workload: FlashWorkload):
     from vllm import LLM, SamplingParams
     from vllm.distributed.parallel_state import get_dp_group
     from vllm_ascend.ascend_config import get_ascend_config
@@ -507,7 +518,10 @@ def run(mode):
     accuracy = mode.endswith("accuracy")
     width = TOTAL_CARDS if native else A_RANKS
     check(torch.npu.device_count() == width, "NPU mask mismatch")
-    opts = options(native, not accuracy)
+    opts = options(native, not accuracy, workload)
+    batch = workload.batches[RANK]
+    length = workload.lengths[RANK]
+    stages = 1 if native else 2
     if RANK == 0:
         save(RUN / "requested.json", opts)
     llm = LLM(**opts)
@@ -528,6 +542,7 @@ def run(mode):
         dbo=p.enable_dbo,
         depth=core.batch_queue_size,
         slots=core.scheduler.max_num_active_reqs,
+        mbt=sc.max_num_batched_tokens,
         budget=core.scheduler.max_num_scheduled_tokens,
         max_model_len=cfg.model_config.max_model_len,
         async_scheduling=sc.async_scheduling,
@@ -559,7 +574,8 @@ def run(mode):
         and not cfg.cache_config.enable_prefix_caching
         and effective["bounded"]
         and effective["engram"]
-        and effective["budget"] == opts["max_num_batched_tokens"]
+        and effective["mbt"] == workload.mbt
+        and effective["budget"] == batch * length
         and effective["slots"] == opts["max_num_seqs"]
         and effective["max_model_len"] == MAX_MODEL_LEN
         and effective["chunked"] == opts["enable_chunked_prefill"]
@@ -576,16 +592,25 @@ def run(mode):
             and effective["thresholds"] == [8, 2]
             and (conn.lane.force_eplb_ids is not None) == force
             and effective["kv"] == opts["kv_cache_memory_bytes"]
-            and conn.lane.buffer.layout.capacity == 4096,
+            and conn.lane.buffer.layout.capacity == (workload.mbt + 1) // 2,
             "DBO, force, capacity or KV differs",
         )
         # InprocClient.dp_engines_running() is local False. Keep the actual
         # DP group for startup/teardown, disable only engine idle alignment.
         engine.dp_group = None
     tok = llm.get_tokenizer()
-    batch = 1 if native else 2
-    items = [prompt_4k(tok, batch * RANK + i) for i in range(batch)]
-    requests = [{"prompt_token_ids": ids} for _, ids, _ in items]
+    # Cycle through the original eight templates for large performance batches.
+    # The accuracy path always retains its exact 4K inputs and answer mapping.
+    offset = sum(workload.batches[:RANK])
+    items = [
+        prompt_4k(tok, (offset + i) % TOTAL_CARDS)
+        for i in range(min(TOTAL_CARDS, batch))
+    ]
+    repeats = (length + PROMPT - 1) // PROMPT
+    requests = [
+        {"prompt_token_ids": (items[i % len(items)][1] * repeats)[:length]}
+        for i in range(batch)
+    ]
     sp = SamplingParams(max_tokens=1, temperature=0, skip_special_tokens=False)
     report = dict(rank=RANK, config=effective)
     if not native:
@@ -604,27 +629,33 @@ def run(mode):
         )
         report["path"] = dict(counts)
         save(RUN / f"path{RANK}.json", report["path"])
-        # Each 4K forward visits eight index sources. The C1 producer
-        # additionally selects candidate blocks before selecting positions.
-        sources = len(cfg.model_config.hf_text_config.index_source_layer_ids)
-        check(
-            counts["mqa"] >= batch * sources
-            and counts["topk"] >= batch * (sources + 1),
-            f"Missing MQA + DeepSelect calls for {batch} x 4K: {counts}",
+        # Count actual microbatches, not requests. A stage with no retained
+        # suffix skips the last 20 layers and still hands off to its peer.
+        layers = (
+            [LAYERS if tail else CUT for tail in report["stages"][0]["tails"]]
+            if conn
+            else [LAYERS]
         )
+        if length >= PROMPT and all(n == LAYERS for n in layers):
+            sources = len(cfg.model_config.hf_text_config.index_source_layer_ids)
+            check(
+                counts["mqa"] >= stages * sources
+                and counts["topk"] >= stages * (sources + 1),
+                f"Missing MQA + DeepSelect calls for {batch} x {length}: {counts}",
+            )
         check(
-            counts["prefill"] >= batch * LAYERS
+            counts["prefill"] >= sum(layers)
             and counts["packed_qkv"]
             and counts["packed_c2"],
             f"Missing FlashMLA or packed QKV/C2 calls: {counts}",
         )
         check(counts["mega_mhc"] > 0, f"Missing MegaMHC: {counts}")
         check(
-            all(counts[f"workspace_s{s}"] >= LAYERS for s in range(batch)),
+            all(counts[f"workspace_s{s}"] >= n for s, n in enumerate(layers)),
             f"Incomplete per-stage FlashMLA workspace checks: {counts}",
         )
         check(
-            not conn or counts["bf16_mega_gate"] == batch * LAYERS,
+            not conn or counts["bf16_mega_gate"] == sum(layers),
             f"Unexpected AFD MegaGate calls: {counts}",
         )
     if accuracy:
@@ -643,7 +674,9 @@ def run(mode):
             )
         if audit is not None:
             report["fusion"] = audit.verify(conn)
-    if mode in ("accuracy", "calibrate"):
+    if mode == "accuracy" or (
+        mode == "calibrate" and workload == FlashWorkload.parse({}, native=False)
+    ):
         for sizes in ([4096], [4096, 3072]):
             prompts = [
                 {"prompt_token_ids": q["prompt_token_ids"][:n]}
@@ -664,14 +697,28 @@ def run(mode):
         warm = 3 if mode == "profile" else 10
         llm.generate(requests * warm, sp, use_tqdm=False)
         if mode == "profile":
-            report["profile"] = measured(llm, runner, requests * 3, sp, group)
+            report["profile"] = measured(llm, runner, requests * 3, sp, group, workload)
         else:
+            # Use the same number of iterations on every DP, including native
+            # ranks that must participate in each other's expert collectives.
+            probe_steps = max(1, 10 // max(workload.batches))
             report["probe"] = measured(
-                llm, runner, requests * (10 // batch), sp, group, schedule=True
+                llm,
+                runner,
+                requests * probe_steps,
+                sp,
+                group,
+                workload,
+                schedule=True,
             )
             if mode.endswith("benchmark"):
                 report["steady"] = measured(
-                    llm, runner, requests * int(os.environ["AFD_STEPS"]), sp, group
+                    llm,
+                    runner,
+                    requests * int(os.environ["AFD_STEPS"]),
+                    sp,
+                    group,
+                    workload,
                 )
     torch.npu.synchronize()
     if conn:
@@ -693,12 +740,16 @@ def run(mode):
 
 if __name__ == "__main__":
     role, mode = sys.argv[1:]
+    shape = json.loads((RUN / "preflight.json").read_text())["shape"]
+    workload = FlashWorkload(
+        shape["mbt"], tuple(shape["lengths"]), tuple(shape["batches"])
+    )
     try:
         if role == "F" or mode == "smoke":
             with torch.inference_mode():
-                standalone(role, mode == "smoke")
+                standalone(role, mode == "smoke", workload)
         else:
-            run(mode)
+            run(mode, workload)
     except BaseException:
         error = RUN / f"error_{role}{RANK}.txt"
         pending = error.with_suffix(".tmp")

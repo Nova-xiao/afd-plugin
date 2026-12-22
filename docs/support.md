@@ -77,5 +77,7 @@ for exact stack pins):
 
 The [offline prototype](../recipe/npu/va035/README.md) targets only
 single-node 4A4F Flash 1017 text prefill with shared Host UVA, PCP1,
-eager two-stage DBO and 128-row replay. Real A5 qualification is pending.
+eager two-stage DBO and 128-row replay. Configurable token budgets and
+per-DP prompt lengths and batch sizes are experimental offline controls.
+A5 qualification of these workload variations is pending.
 Earlier validation results on other revisions do not cover this path.

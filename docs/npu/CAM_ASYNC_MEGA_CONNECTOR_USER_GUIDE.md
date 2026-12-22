@@ -144,4 +144,6 @@ the following device behaviors beyond the host suite and 2A2F configuration:
 
 Use the [dedicated offline recipe](../../recipe/npu/va035/README.md)
 for fused shared experts on A. The older service commands in this guide
-do not exercise the VA035 offline worker.
+do not exercise the VA035 offline worker. The [offline workload controls](../configuration.md#va035-offline-flash-experiment)
+set a common Attention token capacity before DBO and a separate scheduling
+limit per DP. The single FFN lane and shared window protocol stay unchanged.

@@ -5,6 +5,9 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass
 from statistics import median
 
 GIB = 1 << 30
@@ -17,6 +20,65 @@ MIN_STEPS = 100
 REPLAY_WINDOW = 128
 CUT = 20
 LAYERS = 40
+TOP_K = 6
+ASYNC_DEPTH = 2
+
+
+@dataclass(frozen=True)
+class FlashWorkload:
+    """One common allocation and fixed, independently scheduled DP loads."""
+
+    mbt: int
+    lengths: tuple[int, ...]
+    batches: tuple[int, ...]
+
+    @property
+    def slots(self) -> int:
+        return ASYNC_DEPTH * max(self.batches)
+
+    @classmethod
+    def parse(cls, env: Mapping[str, str], *, native: bool) -> FlashWorkload:
+        width = TOTAL_CARDS if native else A_RANKS
+        key = "NATIVE_MBT" if native else "AFD_MBT"
+        mbt = int(env.get(key, str(PROMPT * (TOTAL_CARDS // width))))
+
+        def vector(name: str, default: int) -> tuple[int, ...]:
+            raw = env.get(name, "")
+            if not raw:
+                return (default,) * width
+            try:
+                values = tuple(int(x) for x in raw.split(","))
+            except ValueError as exc:
+                raise ValueError(
+                    f"{name} expects {width} comma-separated integers"
+                ) from exc
+            if len(values) != width or min(values) <= 0:
+                raise ValueError(f"{name} expects {width} positive integers")
+            return values
+
+        lengths = vector("DP_INPUT_LENS", int(env.get("INPUT_LEN", str(PROMPT))))
+        # Half a 128-row block still covers a full forced routing cycle
+        # (64 rows x top-6 = 384 experts), including odd batch splits.
+        if any(
+            n < REPLAY_WINDOW or n % REPLAY_WINDOW or n >= MAX_MODEL_LEN
+            for n in lengths
+        ):
+            raise ValueError(
+                f"INPUT_LEN and DP_INPUT_LENS must be positive multiples "
+                f"of {REPLAY_WINDOW} below {MAX_MODEL_LEN}"
+            )
+        if mbt < max(lengths):
+            raise ValueError(f"{key} must fit the longest prompt")
+        # Shorter ranks must not silently fill their budget with more requests.
+        batches = vector("DP_BATCH_SIZES", mbt // max(lengths))
+        for rank, (n, batch) in enumerate(zip(lengths, batches, strict=True)):
+            if n * batch > mbt:
+                raise ValueError(
+                    f"DP {rank} needs {n * batch} tokens, exceeding {key}={mbt}"
+                )
+        if ASYNC_DEPTH * max(batches) > mbt:
+            raise ValueError(f"{key} cannot accommodate the request slots")
+        return cls(mbt, lengths, batches)
 
 
 def check_flashmla_workspace(indices, kv, stage: int) -> None:
@@ -103,26 +165,30 @@ def throughput(reports, width):
     if hi <= lo:
         raise ValueError("DP measurement windows do not overlap")
     counts = [sum(lo < t <= hi for t in b["completed_ns"]) for b in blocks]
-    per_step = TOTAL_CARDS // width
-    for b, count in zip(blocks, counts, strict=True):
+    lengths = [b["input_len"] for b in blocks]
+    for b, count, length in zip(blocks, counts, lengths, strict=True):
+        per_step = b["batch_size"]
         batches = [f["tokens"] for f in b["calls"] if f["tokens"]]
         if (
             not batches
-            or any(n != PROMPT * per_step for n in batches)
-            or sum(batches) != len(b["completed_ns"]) * PROMPT
+            or any(n != length * per_step for n in batches)
+            or sum(batches) != len(b["completed_ns"]) * length
         ):
             raise RuntimeError("Missing requests or underfilled steady batches")
         if count < MIN_STEPS * per_step:
             raise RuntimeError(f"Insufficient overlap {counts}, increase AFD_STEPS")
     wall = (max(b["end_ns"] for b in blocks) - min(b["start_ns"] for b in blocks)) / 1e9
-    tps = sum(counts) * PROMPT * 1e9 / (hi - lo)
+    tokens = [n * length for n, length in zip(counts, lengths, strict=True)]
+    total = sum(len(b["completed_ns"]) * b["input_len"] for b in blocks)
+    tps = sum(tokens) * 1e9 / (hi - lo)
     return dict(
         common_ns=[lo, hi],
         completed=counts,
-        completed_tokens=sum(counts) * PROMPT,
+        completed_tokens=sum(tokens),
+        dp_completed_tokens=tokens,
         input_tps=tps,
         per_card=tps / TOTAL_CARDS,
-        including_drain_tps=sum(len(b["completed_ns"]) for b in blocks) * PROMPT / wall,
+        including_drain_tps=total / wall,
         tails_ms=[(b["end_ns"] - b["completed_ns"][-1]) / 1e6 for b in blocks],
         dp_latency=[latencies(b["calls"]) for b in blocks],
     )
@@ -157,18 +223,23 @@ def check_forced_load(reports, workers, phase):
         raise ValueError("Incomplete 4A4F load reports")
     start = sum(r[phase]["first_task"] for r in reports)
     stop = sum(r[phase]["end_task"] for r in reports)
-    calls = sum(sum(bool(c["tokens"]) for c in r[phase]["calls"]) for r in reports)
-    if calls == 0 or stop - start != calls * LAYERS * 2:
+    expected: Counter[int] = Counter()
+    for report in reports:
+        block = report[phase]
+        calls = sum(bool(c["tokens"]) for c in block["calls"])
+        # The first checked prefill uses the same uniform-length requests on
+        # this DP. An empty replay stage yields without launching an FFN task.
+        layout = report["stages"][0]
+        for key, layers in (("rows", CUT), ("tails", LAYERS - CUT)):
+            for rows in layout[key]:
+                if rows:
+                    expected[rows * TOP_K // A_RANKS] += calls * layers
+    if not expected or stop - start != sum(expected.values()):
         raise RuntimeError(f"Unexpected ticket count {stop - start} in {phase}")
     actual = []
     for ffn in workers:
         counts = ffn["per_task"][start:stop]
-        # 4096*6/4 and 128*6/4. Task order differs between FFN peers.
-        if (
-            len(counts) != stop - start
-            or counts.count(6144) != calls * CUT * 2
-            or counts.count(192) != calls * (LAYERS - CUT) * 2
-        ):
+        if Counter(counts) != expected:
             raise RuntimeError(f"Invalid {phase} expert loads at F{ffn['rank']}")
         actual.append(sum(counts))
     return actual
