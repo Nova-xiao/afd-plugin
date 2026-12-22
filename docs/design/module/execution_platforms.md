@@ -359,8 +359,8 @@ The standalone [A5 synchronous MegaMoE reference](../../../csrc/npu/deep_gemm/RE
 has its own host extension, Ascend JIT, and EP8 parity test. It is built explicitly
 and leaves the production connector and the image's DeepGEMM installation unchanged.
 The [experimental 4A4F split kernels](../../../csrc/npu/deep_gemm/ASYNC.md)
-use the same extension with separate JIT entry points. Send, FFN and Recv have
-offline build evidence only. The VA035 connector continues to use its existing
+use the same extension with separate JIT entry points. The equal-length single-layer test compares 4A4F with native EP4 on synthetic
+inputs, including both DBO slots. The VA035 connector continues to use its existing
 CANN operators.
 
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
