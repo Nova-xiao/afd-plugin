@@ -86,6 +86,8 @@ bash csrc/npu/deep_gemm/compare_cp.sh
 
 ## 跨 batch 比较
 
+[异步 CANN 与 DG 单槽对比](CANN_SINGLE.md)在 4A4F 上逐个发布输入，并核对两套实现的路由数和输出。
+
 [每条路由卡时测试](SWEEP.md)覆盖同步 EP4、EP8 和异步 CP1、CP2、CP4，独立构建每个 A 最多 65536 行的双窗口版本。
 
 ## DP1 CP4 + EP4 上游就绪后的耗时

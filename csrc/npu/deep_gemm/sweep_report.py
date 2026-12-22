@@ -108,7 +108,7 @@ def spread(values):
     return 100 * (max(values) - min(values)) / statistics.mean(values)
 
 
-def collect(group, mode, rows):
+def collect(group, mode, rows, *, slots=SLOTS):
     native = mode.startswith("ep")
     denom = rows * TOPK * (len(group) if native else ATTN)
     rounds = len(group[0]["rounds"])
@@ -154,14 +154,14 @@ def collect(group, mode, rows):
                         "invalid host timestamps",
                     )
                     check(
-                        len(d["ms"]) == SLOTS and all(0 < t < 10000 for t in d["ms"]),
+                        len(d["ms"]) == slots and all(0 < t < 10000 for t in d["ms"]),
                         "invalid stage time",
                     )
                     check(0 < d["sleep_ms"] < 100, "invalid sleep")
                     late += int(
                         d["submitted"] - d["before"] >= d["sleep_ms"] * NS_PER_MS
                     )
-                card_ms = sum(sum(d["ms"]) for d in part) / SLOTS
+                card_ms = sum(sum(d["ms"]) for d in part) / slots
                 pair[k + "_ms"] = card_ms / len(part)
                 pair[k + "_ns"] = card_ms * NS_PER_MS / denom
                 cost += pair[k + "_ns"]

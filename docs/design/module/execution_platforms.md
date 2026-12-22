@@ -371,6 +371,9 @@ The [batch sweep](../../../csrc/npu/deep_gemm/SWEEP.md) builds a separate
 group widths, accounting for every FFN claim in card time per routed token-expert pair.
 The [synchronous reduction experiment](../../../csrc/npu/deep_gemm/REDUCTION_ABC.md)
 compares the original operator with two deferred reductions in a private build.
+The [single-slot comparison](../../../csrc/npu/deep_gemm/CANN_SINGLE.md)
+feeds the installed CANN Send snapshot to DG and measures both asynchronous
+implementations with one batch in flight.
 The VA035 connector continues to use its existing CANN operators.
 
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
