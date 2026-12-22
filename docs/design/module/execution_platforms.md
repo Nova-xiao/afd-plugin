@@ -366,6 +366,9 @@ For CP4, `measure_ready.sh` compares continuous operation with Send, FFN and
 Recv measured after each preceding stage has completed on all participating
 ranks. Its external event timings exclude the intentional delays. Only the
 continuous run measures the pipeline's throughput.
+The [batch sweep](../../../csrc/npu/deep_gemm/SWEEP.md) builds a separate
+64K-per-source extension. It checks native EP4 and EP8 and all three split
+group widths, accounting for every FFN claim in card time per routed token-expert pair.
 The VA035 connector continues to use its existing CANN operators.
 
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
