@@ -2,7 +2,7 @@
 
 本目录提供独立的 `afd_deep_gemm` 模块，供后续拆分异步算子时对照。它使用本目录下的 C++ 扩展、设备头文件和 Ascend JIT。现有 AFD connector、异步 CANN 算子和镜像安装的 `deep_gemm` 保持原样。
 
-异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。
+异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
 ## 来源与范围
 

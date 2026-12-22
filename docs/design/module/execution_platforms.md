@@ -369,6 +369,8 @@ continuous run measures the pipeline's throughput.
 The [batch sweep](../../../csrc/npu/deep_gemm/SWEEP.md) builds a separate
 64K-per-source extension. It checks native EP4 and EP8 and all three split
 group widths, accounting for every FFN claim in card time per routed token-expert pair.
+The [synchronous reduction experiment](../../../csrc/npu/deep_gemm/REDUCTION_ABC.md)
+compares the original operator with two deferred reductions in a private build.
 The VA035 connector continues to use its existing CANN operators.
 
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
