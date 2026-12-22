@@ -6,6 +6,7 @@
 #include <deep_jit/python_api.hpp>
 #include "apis/runtime.hpp"
 #include "apis/mega_moe.hpp"
+#include "apis/async_mega.hpp"
 
 aclrtStream deep_gemm::get_current_npu_stream() {
     return c10_npu::getCurrentNPUStream();
@@ -14,6 +15,7 @@ aclrtStream deep_gemm::get_current_npu_stream() {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::config::register_apis(m);
     deep_gemm::mega_moe::register_apis(m);
+    deep_gemm::mega_moe::split::register_apis(m);
     deep_jit::register_python_api(m, deep_gemm::jit);
     m.def("_precompile", [](const std::string& version, const std::string& root, int arch,
                             uint32_t ranks, uint32_t experts, uint32_t capacity, uint32_t topk,

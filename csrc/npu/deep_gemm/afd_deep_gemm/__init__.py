@@ -1,4 +1,4 @@
-"""DeepGEMM-Ascend's synchronous MegaMoE under an independent module name."""
+"""DeepGEMM-Ascend's MegaMoE under an independent module name."""
 
 from pathlib import Path
 
@@ -16,6 +16,10 @@ from ._C import (
     set_num_sms,
 )
 from .mega import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
+from .mega.async_attn_recv import async_attn_recv
+from .mega.async_attn_send import async_attn_send
+from .mega.async_mega import AsyncMegaBuffer, Ticket
+from .mega.async_mega_ffn import async_mega_ffn
 
 __version__ = "0.1.6+afd.fd5d22d"
 _ROOT = str(Path(__file__).resolve().parent)
@@ -32,6 +36,12 @@ __all__ = [
     "set_npu_arch",
     "set_num_sms",
     "precompile",
+    "precompile_async",
+    "AsyncMegaBuffer",
+    "Ticket",
+    "async_attn_send",
+    "async_mega_ffn",
+    "async_attn_recv",
 ]
 
 
@@ -67,3 +77,11 @@ def precompile(
             fused_rms,
         )
     )
+
+
+def precompile_async(*, arch: int) -> dict[str, Path]:
+    """Build the 4A4F kernels without creating a process group or loading an ELF."""
+    return {
+        name: Path(entry)
+        for name, entry in _C._precompile_async(__version__, _ROOT, arch).items()
+    }
