@@ -358,6 +358,10 @@ NPU extension, but the CAMP2P data path cannot run without it.
 The standalone [A5 synchronous MegaMoE reference](../../../csrc/npu/deep_gemm/README.md)
 has its own host extension, Ascend JIT, and EP8 parity test. It is built explicitly
 and leaves the production connector and the image's DeepGEMM installation unchanged.
+The [experimental 4A4F split kernels](../../../csrc/npu/deep_gemm/ASYNC.md)
+use the same extension with separate JIT entry points. Send, FFN and Recv have
+offline build evidence only. The VA035 connector continues to use its existing
+CANN operators.
 
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
 the four compact dispatch and combine operators built for Ascend 910C.
