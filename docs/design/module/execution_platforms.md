@@ -362,8 +362,11 @@ The [experimental 4A4F split kernels](../../../csrc/npu/deep_gemm/ASYNC.md)
 use the same extension with separate JIT entry points. A single-layer test
 compares static groups of one, two and four attention ranks per DP with native
 EP4 on synthetic inputs, including both DBO slots and partial replay shards.
-The VA035 connector continues to use its existing
-CANN operators.
+For CP4, `measure_ready.sh` compares continuous operation with Send, FFN and
+Recv measured after each preceding stage has completed on all participating
+ranks. Its external event timings exclude the intentional delays. Only the
+continuous run measures the pipeline's throughput.
+The VA035 connector continues to use its existing CANN operators.
 
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
 the four compact dispatch and combine operators built for Ascend 910C.
