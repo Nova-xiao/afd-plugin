@@ -35,7 +35,7 @@ static std::string mega_moe_source(const mega_moe::layout::Workspace& workspace,
     } else {
         // Derive a cross-rank-consistent default from registered capacity.
         const auto num_expected_m_blocks = num_local_experts *
-            ceil_div(uint64_t{config.num_max_tokens_per_rank} * config.num_topk,
+            mega_moe::layout::ceil_div(uint64_t{config.num_max_tokens_per_rank} * config.num_topk,
                      uint64_t{num_local_experts} * mega_moe::layout::BLOCK_M);
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
