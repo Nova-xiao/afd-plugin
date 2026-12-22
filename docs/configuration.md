@@ -145,3 +145,21 @@ to the sibling directory `afd_va035_runs`. `AFD_INITIAL_GIB` and
 full batches per A. Recalibrate after changing these settings. `MAX_JOBS`
 controls the binding build. `AFD_RUN` and `AFD_KV_BYTES` are generated
 internally. This connector is private to the offline worker.
+
+The offline benchmark accepts these host environment variables. The launcher
+passes them into the container. Smoke and accuracy modes retain their original inputs.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AFD_MBT` | 8192 | Token capacity per AFD Attention DP before splitting into two microbatches |
+| `NATIVE_MBT` | 4096 | Token capacity per native DP |
+| `INPUT_LEN` | 4096 | Tokens per request on every DP |
+| `DP_INPUT_LENS` | Unset | Comma-separated prompt lengths in DP rank order, overriding `INPUT_LEN` |
+| `DP_BATCH_SIZES` | Unset | Comma-separated requests per real forward in DP rank order. Defaults to `floor(MBT / longest prompt)` on every rank |
+
+Use four entries for AFD or eight for native. Each length must be a positive
+multiple of 128 below 16384 for complete forced-routing cycles and context space
+for one output token. Each request count must be positive and its product with
+the local input length must fit MBT. The scheduler issues that product per rank.
+All ranks reserve twice the largest request count for two in-flight batches.
+See the [experiment examples](../recipe/npu/va035/README.md#调整-mbt-和-dp-负载).

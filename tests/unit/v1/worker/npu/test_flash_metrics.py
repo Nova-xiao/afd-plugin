@@ -5,6 +5,7 @@
 import pytest
 
 from afd_plugin.v1.worker.npu.flash_metrics import (
+    FlashWorkload,
     check_flashmla_workspace,
     check_forced_load,
     physical_budget,
@@ -65,7 +66,8 @@ def test_parent_suffix_is_intersected_with_stage_boundaries(
 
 def test_ffn_accounting_excludes_prior_calls_and_drain():
     block = dict(first_task=1, end_task=81, calls=[dict(tokens=8192)])
-    reports = [dict(probe=block) for _ in range(4)]
+    layout = dict(rows=[4096, 4096], tails=[128, 128])
+    reports = [dict(probe=block, stages=[layout]) for _ in range(4)]
     workers = [
         dict(rank=i, per_task=[0] * 4 + [6144, 192] * 160 + [6]) for i in range(4)
     ]
@@ -85,7 +87,12 @@ def test_steady_uses_overlap_and_completed_inputs_only():
             dict(
                 rank=rank,
                 steady=dict(
-                    start_ns=0, end_ns=1020, completed_ns=completions, calls=calls
+                    input_len=4096,
+                    batch_size=2,
+                    start_ns=0,
+                    end_ns=1020,
+                    completed_ns=completions,
+                    calls=calls,
                 ),
             )
         )
@@ -96,3 +103,77 @@ def test_steady_uses_overlap_and_completed_inputs_only():
     assert result["dp_latency"][0]["dummy"] == 1
     with pytest.raises(ValueError, match="Incomplete"):
         throughput(reports[:3], 4)
+
+
+@pytest.mark.parametrize(
+    "native,mbt,width,batch", [(False, 8192, 4, 2), (True, 4096, 8, 1)]
+)
+def test_default_load_keeps_original_prompt_and_slot_counts(native, mbt, width, batch):
+    plan = FlashWorkload.parse({}, native=native)
+    assert plan.mbt == mbt
+    assert plan.lengths == (4096,) * width
+    assert plan.batches == (batch,) * width
+    assert plan.slots == 2 * batch
+
+
+def test_short_ranks_keep_the_same_request_count_when_mbt_grows():
+    plan = FlashWorkload.parse(
+        {"AFD_MBT": "32768", "DP_INPUT_LENS": "4096,4096,2048,1024"}, native=False
+    )
+    assert plan.batches == (8, 8, 8, 8)
+    assert plan.slots == 16
+    assert plan.lengths == (4096, 4096, 2048, 1024)
+
+
+@pytest.mark.parametrize(
+    "env,reason",
+    [
+        ({"DP_INPUT_LENS": "4096,1024"}, "DP_INPUT_LENS"),
+        ({"DP_BATCH_SIZES": "1,2,0,2"}, "DP_BATCH_SIZES"),
+        ({"DP_BATCH_SIZES": "1,3,1,1"}, "DP 1"),
+        ({"INPUT_LEN": "4095"}, "INPUT_LEN"),
+        ({"AFD_MBT": "1024"}, "AFD_MBT"),
+    ],
+)
+def test_invalid_load_rejected_before_launch(env, reason):
+    with pytest.raises(ValueError, match=reason):
+        FlashWorkload.parse(env, native=False)
+
+
+def test_different_lengths_and_batches_weight_completed_tokens_per_rank():
+    plan = FlashWorkload.parse(
+        {"DP_INPUT_LENS": "4096,2048,1024,512", "DP_BATCH_SIZES": "1,2,3,4"},
+        native=False,
+    )
+    reports = []
+    for rank, (length, batch) in enumerate(
+        zip(plan.lengths, plan.batches, strict=True)
+    ):
+        calls = [dict(tokens=length * batch, ms=1, gap=None, real_gap=None)] * 101
+        block = dict(
+            input_len=length,
+            batch_size=batch,
+            start_ns=0,
+            end_ns=102,
+            completed_ns=[i for i in range(101) for _ in range(batch)],
+            calls=calls,
+        )
+        reports.append(dict(rank=rank, steady=block))
+    result = throughput(reports, 4)
+    assert result["dp_completed_tokens"] == [409600, 409600, 307200, 204800]
+    assert result["input_tps"] == pytest.approx(13312 * 1e9)
+    assert result["including_drain_tps"] == pytest.approx(13312 * 101 * 1e9 / 102)
+
+
+def test_forced_routes_handle_empty_tail_and_mixed_stage_sizes():
+    reports = []
+    for rows, tails, stop in ((2048, [0, 128], 60), (1024, [128, 128], 80)):
+        layout = dict(rows=[rows, rows], tails=tails)
+        block = dict(first_task=0, end_task=stop, calls=[dict(tokens=2 * rows)])
+        reports.extend([dict(stages=[layout], probe=block)] * 2)
+    counts = [3072] * 80 + [1536] * 80 + [192] * 120
+    workers = [dict(rank=i, per_task=counts[::-1]) for i in range(4)]
+    assert check_forced_load(reports, workers, "probe") == [sum(counts)] * 4
+    workers[2] = dict(rank=2, per_task=[191, 193, *counts[::-1][2:]])
+    with pytest.raises(RuntimeError, match="F2"):
+        check_forced_load(reports, workers, "probe")

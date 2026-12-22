@@ -22,7 +22,7 @@ from afd_plugin.model_executor.models.npu.deepseek_v41.flash_weights import (
     TOP_K,
     ExpertCheckpoint,
 )
-from afd_plugin.v1.worker.npu.flash_metrics import A_RANKS, GIB
+from afd_plugin.v1.worker.npu.flash_metrics import A_RANKS, GIB, FlashWorkload
 
 RUN = Path(os.environ["AFD_RUN"])
 ROOT = Path(os.environ["MODEL_PATH"])
@@ -54,7 +54,7 @@ def memory(kv=0, cold=0):
     )
 
 
-def standalone(role, smoke):
+def standalone(role, smoke, workload: FlashWorkload):
     if torch.npu.device_count() != A_RANKS:
         raise RuntimeError("Expected a four-NPU role mask")
     torch.npu.set_device(RANK)
@@ -89,7 +89,9 @@ def standalone(role, smoke):
         parallel_config=parallel,
         model_config=SimpleNamespace(hf_text_config=text),
         additional_config={"afd": asdict(afd)},
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=4),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=workload.mbt, max_num_seqs=workload.slots
+        ),
     )
     connector = AFDConnectorFactory.create_connector(RANK, RANK, config, afd)
     connector.use_router_config = False
