@@ -1,0 +1,33 @@
+#!/bin/bash
+# Compare installed CANN AFD kernels with the separate 64K DG build, one slot.
+cd "$(dirname "$0")" || exit 1
+source ./env.sh || exit 1
+set -euo pipefail
+export OMP_NUM_THREADS=4 OMP_PROC_BIND=false PYTHONUNBUFFERED=1 TASK_QUEUE_ENABLE=0
+export HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_BUFFSIZE=1600
+export PIP_NO_INDEX=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_NO_USAGE_STATS=1 AFD_VA035_OFFLINE=1
+unset HCCL_OP_EXPANSION_MODE ASCEND_LAUNCH_BLOCKING
+export CANN_AFD_ROOT=${CANN_AFD_ROOT:-/mnt/xds/sfs/l00961550/afd-va035-a6be1334/afd-va035}
+export BS_BUILD=${BS_BUILD:?Set BS_BUILD to the 64K build_sweep.sh directory}
+export DG_JIT_CACHE_DIR
+DG_JIT_CACHE_DIR=$(sed -n 's/^OFFLINE_CACHE=//p' "$BS_BUILD/offline.log")
+test -d "$DG_JIT_CACHE_DIR"
+vendor="$CANN_AFD_ROOT/afd_plugin/_cann_ops_custom/vendors/afd-plugin"
+export PYTHONPATH="$BS_BUILD:$CANN_AFD_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export ASCEND_CUSTOM_OPP_PATH="${ASCEND_CUSTOM_OPP_PATH:+$ASCEND_CUSTOM_OPP_PATH:}$vendor"
+export AFD_CUST_OPAPI_LIB_PATH="$vendor/op_api/lib/libafd_cust_opapi.so"
+test -s "$AFD_CUST_OPAPI_LIB_PATH"
+mkdir -p build
+run=$(mktemp -d "$PWD/build/cann_single.XXXXXXXX")
+echo "RUN_DIR=$run"
+echo "BS_BUILD=$BS_BUILD"
+echo "CANN_ROOT=$CANN_AFD_ROOT"
+git -C "$CANN_AFD_ROOT" rev-parse HEAD | tee "$run/cann-head.txt"
+sha256sum "$AFD_CUST_OPAPI_LIB_PATH" "$CANN_AFD_ROOT"/afd_plugin/_C_afd_async_mega.*.so "$vendor"/op_impl/ai_core/tbe/kernel/ascend950/afd_async_{atten_send,mega_ffn,atten_recv}_arch35/*.o >"$run/cann.sha256"
+for cp in ${CP_WIDTHS:-4 2 1}; do
+    echo "START CP$cp"
+    python3 -m torch.distributed.run --standalone --nproc-per-node=8 sweep_cann.py "$cp" "$run" "$@" 2>&1 | tee "$run/cp$cp.log"
+    python3 -m zipfile -c "$run/raw.zip" "$run"/{cann-head.txt,cann.sha256} "$run"/cp[124]-*.json
+    echo "DONE CP$cp"
+done
+echo "SINGLE_DONE $run"
