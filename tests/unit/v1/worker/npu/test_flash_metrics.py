@@ -191,6 +191,7 @@ def test_dg_completion_matches_both_slots_across_different_claim_orders():
     streams = []
     for i in range(4):
         ordered = (records if i % 2 else records[::-1]) + [spare]
+        ordered.insert(1, [0, -1, 0, 0, 0])
         counts = check_dg_receipts(ordered, 2, 8)
         assert counts == ([3, 6, 12] if i % 2 else [12, 6, 3])
         streams.append(ordered)
@@ -208,3 +209,22 @@ def test_dg_completion_matches_both_slots_across_different_claim_orders():
 def test_dg_rejects_replayed_or_skipped_generation_per_slot(next_generation):
     with pytest.raises(RuntimeError, match="receipt"):
         check_dg_receipts([[1, 1, 0, 4, 6], [next_generation, 1, 1, 4, 6]], 2, 4)
+
+
+def test_dg_idle_preserves_generation_and_zero_route_claims():
+    idle = [0, -1, 0, 0, 0]
+    close = [0, 1, 0, 0, 0]
+    records = [idle, [1, 0, 0, 2, 0], idle, idle, [2, 0, 1, 3, 4], close, close]
+    assert check_dg_receipts(records, 2, 4) == [0, 4]
+
+
+@pytest.mark.parametrize("tail", [[0, -1, 0, 0, 0], [1, 0, 0, 1, 0]])
+def test_dg_close_is_terminal(tail):
+    with pytest.raises(RuntimeError, match="close"):
+        check_dg_receipts([[0, 1, 0, 0, 0], tail], 2, 4)
+
+
+@pytest.mark.parametrize("idle", [[0, -2, 0, 0, 0], [0, -1, 0, 1, 0], [0, -1, 0, 0, 1]])
+def test_dg_rejects_invalid_idle_receipt(idle):
+    with pytest.raises(RuntimeError, match="idle"):
+        check_dg_receipts([idle], 2, 4)

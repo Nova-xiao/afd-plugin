@@ -14,7 +14,7 @@ from vllm_ascend.models.deepseek_v41 import model as native
 
 from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
 
-from .flash_weights import EXPERT_KEY, EXPERTS, HIDDEN, LAYERS, REPLAY_START, TOP_K
+from .flash_weights import EXPERT_KEY, EXPERTS, HIDDEN, TOP_K
 from .state import AFDDeepseekV41ModelState
 
 if TYPE_CHECKING:
@@ -39,11 +39,6 @@ class FlashRemoteMoE(nn.Module):
             or parallel_config.use_sequence_parallel_moe
         ):
             raise ValueError("Only the Flash 1017 text MegaGate route is supported")
-        # The worker verifies the Flash 1017 replay boundary at layer 20.
-        # A skipped replay tail never enters its first MoE and reserves no work.
-        self.segment_calls = {0: REPLAY_START, REPLAY_START: LAYERS - REPLAY_START}.get(
-            self.layer_idx, 0
-        )
         self.factor = float(config.routed_scaling_factor)
         self.gate = nn.Linear(HIDDEN, EXPERTS, bias=False, dtype=torch.bfloat16)
         self.gate.e_score_correction_bias = nn.Parameter(
@@ -78,9 +73,7 @@ class FlashRemoteMoE(nn.Module):
         )
         if self.connector.audit is not None:
             self.connector.audit.gate(self, x, ids, weights)
-        output = self.connector.exchange(
-            self.layer_idx, x, ids, weights, budget=self.segment_calls
-        )
+        output = self.connector.exchange(self.layer_idx, x, ids, weights)
         return residual, output, post, comb, pre
 
     def forward(self, *args, **kwargs):

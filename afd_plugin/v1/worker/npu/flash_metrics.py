@@ -249,12 +249,24 @@ def check_dg_receipts(receipts, layers, capacity):
     """Keep FFN launch order for phase accounting, validate each queue separately."""
     last = [0] * (A_RANKS * 2)
     counts = []
+    closed = False
     for generation, lane, layer, rows, routes in receipts:
         generation &= 0xFFFFFFFF
         if generation == 0:
-            if rows or routes:
-                raise RuntimeError("Invalid DeepGEMM close receipt")
+            # VA035 idle returns use lane -1. A closed endpoint returns
+            # the current queue cursor and cannot accept further work.
+            if (
+                layer
+                or rows
+                or routes
+                or not -1 <= lane < len(last)
+                or (closed and lane == -1)
+            ):
+                raise RuntimeError("Invalid DeepGEMM idle or close receipt")
+            closed = lane >= 0
             continue
+        if closed:
+            raise RuntimeError("DeepGEMM work after close")
         if not (
             0 <= lane < len(last)
             and generation == last[lane] + 1

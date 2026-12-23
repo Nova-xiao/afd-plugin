@@ -38,6 +38,9 @@ INITIAL = int(os.environ["AFD_INITIAL_GIB"]) * GIB
 MARGIN = int(os.environ["AFD_MARGIN_GIB"]) * GIB
 STEPS = int(os.environ["AFD_STEPS"])
 TIMEOUT = 3600
+WORKER_START_SECONDS = 300
+HEARTBEAT_TIMEOUT_SECONDS = 60
+ABORT_GRACE_SECONDS = 2
 
 
 def read(path):
@@ -131,6 +134,10 @@ def preflight(native):
             == (4, 4, 2, 40, 5120, 6, 96, 5),
             "Unexpected DG geometry",
         )
+        check(
+            getattr(dg._C, "_async_return_on_idle", False),
+            "Missing bounded FFN polling. Rerun bash afd_va035_offline.sh build",
+        )
         check(workload.mbt <= 2 * spec.CAPACITY, "Rebuild DG for this AFD_MBT")
         check(
             callable(getattr(torch_npu, "npu_dynamic_mx_quant", None)),
@@ -209,6 +216,26 @@ def preflight(native):
     print("C1 candidate_tokens", candidates, "max_model_len", MAX_MODEL_LEN)
 
 
+def check_heartbeats(started):
+    # All workers share this host's monotonic clock. A completed worker
+    # leaves a null timestamp so slow peers can still finish their reports.
+    now = time.monotonic()
+    for role in ("A", "F"):
+        for rank in range(A_RANKS):
+            path = RUN / f"heartbeat_{role}{rank}.json"
+            if not path.exists():
+                check(
+                    now - started < WORKER_START_SECONDS, f"{role}{rank} did not start"
+                )
+                continue
+            stamp = read(path)
+            if stamp is not None:
+                check(
+                    now - stamp < HEARTBEAT_TIMEOUT_SECONDS,
+                    f"{role}{rank} heartbeat lost",
+                )
+
+
 def supervise(mode, native):
     # Hold the three sockets simultaneously to obtain distinct ephemeral ports.
     with ExitStack() as stack:
@@ -270,7 +297,8 @@ def supervise(mode, native):
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
-        deadline = time.monotonic() + TIMEOUT
+        started = time.monotonic()
+        deadline = started + TIMEOUT
         while True:
             status = {k: p.poll() for k, p in jobs.items()}
             errors = sorted(RUN.glob("error_*.txt"), key=lambda p: p.stat().st_mtime_ns)
@@ -284,6 +312,8 @@ def supervise(mode, native):
                 not any(status.values()),
                 f"Role failure {status}, inspect {RUN}/[AF].log",
             )
+            if not native:
+                check_heartbeats(started)
             if all(value == 0 for value in status.values()):
                 break
             check(time.monotonic() < deadline, "Job deadline exceeded")
@@ -292,6 +322,13 @@ def supervise(mode, native):
         active = (
             list(jobs.values()) if any(p.poll() != 0 for p in jobs.values()) else []
         )
+        if active and not native:
+            # Independent of the union TCPStore, whose owner may be the failed A.
+            with suppress(OSError):
+                (RUN / "abort").touch()
+            deadline = time.monotonic() + ABORT_GRACE_SECONDS
+            while any(p.poll() is None for p in active) and time.monotonic() < deadline:
+                time.sleep(0.1)
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for proc in active:
                 with suppress(ProcessLookupError):
@@ -330,6 +367,8 @@ def summary(mode, native, signature):
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check_dg_drain(reports, ffn)
         results["F_free_GiB"] = [round(r["memory"]["free"] / GIB, 2) for r in ffn]
+        results["F_idle_polls"] = [f["idle_polls"] for f in ffn]
+        results["F_close_polls"] = [f["close_polls"] for f in ffn]
         results["F_routes_all_phases"] = [sum(f["per_task"]) for f in ffn]
         if mode != "smoke":
             results["stages"] = reports[0]["stages"]

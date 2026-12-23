@@ -4,6 +4,7 @@
 
 import json
 import os
+import threading
 from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
@@ -60,7 +61,7 @@ def memory(kv=0, cold=0):
     )
 
 
-def standalone(role, smoke, workload: FlashWorkload):
+def standalone(role, smoke, workload: FlashWorkload, abort: threading.Event):
     if torch.npu.device_count() != A_RANKS:
         raise RuntimeError("Expected a four-NPU role mask")
     torch.npu.set_device(RANK)
@@ -100,6 +101,7 @@ def standalone(role, smoke, workload: FlashWorkload):
         ),
     )
     connector = AFDConnectorFactory.create_connector(RANK, RANK, config, afd)
+    connector.abort = abort
     connector.use_router_config = False
     layers = 1 if smoke else LAYERS
     with ExpertCheckpoint(ROOT) as checkpoint:
@@ -154,15 +156,18 @@ def standalone(role, smoke, workload: FlashWorkload):
             received=connector.combined,
         )
     else:
-        connector.serve()
+        connector.serve(verify_idle=smoke)
         receipts = torch.stack(connector.receipts).cpu().long().tolist()
         routes = check_dg_receipts(receipts, layers, connector.capacity)
+        idle = sum(row[0] == 0 and row[1] == -1 for row in receipts)
         snapshot = memory()
         if snapshot["free"] < int(os.environ["AFD_MARGIN_GIB"]) * GIB:
             raise RuntimeError(f"Insufficient F headroom {snapshot}")
         result = dict(
             rank=RANK,
             submissions=len(routes),
+            idle_polls=idle,
+            close_polls=len(receipts) - idle - len(routes),
             memory=snapshot,
             per_task=routes,
             receipts=receipts,

@@ -473,8 +473,11 @@ The [offline A5 connector](../../../recipe/npu/va035/README.md) in
 `async_mega/dsv41.py` uses a single 4A4F DeepGEMM endpoint group. A binds
 shared weights and F binds routed weights in the same layer order. Each
 Attention stage owns a separate slot and receives its own result after yielding.
-The union TCPStore coordinates HCCL setup and shutdown. It also counts calls
-at the start of each live 20-layer segment to avoid device polling during
-startup and long idle periods. Each F independently claims any ready slot on
-one stream. After the last real Recv, A sends the endpoint close notification.
-Warmup and drain jobs are excluded from throughput accounting.
+The union TCPStore coordinates setup and shutdown. Each F keeps up to eight
+calls queued on one stream. The device claims any ready slot. An idle call
+returns after about one second without advancing a slot generation. F replaces
+it on the same stream. After its last device receive, each A announces drain
+and signals endpoint close. F stops submitting once all A ranks announce
+drain and retires any queued calls. Only real claims count as FFN work.
+On worker failure the offline supervisor signals abort outside TCPStore and
+terminates remaining processes after a grace period.

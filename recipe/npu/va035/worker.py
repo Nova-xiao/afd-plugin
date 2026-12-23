@@ -6,10 +6,11 @@ import json
 import os
 import random
 import sys
+import threading
 import time
 import traceback
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 from unittest.mock import patch
 
@@ -508,7 +509,7 @@ def compare_slots(llm, runner, requests, expected, sp, tok):
     return checks
 
 
-def run(mode, workload: FlashWorkload):
+def run(mode, workload: FlashWorkload, abort: threading.Event):
     from vllm import LLM, SamplingParams
     from vllm.distributed.parallel_state import get_dp_group
     from vllm_ascend.ascend_config import get_ascend_config
@@ -534,6 +535,8 @@ def run(mode, workload: FlashWorkload):
     group = get_dp_group().cpu_group
     force = get_ascend_config().enable_force_eplb
     conn = None if native else runner.connector
+    if conn is not None:
+        conn.abort = abort
     effective = dict(
         rank=RANK,
         dp=p.data_parallel_size,
@@ -737,6 +740,40 @@ def run(mode, workload: FlashWorkload):
     engine.engine_core.shutdown()
 
 
+@contextmanager
+def monitor_worker(role, native):
+    """Detect peer failure even when the store owner or a torchrun agent dies."""
+    abort = threading.Event()
+    if native:
+        yield abort
+        return
+    path = RUN / f"heartbeat_{role}{RANK}.json"
+    stop = threading.Event()
+
+    def pulse():
+        while not stop.wait(1.0):
+            try:
+                if (RUN / "abort").exists():
+                    abort.set()
+                    return
+                save(path, time.monotonic())
+            except OSError:
+                abort.set()
+                return
+
+    save(path, time.monotonic())
+    thread = threading.Thread(target=pulse, name="afd-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield abort
+        if abort.is_set():
+            raise RuntimeError("VA035 group aborted")
+    finally:
+        stop.set()
+        thread.join()
+    save(path, None)
+
+
 if __name__ == "__main__":
     role, mode = sys.argv[1:]
     shape = json.loads((RUN / "preflight.json").read_text())["shape"]
@@ -744,11 +781,12 @@ if __name__ == "__main__":
         shape["mbt"], tuple(shape["lengths"]), tuple(shape["batches"])
     )
     try:
-        if role == "F" or mode == "smoke":
-            with torch.inference_mode():
-                standalone(role, mode == "smoke", workload)
-        else:
-            run(mode, workload)
+        with monitor_worker(role, mode.startswith("native-")) as abort:
+            if role == "F" or mode == "smoke":
+                with torch.inference_mode():
+                    standalone(role, mode == "smoke", workload, abort)
+            else:
+                run(mode, workload, abort)
     except BaseException:
         error = RUN / f"error_{role}{RANK}.txt"
         pending = error.with_suffix(".tmp")

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import deque
 from typing import TYPE_CHECKING
@@ -87,7 +88,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         self.weights: dict[int, Layer] = {}
         self.pending: list[Ticket | None] = [None, None]
         self.force_eplb_ids: torch.Tensor | None = None
-        self.remaining = [0, 0]
+        self.abort = threading.Event()
         self.dispatched = self.combined = 0
         self.trace: list[tuple[int, int, int]] | None = None
         self.audit = None
@@ -125,8 +126,6 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
             store.set_timeout(STARTUP_TIMEOUT)
             if set(self.weights) != self.layer_slots.keys():
                 raise ValueError("Shared and routed layers disagree")
-            if self.world_rank == 0:
-                store.add("work", 0)
 
         group = init_afd_process_group(
             backend="hccl",
@@ -190,6 +189,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
     ) -> None:
         import torch_npu
 
+        self._check_abort()
         stage, layer = context.metadata.stage_idx, context.metadata.layer_idx
         rows = hidden_states.shape[0]
         if self.buffer is None or not 0 < rows <= self.capacity or stage not in (0, 1):
@@ -198,11 +198,6 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
             )
         if self.pending[stage] is not None:
             raise RuntimeError("Unconsumed DeepGEMM ticket")
-        budget = kwargs.get("budget", 1)
-        if budget < 0 or (budget == 0) != (self.remaining[stage] > 0):
-            raise RuntimeError(
-                f"Unexpected FFN segment at layer {layer}, stage {stage}"
-            )
         layer_slot = self.layer_slots[layer]
         ids = kwargs["topk_ids"]
         if self.force_eplb_ids is not None:
@@ -221,15 +216,11 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         self.dispatched += 1
         if self.trace is not None:
             self.trace.append((layer, stage, rows))
-        # Limit device polling to real work. A model segment announces its
-        # length once. Standalone probes announce one call. No DP is assigned.
-        self.remaining[stage] += budget - 1
-        if budget:
-            self.store.add("work", budget)
 
     def recv_ffn_output(
         self, ref_tensor: torch.Tensor | None = None, ubatch_idx: int = 0, **kwargs
     ) -> torch.Tensor:
+        self._check_abort()
         if self.buffer is None or ubatch_idx not in (0, 1):
             raise RuntimeError("Invalid DeepGEMM receive")
         ticket = self.pending[ubatch_idx]
@@ -249,44 +240,62 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         x: torch.Tensor,
         ids: torch.Tensor,
         weights: torch.Tensor,
-        *,
-        budget: int = 1,
     ) -> torch.Tensor:
         stage = dbo_current_ubatch_id()
         context = AFDTransferContext(AFDTransferMetadata(layer, stage, [x.shape[0]]))
-        self.send_attn_output(
-            x, context, topk_ids=ids, topk_weights=weights, budget=budget
-        )
+        self.send_attn_output(x, context, topk_ids=ids, topk_weights=weights)
         dbo_yield()
         return self.recv_ffn_output(ubatch_idx=stage)
 
-    def serve(self) -> None:
+    def _check_abort(self) -> None:
+        if self.abort.is_set():
+            raise RuntimeError("VA035 worker group aborted; skip collective drain")
+
+    def serve(self, *, verify_idle: bool = False) -> None:
         """Prepost on one stream. Only the device chooses a ready DP and slot."""
         from afd_deep_gemm.mega.async_mega import RECEIPT_WORDS
 
-        assert self.buffer is not None
+        buffer = self.buffer
+        assert buffer is not None
+
+        def post_ffn() -> None:
+            receipt = torch.empty(RECEIPT_WORDS, dtype=torch.int32, device="npu")
+            self.ops.async_mega_ffn(buffer, receipt)
+            self.receipts.append(receipt)
+
         done = [f"done/{i}" for i in range(self.attn_size)]
+        if verify_idle:
+            # Smoke senders wait for every F to advertise readiness. This
+            # guarantees a real idle return even with a cold kernel cache.
+            self._check_abort()
+            with torch.npu.stream(self.stream):
+                post_ffn()
+                if self.receipts[-1].cpu().tolist() != [0, -1, 0, 0, 0]:
+                    raise RuntimeError("Expected idle FFN receipt before smoke")
         self.store.set(f"serving/{self.role_rank}", "1")
         pending: deque[Event] = deque()
-        target = 0
-        deadline = time.monotonic() + STARTUP_TIMEOUT.total_seconds()
+        # One host wait per run, independent of the number of layers or
+        # active DBO slots. Keep TCPStore reads off the submission thread.
+        drained = threading.Event()
+        failures: list[Exception] = []
+
+        def await_drain() -> None:
+            try:
+                self.store.wait(done, STARTUP_TIMEOUT)
+            except Exception as error:
+                failures.append(error)
+            finally:
+                drained.set()
+
+        waiter = threading.Thread(target=await_drain, name="dg-drain", daemon=True)
+        waiter.start()
         with torch.npu.stream(self.stream):
-            while True:
-                if time.monotonic() > deadline:
-                    raise TimeoutError("Flash FFN service deadline exceeded")
-                if len(self.receipts) == target:
-                    target = int(self.store.get("work"))
-                    if len(self.receipts) == target:
-                        if self.store.check(done):
-                            break
-                        time.sleep(FFN_QUEUE_POLL_SECONDS)
-                        continue
+            while not drained.is_set():
+                self._check_abort()
                 if len(pending) == FFN_SUBMISSION_DEPTH and not pending[0].query():
                     time.sleep(FFN_QUEUE_POLL_SECONDS)
                     continue
-                receipt = torch.empty(RECEIPT_WORDS, dtype=torch.int32, device="npu")
-                self.ops.async_mega_ffn(self.buffer, receipt)
-                self.receipts.append(receipt)
+                post_ffn()
                 event = (
                     pending.popleft()
                     if len(pending) == FFN_SUBMISSION_DEPTH
@@ -294,6 +303,9 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
                 )
                 event.record(self.stream)
                 pending.append(event)
+        waiter.join()
+        if failures:
+            raise RuntimeError("Failed waiting for Attention drain") from failures[0]
         self.close()
 
     def recv_attn_output(self, *args, **kwargs):
@@ -305,15 +317,14 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
     def close(self) -> None:
         if self.buffer is None:
             return
+        self._check_abort()
         if self.attention:
-            if (
-                self.dispatched != self.combined
-                or any(self.pending)
-                or any(self.remaining)
-            ):
+            if self.dispatched != self.combined or any(self.pending):
                 raise RuntimeError("Unconsumed DG tickets before drain")
             torch.npu.synchronize()
+            self._check_abort()
             self.store.set(f"done/{self.role_rank}", str(self.dispatched))
+        self._check_abort()
         group = self.buffer.group
         with DefaultProcessGroupSwitcher(dist.group.WORLD, group):
             self.buffer.finish()
