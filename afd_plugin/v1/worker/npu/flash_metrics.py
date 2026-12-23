@@ -245,6 +245,73 @@ def check_forced_load(reports, workers, phase):
     return actual
 
 
+def unpack_dg_claims(claims, limit):
+    """Preserve device order and strip only unused member records."""
+    receipts, sizes = [], []
+    for claim in claims:
+        if len(claim) != limit or any(len(row) != 5 for row in claim):
+            raise RuntimeError("Invalid DG claim shape")
+        if claim[0][0] == 0:
+            if any(any(row) for row in claim[1:]):
+                raise RuntimeError("DG idle/close mixed with work")
+            receipts.append(claim[0])
+            continue
+        lanes: set[int] = set()
+        for idx, row in enumerate(claim):
+            generation, lane, layer, _, _ = row
+            if generation == 0:
+                if any(row):
+                    raise RuntimeError("Invalid DG claim padding")
+                continue
+            if idx != len(lanes) or lane in lanes or layer != claim[0][2]:
+                raise RuntimeError("DG claim has a gap, duplicate lane or mixed layers")
+            lanes.add(lane)
+            receipts.append(row)
+        sizes.append(len(lanes))
+    return receipts, sizes
+
+
+def dg_merge_stats(worker, start=0, stop=None):
+    """Aggregate one F's claims in a synchronized interval of original tickets."""
+    tickets = [r for r in worker["receipts"] if r[0]]
+    if stop is None:
+        stop = len(tickets)
+    if not 0 <= start <= stop <= len(tickets):
+        raise RuntimeError("DG phase outside the ticket range")
+    groups: dict[str, Counter[str | int]] = {
+        "layers_0_19": Counter(),
+        "layers_20_39": Counter(),
+    }
+    offset = 0
+    for size in worker["claim_sizes"]:
+        end = offset + size
+        if offset < start < end or offset < stop < end:
+            raise RuntimeError("DG claim straddles a synchronized phase boundary")
+        if start <= offset < stop:
+            batch = tickets[offset:end]
+            stats = groups["layers_0_19" if batch[0][2] < CUT else "layers_20_39"]
+            dps = {r[1] // 2 for r in batch}
+            stats[size] += 1
+            stats["cross_dp"] += int(len(dps) > 1)
+            stats["same_dp_both_slots"] += int(len(dps) < size)
+            stats["tickets"] += size
+            stats["claims"] += 1
+        offset = end
+    if offset != len(tickets):
+        raise RuntimeError("DG claim sizes disagree with receipts")
+    return {
+        name: dict(
+            claims=s["claims"],
+            tickets=s["tickets"],
+            mean_width=s["tickets"] / s["claims"] if s["claims"] else None,
+            by_width={str(i): s[i] for i in range(1, worker["merge_limit"] + 1)},
+            cross_dp=s["cross_dp"],
+            same_dp_both_slots=s["same_dp_both_slots"],
+        )
+        for name, s in groups.items()
+    }
+
+
 def check_dg_receipts(receipts, layers, capacity):
     """Keep FFN launch order for phase accounting, validate each queue separately."""
     last = [0] * (A_RANKS * 2)

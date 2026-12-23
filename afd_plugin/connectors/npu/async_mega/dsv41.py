@@ -105,6 +105,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         from afd_deep_gemm.mega import async_mega as spec
 
         self.ops = dg
+        self.merge_limit = dg._C._async_merge_limit
         if self.capacity > spec.CAPACITY:
             raise ValueError(
                 f"DBO needs {self.capacity} rows per slot, build has {spec.CAPACITY}"
@@ -124,6 +125,13 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
                 else ValueError("Missing expert weights"),
             )
             store.set_timeout(STARTUP_TIMEOUT)
+            # The FFN workspace also determines where each sender writes its
+            # inbox. Check every endpoint before exposing any peer address.
+            layout = f"{spec.CAPACITY}/{self.merge_limit}/{spec.NBYTES}".encode()
+            store.set(f"dg_layout/{self.world_rank}", layout)
+            for rank in range(self.attn_size + self.ffn_size):
+                if store.get(f"dg_layout/{rank}") != layout:
+                    raise ValueError(f"DG workspace mismatch at rank {rank}")
             if set(self.weights) != self.layer_slots.keys():
                 raise ValueError("Shared and routed layers disagree")
 
@@ -259,7 +267,9 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         assert buffer is not None
 
         def post_ffn() -> None:
-            receipt = torch.empty(RECEIPT_WORDS, dtype=torch.int32, device="npu")
+            receipt = torch.empty(
+                (self.merge_limit, RECEIPT_WORDS), dtype=torch.int32, device="npu"
+            )
             self.ops.async_mega_ffn(buffer, receipt)
             self.receipts.append(receipt)
 
@@ -270,9 +280,13 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
             self._check_abort()
             with torch.npu.stream(self.stream):
                 post_ffn()
-                if self.receipts[-1].cpu().tolist() != [0, -1, 0, 0, 0]:
+                if self.receipts[-1][0].cpu().tolist() != [0, -1, 0, 0, 0]:
                     raise RuntimeError("Expected idle FFN receipt before smoke")
         self.store.set(f"serving/{self.role_rank}", "1")
+        if verify_idle:
+            # In smoke only, guarantee both slots on every A are ready for
+            # the first claim. Production never waits for extra sources.
+            self.store.wait([f"smoke_ready/{i}" for i in range(self.attn_size)])
         pending: deque[Event] = deque()
         # One host wait per run, independent of the number of layers or
         # active DBO slots. Keep TCPStore reads off the submission thread.

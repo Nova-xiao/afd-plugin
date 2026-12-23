@@ -10,8 +10,10 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     check_dg_receipts,
     check_flashmla_workspace,
     check_forced_load,
+    dg_merge_stats,
     physical_budget,
     throughput,
+    unpack_dg_claims,
     verify_stages,
 )
 
@@ -228,3 +230,43 @@ def test_dg_close_is_terminal(tail):
 def test_dg_rejects_invalid_idle_receipt(idle):
     with pytest.raises(RuntimeError, match="idle"):
         check_dg_receipts([idle], 2, 4)
+
+
+def test_dg_same_layer_claims_keep_per_lane_generation_and_phase_accounting():
+    pad = [0] * 5
+    idle = [0, -1, 0, 0, 0]
+    warmup = [1, 1, 7, 4, 2]
+    full = [[1, 0, 8, 2, 3], [2, 1, 8, 4, 0], [1, 7, 8, 8, 12]]
+    tail = [2, 7, 25, 1, 1]
+    claims = [
+        [warmup, pad, pad, pad],
+        [idle, pad, pad, pad],
+        [*full, pad],
+        [tail, pad, pad, pad],
+        [pad, pad, pad, pad],
+    ]
+    receipts, sizes = unpack_dg_claims(claims, 4)
+    assert sizes == [1, 3, 1]
+    assert check_dg_receipts(receipts, 40, 8) == [2, 3, 0, 12, 1]
+    worker = dict(receipts=receipts, claim_sizes=sizes, merge_limit=4)
+    metrics = dg_merge_stats(worker, 1, 5)
+    assert metrics["layers_0_19"] == dict(
+        claims=1,
+        tickets=3,
+        mean_width=3,
+        by_width={"1": 0, "2": 0, "3": 1, "4": 0},
+        cross_dp=1,
+        same_dp_both_slots=1,
+    )
+    assert metrics["layers_20_39"]["mean_width"] == 1
+    with pytest.raises(RuntimeError, match="straddles"):
+        dg_merge_stats(worker, 2, 5)
+
+
+@pytest.mark.parametrize(
+    "second",
+    [[1, 1, 4, 4, 2], [2, 0, 3, 4, 2], [0, 0, 0, 0, 1], [0, 0, 0, 0, 0]],
+)
+def test_dg_rejects_mixed_layers_duplicate_slots_or_invalid_padding(second):
+    with pytest.raises(RuntimeError, match="claim"):
+        unpack_dg_claims([[[1, 0, 3, 4, 2], second, [1, 2, 3, 4, 2], [0] * 5]], 4)

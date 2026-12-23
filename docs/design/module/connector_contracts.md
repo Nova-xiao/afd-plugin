@@ -474,7 +474,13 @@ The [offline A5 connector](../../../recipe/npu/va035/README.md) in
 shared weights and F binds routed weights in the same layer order. Each
 Attention stage owns a separate slot and receives its own result after yielding.
 The union TCPStore coordinates setup and shutdown. Each F keeps up to eight
-calls queued on one stream. The device claims any ready slot. An idle call
+calls queued on one stream. Each F selects the first ready slot in round-robin
+order and scans the other slots once for published work on the same layer.
+Tasks from different DPs or both microbatches of one DP can share a launch.
+Each source retains its own generation, row count, return slot and completion
+ticket. Owners may form different groups. The offline worker validates the
+original tickets and reports launch widths separately for each owner.
+An idle call
 returns after about one second without advancing a slot generation. F replaces
 it on the same stream. After its last device receive, each A announces drain
 and signals endpoint close. F stops submitting once all A ranks announce

@@ -28,7 +28,7 @@ bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
 
 脚本在宿主机通过 `docker exec` 调用容器。VA035 路径只构建仓内的 `afd_deep_gemm` 扩展和三个异步内核。镜像内的 `deep_gemm` 继续提供 mHC 和 BF16 Gate。无需安装 AFD OPP。请使用无空格的工作目录。
 
-- `build` 在 `csrc/npu/deep_gemm/build/va035-<单槽容量>/` 下创建独立源码副本和 JIT 缓存。看到 `BUILD_OK DG` 后再执行 `check`。更新算子源码后重新构建。
+- `build` 在 `csrc/npu/deep_gemm/build/va035-<单槽容量>-merge<归并上限>/` 下创建独立源码副本和 JIT 缓存。看到 `BUILD_OK DG` 后再执行 `check`。更新算子源码后重新构建。
 - 单槽容量按 MBT 的一半向上取整到 2 的幂，最小 4096，最大 65536。默认 MBT 8192。跨容量调参时先带相同的 `AFD_MBT` 执行 `build`，再重新校准。冒烟与精度始终使用默认构建。
 - 推荐先完成默认的 `build → check → smoke → accuracy`。其中 `smoke` 检查真实首层，`accuracy` 执行 40 层模型并检查首 token。跑性能前执行 `calibrate`，旧 CANN 基线的校准文件会被签名检查拒绝。
 
@@ -112,6 +112,31 @@ Native 各 rank 仍受每卡 MBT 约束。
 - 仅在各自负载均匀、输入长度一致且公共环境匹配时自动关联最近一次 Native 结果。`native_workload` 给出关联的配置。负载偏斜时分别读取两份 `summary.json` 比较，注意各 DP 的排空时间。
 - 若公共稳态窗口不足每个 DP 各 100 批，增大 `AFD_STEPS` 后重新校准并测试。一次只保存最新的校准记录。
 
+## 同层归并对照
+
+每个 F 独立轮转扫描 8 个槽。第一笔就绪任务确定层号，随后一轮扫描把已就绪的同层任务并入本次计算。跨 DP、同一 DP 的两个微批均可归并，各自的序号和 token 数可以不同。只有一笔也立即执行。每个来源仍用自己的票据和槽位接收结果。A 侧保留原来的双槽和 DBO 交接顺序。
+
+`AFD_DG_MERGE_LIMIT` 是编译时上限，默认 4，允许 1、2、4、8。上限 1 用于测量同一版持续预投递下的单任务基线。每档使用独立构建目录。默认 MBT 8192 时，四档每个端点的对称窗口均为 1110 MiB。
+
+在仓库根目录依次运行以下对照。每档沿用相同的 MBT、输入和请求数，保留各自的 `RUN_DIR`。如需跑满四档，将循环列表改为 `1 2 4 8`。
+
+```bash
+(
+    set -e
+    for limit in 1 4; do
+        export AFD_DG_MERGE_LIMIT="$limit"
+        for mode in build check smoke accuracy calibrate benchmark; do
+            bash afd_va035_offline.sh "$mode"
+        done
+    done
+)
+```
+
+- `smoke` 在各 F 验证空闲返回后，先让四个 A 的双槽都发布，再允许 F 领取，强制覆盖满宽归并。逆序接收结果后，各 A 依次单独执行同一输入，逐元素比对。仅冒烟阶段设置这两个同步点。
+- `benchmark` 先比较 `summary.json` 中的 `input_tps` 和 `dp_latency`。再看 `steady_merge`，数组顺序为 F0 到 F3。每张卡分别报告 `layers_0_19` 和 `layers_20_39`。同一张卡同一阶段的 `mean_width = tickets / claims`，分子是原始任务数，分母是实际领取到任务的 FFN 调用次数。`by_width` 按实际归并份数统计调用次数，空闲和关闭均排除。
+- `cross_dp` 统计包含多个 DP 的调用次数，`same_dp_both_slots` 统计包含同一 DP 两个槽的调用次数。一笔归并可同时满足两项。`merge_all_phases` 包括预热与测试，性能分析只用 `steady_merge`。
+- 各 F 可独立分组。`F*.json` 的 `claim_sizes` 依次记录每次有效领取的份数，按此切分 `receipts` 中代号非零的记录即可还原每次归并。每张 F 都必须覆盖相同的原始任务集合。
+
 ## 建议顺序
 
 每次只运行一条。确认 8 卡空闲、宿主机有足够内存容纳约 190 GiB 的共享 Engram 表及其他进程，检查共享内存、memlock 和容器内存额度。构建及预检不执行模型。首次 JIT 可能较慢。每条命令均打印新的 `RUN_DIR`。
@@ -128,7 +153,7 @@ bash afd_va035_offline.sh profile
 
 | 命令 | 判断依据 |
 | --- | --- |
-| `smoke` | 4A4F 加载第一层真实专家，每个 F 先验证一次空闲返回，再由 A 在双槽分别发出 128 行正负输入并逆序接收，与单次发送结果逐一核对，观察排空和退出。建议连跑两次 |
+| `smoke` | 4A4F 加载第一层真实专家，每个 F 验证空闲恢复和满宽领取，A 双槽分别发出 128 行正负输入并逆序接收，与单独执行结果逐一核对，观察排空和退出。建议连跑两次 |
 | `native-accuracy` | 可选。DP8 原生 VA 每卡一长一短，保存 16 个首 token |
 | `accuracy` | 关闭专家强均，使用独立的保守 KV。每个 A 两道 4K 题和两道短选择题，验证首 token 和单条 4K 的空尾。已有同配置原生答案时还核对 token ID |
 | `calibrate` | 强均开启，先用保守 KV，按配置预热并运行连续请求。按最紧张 A 卡生成校准文件 |

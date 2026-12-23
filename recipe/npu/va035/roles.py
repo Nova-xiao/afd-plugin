@@ -29,6 +29,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     GIB,
     FlashWorkload,
     check_dg_receipts,
+    unpack_dg_claims,
 )
 
 RUN = Path(os.environ["AFD_RUN"])
@@ -126,7 +127,6 @@ def standalone(role, smoke, workload: FlashWorkload, abort: threading.Event):
             % EXPERTS
         )
         scores = torch.full_like(ids, 0.25, dtype=torch.float32)
-        first = connector.exchange(0, x, ids, scores)
         # Exercise both outstanding slots without a vLLM engine. Reverse the
         # receive order so a shared window or a swapped ticket fails smoke.
         for stage, data in enumerate((x, -x)):
@@ -136,9 +136,21 @@ def standalone(role, smoke, workload: FlashWorkload, abort: threading.Event):
                 topk_ids=ids,
                 topk_weights=scores,
             )
+        torch.npu.synchronize()
+        connector.store.set(f"smoke_ready/{RANK}", "1")
         other = connector.recv_ffn_output(ubatch_idx=1)
         second = connector.recv_ffn_output(ubatch_idx=0)
+        # Compare the forced full-width claims to isolated single-ticket
+        # executions on the same weights. Keep barriers out of real forwards.
+        torch.npu.synchronize()
+        connector.store.set(f"smoke_received/{RANK}", "1")
+        connector.store.wait([f"smoke_received/{i}" for i in range(A_RANKS)])
+        if RANK:
+            connector.store.wait([f"smoke_reference/{RANK - 1}"])
+        first = connector.exchange(0, x, ids, scores)
         reference = connector.exchange(0, -x, ids, scores)
+        torch.npu.synchronize()
+        connector.store.set(f"smoke_reference/{RANK}", "1")
         if (
             not torch.isfinite(first).all()
             or not first.abs().max()
@@ -156,8 +168,12 @@ def standalone(role, smoke, workload: FlashWorkload, abort: threading.Event):
             received=connector.combined,
         )
     else:
+        limit = connector.merge_limit
         connector.serve(verify_idle=smoke)
-        receipts = torch.stack(connector.receipts).cpu().long().tolist()
+        claims = torch.stack(connector.receipts).cpu().long().tolist()
+        receipts, sizes = unpack_dg_claims(claims, limit)
+        if smoke and sizes != [limit] * (2 * A_RANKS // limit) + [1] * (2 * A_RANKS):
+            raise RuntimeError(f"Unexpected smoke merge sizes {sizes}")
         routes = check_dg_receipts(receipts, layers, connector.capacity)
         idle = sum(row[0] == 0 and row[1] == -1 for row in receipts)
         snapshot = memory()
@@ -166,6 +182,8 @@ def standalone(role, smoke, workload: FlashWorkload, abort: threading.Event):
         result = dict(
             rank=RANK,
             submissions=len(routes),
+            claim_sizes=sizes,
+            merge_limit=limit,
             idle_polls=idle,
             close_polls=len(receipts) - idle - len(routes),
             memory=snapshot,

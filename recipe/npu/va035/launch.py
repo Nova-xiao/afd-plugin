@@ -25,6 +25,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     FlashWorkload,
     check_dg_drain,
     check_forced_load,
+    dg_merge_stats,
     physical_budget,
     throughput,
 )
@@ -137,6 +138,10 @@ def preflight(native):
         check(
             getattr(dg._C, "_async_return_on_idle", False),
             "Missing bounded FFN polling. Rerun bash afd_va035_offline.sh build",
+        )
+        check(
+            int(os.environ["AFD_DG_MERGE_LIMIT"]) == dg._C._async_merge_limit,
+            "Inconsistent DG merge limit, rebuild the offline extension",
         )
         check(workload.mbt <= 2 * spec.CAPACITY, "Rebuild DG for this AFD_MBT")
         check(
@@ -366,6 +371,12 @@ def summary(mode, native, signature):
     if not native:
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check_dg_drain(reports, ffn)
+        results["merge_limit"] = int(os.environ["AFD_DG_MERGE_LIMIT"])
+        check(
+            all(f["merge_limit"] == results["merge_limit"] for f in ffn),
+            "FFN merge limit mismatch",
+        )
+        results["merge_all_phases"] = [dg_merge_stats(f) for f in ffn]
         results["F_free_GiB"] = [round(r["memory"]["free"] / GIB, 2) for r in ffn]
         results["F_idle_polls"] = [f["idle_polls"] for f in ffn]
         results["F_close_polls"] = [f["close_polls"] for f in ffn]
@@ -380,6 +391,11 @@ def summary(mode, native, signature):
                     results[phase + "_routes_per_F"] = check_forced_load(
                         reports, ffn, phase
                     )
+                    start = sum(r[phase]["first_task"] for r in reports)
+                    stop = sum(r[phase]["end_task"] for r in reports)
+                    results[phase + "_merge"] = [
+                        dg_merge_stats(f, start, stop) for f in ffn
+                    ]
             if mode == "calibrate":
                 budget = physical_budget(
                     [r["memory"] for r in reports], INITIAL, MARGIN

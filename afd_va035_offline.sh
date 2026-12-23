@@ -17,6 +17,7 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_RUN_ROOT="${AFD_RUN_ROOT:-$root/../afd_va035_runs}" \
         -e AFD_MBT="${AFD_MBT:-8192}" -e NATIVE_MBT="${NATIVE_MBT:-4096}" \
         -e INPUT_LEN="${INPUT_LEN:-4096}" -e DP_INPUT_LENS="${DP_INPUT_LENS:-}" \
+        -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}" \
         -e DP_BATCH_SIZES="${DP_BATCH_SIZES:-}" \
         -e AFD_STEPS="${AFD_STEPS:-120}" -e AFD_INITIAL_GIB="${AFD_INITIAL_GIB:-4}" \
         -e AFD_MARGIN_GIB="${AFD_MARGIN_GIB:-4}" -e MAX_JOBS="${MAX_JOBS:-8}" \
@@ -54,7 +55,12 @@ if [[ $mode != native-* ]]; then
     # Two independent slots. Keep the standalone 4K and sweep builds intact.
     capacity=4096
     while (( capacity * 2 < mbt )); do capacity=$((capacity * 2)); done
-    build_dir="$dg/build/va035-$capacity"
+    export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}"
+    if [[ ! $AFD_DG_MERGE_LIMIT =~ ^(1|2|4|8)$ ]]; then
+        echo "AFD_DG_MERGE_LIMIT must be 1, 2, 4 or 8" >&2
+        exit 2
+    fi
+    build_dir="$dg/build/va035-$capacity-merge$AFD_DG_MERGE_LIMIT"
     if [[ $mode == build ]]; then
         mkdir -p "$build_dir"
         target=$(mktemp -d "$build_dir/extension.XXXXXXXX")
@@ -64,13 +70,15 @@ if [[ $mode != native-* ]]; then
         header="$target/afd_deep_gemm/include/deep_gemm/layout/async_capacity.hpp"
         sed -i "s/kCapacity = 4096;/kCapacity = $capacity;/" "$header"
         sed -i 's/kReturnOnIdle = false;/kReturnOnIdle = true;/' "$header"
+        sed -i "s/kMergeLimit = 1;/kMergeLimit = $AFD_DG_MERGE_LIMIT;/" "$header"
+        grep -q "kMergeLimit = $AFD_DG_MERGE_LIMIT;" "$header"
         grep -q "kCapacity = $capacity;" "$header"
         grep -q 'kReturnOnIdle = true;' "$header"
         bash "$target/build_async.sh" | tee "$target/offline.log"
         grep -q '^ASYNC_BUILD_OK ' "$target/offline.log"
         ln -s "$target" "$target/next"
         mv -Tf "$target/next" "$build_dir/current"
-        echo "BUILD_OK DG rows_per_slot=$capacity"
+        echo "BUILD_OK DG rows_per_slot=$capacity merge_limit=$AFD_DG_MERGE_LIMIT"
         exit
     fi
     if [[ ! -s $build_dir/current/offline.log ]]; then

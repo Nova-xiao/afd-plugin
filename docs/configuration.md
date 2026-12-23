@@ -141,7 +141,9 @@ and assigns a separate loopback `AFD_UNION_PORT`. Its worker selects
 `DSV41AsyncMegaAFDConnector` with the in-tree DeepGEMM kernels, async DP and
 gate-on-Attention. Build with the same `AFD_MBT` before changing the slot
 capacity (4096 through 65536 rows, rounded up to a power of two).
-The launcher resolves `AFD_DG_ROOT` and `DG_JIT_CACHE_DIR` per build.
+The launcher resolves `AFD_DG_ROOT` and `DG_JIT_CACHE_DIR` per capacity and
+merge limit. Use the same limit for build, smoke, accuracy and benchmark.
+Recalibrate after switching builds.
 Use `CONTAINER` and `MODEL_PATH` for host paths. `AFD_RUN_ROOT` defaults
 to the sibling directory `afd_va035_runs`. `AFD_INITIAL_GIB` and
 `AFD_MARGIN_GIB` each default to 4 per card. `AFD_STEPS` defaults to 120
@@ -154,6 +156,7 @@ passes them into the container. Smoke and accuracy modes use fixed inputs. Smoke
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `AFD_DG_MERGE_LIMIT` | 4 | Maximum ready same-layer tickets per FFN launch in the VA035 CP1 build. Use 1 for individual claims, or 2, 4 or 8 for dynamic grouping |
 | `AFD_MBT` | 8192 | Token capacity per AFD Attention DP before splitting into two microbatches |
 | `NATIVE_MBT` | 4096 | Token capacity per native DP |
 | `INPUT_LEN` | 4096 | Tokens per request on every DP |
