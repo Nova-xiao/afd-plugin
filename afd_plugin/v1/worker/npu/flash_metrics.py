@@ -15,6 +15,7 @@ PROMPT = 4096
 # Flash 1017 C1 needs 2048 candidate blocks of 8 tokens even for 4K prompts.
 MAX_MODEL_LEN = 16384
 A_RANKS = 4
+DG_MERGE_CAPACITY = 2 * A_RANKS
 TOTAL_CARDS = 8
 MIN_STEPS = 100
 REPLAY_WINDOW = 128
@@ -247,9 +248,11 @@ def check_forced_load(reports, workers, phase):
 
 def unpack_dg_claims(claims, limit):
     """Preserve device order and strip only unused member records."""
+    if not 1 <= limit <= DG_MERGE_CAPACITY:
+        raise ValueError("Invalid DG merge limit")
     receipts, sizes = [], []
     for claim in claims:
-        if len(claim) != limit or any(len(row) != 5 for row in claim):
+        if len(claim) != DG_MERGE_CAPACITY or any(len(row) != 5 for row in claim):
             raise RuntimeError("Invalid DG claim shape")
         if claim[0][0] == 0:
             if any(any(row) for row in claim[1:]):
@@ -263,6 +266,8 @@ def unpack_dg_claims(claims, limit):
                 if any(row):
                     raise RuntimeError("Invalid DG claim padding")
                 continue
+            if idx >= limit:
+                raise RuntimeError("DG claim exceeds runtime merge limit")
             if idx != len(lanes) or lane in lanes or layer != claim[0][2]:
                 raise RuntimeError("DG claim has a gap, duplicate lane or mixed layers")
             lanes.add(lane)

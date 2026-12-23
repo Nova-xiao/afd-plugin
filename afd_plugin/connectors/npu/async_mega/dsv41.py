@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections import deque
@@ -81,9 +82,8 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         ) != (5120, 2304, 384, 6, 1):
             raise ValueError("Expected Flash 1017 mixed expert geometry")
         self.clamp = float(model.swiglu_limit)
-        self.capacity = (
-            self.vllm_config.scheduler_config.max_num_batched_tokens + 1
-        ) // 2
+        self.mbt = self.vllm_config.scheduler_config.max_num_batched_tokens
+        self.capacity = (self.mbt + 1) // 2
         self.buffer: AsyncMegaBuffer | None = None
         self.weights: dict[int, Layer] = {}
         self.pending: list[Ticket | None] = [None, None]
@@ -105,10 +105,17 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         from afd_deep_gemm.mega import async_mega as spec
 
         self.ops = dg
-        self.merge_limit = dg._C._async_merge_limit
-        if self.capacity > spec.CAPACITY:
+        self.merge_capacity = dg._C._async_merge_capacity
+        self.merge_limit = int(os.environ.get("AFD_DG_MERGE_LIMIT", "4"))
+        max_mbt = dg._C._async_max_mbt
+        if not 1 <= self.mbt <= max_mbt <= 2 * spec.CAPACITY:
+            raise ValueError(f"Invalid MBT {self.mbt} for DG build maximum {max_mbt}")
+        if (
+            self.merge_capacity != spec.ATTENTION * spec.SLOTS
+            or not 1 <= self.merge_limit <= self.merge_capacity
+        ):
             raise ValueError(
-                f"DBO needs {self.capacity} rows per slot, build has {spec.CAPACITY}"
+                f"Invalid DG limit {self.merge_limit}, capacity {self.merge_capacity}"
             )
 
         def startup(store):
@@ -127,7 +134,10 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
             store.set_timeout(STARTUP_TIMEOUT)
             # The FFN workspace also determines where each sender writes its
             # inbox. Check every endpoint before exposing any peer address.
-            layout = f"{spec.CAPACITY}/{self.merge_limit}/{spec.NBYTES}".encode()
+            layout = (
+                f"{spec.CAPACITY}/{self.merge_capacity}/{spec.NBYTES}/"
+                f"{max_mbt}/{self.mbt}/{self.merge_limit}"
+            ).encode()
             store.set(f"dg_layout/{self.world_rank}", layout)
             for rank in range(self.attn_size + self.ffn_size):
                 if store.get(f"dg_layout/{rank}") != layout:
@@ -149,6 +159,8 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
                 self.buffer = dg.AsyncMegaBuffer(
                     group, attn_ranks_per_dp=1, clamp=self.clamp, union_store=self.store
                 )
+                if not self.attention:
+                    self.buffer.endpoint.set_merge_limit(self.merge_limit)
                 self.buffer.bind_weights([self.weights[i] for i in self.layer_slots])
             self.weights.clear()
             if self.attention and self.use_router_config:
@@ -268,7 +280,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
 
         def post_ffn() -> None:
             receipt = torch.empty(
-                (self.merge_limit, RECEIPT_WORDS), dtype=torch.int32, device="npu"
+                (self.merge_capacity, RECEIPT_WORDS), dtype=torch.int32, device="npu"
             )
             self.ops.async_mega_ffn(buffer, receipt)
             self.receipts.append(receipt)

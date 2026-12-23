@@ -18,6 +18,7 @@ from pathlib import Path
 
 from afd_plugin.v1.worker.npu.flash_metrics import (
     A_RANKS,
+    DG_MERGE_CAPACITY,
     GIB,
     MAX_MODEL_LEN,
     MIN_STEPS,
@@ -140,10 +141,20 @@ def preflight(native):
             "Missing bounded FFN polling. Rerun bash afd_va035_offline.sh build",
         )
         check(
-            int(os.environ["AFD_DG_MERGE_LIMIT"]) == dg._C._async_merge_limit,
-            "Inconsistent DG merge limit, rebuild the offline extension",
+            getattr(dg._C, "_async_merge_capacity", None) == DG_MERGE_CAPACITY,
+            "Missing runtime DG merge support. Rerun bash afd_va035_offline.sh build",
         )
-        check(workload.mbt <= 2 * spec.CAPACITY, "Rebuild DG for this AFD_MBT")
+        max_mbt = dg._C._async_max_mbt
+        limit = int(os.environ["AFD_DG_MERGE_LIMIT"])
+        check(1 <= limit <= DG_MERGE_CAPACITY, "AFD_DG_MERGE_LIMIT must be in 1..8")
+        check(
+            workload.mbt <= max_mbt <= 2 * spec.CAPACITY,
+            f"AFD_MBT={workload.mbt} does not fit AFD_MAX_MBT={max_mbt}. "
+            f"Run AFD_MAX_MBT={workload.mbt} bash afd_va035_offline.sh build",
+        )
+        print(
+            "DG_RUNTIME", "max_mbt", max_mbt, "mbt", workload.mbt, "merge_limit", limit
+        )
         check(
             callable(getattr(torch_npu, "npu_dynamic_mx_quant", None)),
             "Missing MX quantization",
@@ -215,6 +226,15 @@ def preflight(native):
         steps=STEPS,
         hw=[torch.npu.get_device_name(rank) for rank in range(TOTAL_CARDS)],
     )
+    if not native:
+        # The fixed workspace and receipt sizes allow reusing the KV budget
+        # across claim limits. Workload MBT remains part of the fingerprint.
+        signature["dg_build"] = dict(
+            max_mbt=max_mbt,
+            rows_per_slot=spec.CAPACITY,
+            merge_capacity=dg._C._async_merge_capacity,
+            bytes_per_rank=spec.NBYTES,
+        )
     check(all("950" in name for name in signature["hw"]), "Expected A5")
     save(RUN / "preflight.json", signature)
     print("CHECK_OK", len(files), "shards", signature["hw"][0], MODEL)
@@ -347,7 +367,11 @@ def summary(mode, native, signature):
     width = TOTAL_CARDS if native else A_RANKS
     reports = [read(RUN / f"A{i}.json") for i in range(width)]
     attrs = read(RUN / "preflight.json")
-    common = {k: v for k, v in attrs.items() if k not in {"source", "shape", "role"}}
+    common = {
+        k: v
+        for k, v in attrs.items()
+        if k not in {"source", "shape", "role", "dg_build"}
+    }
     # Allow different budgets for a uniform input length. Skewed experiments
     # require an explicit comparison, never reuse an unrelated native result.
     shape = attrs["shape"]
@@ -371,6 +395,7 @@ def summary(mode, native, signature):
     if not native:
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check_dg_drain(reports, ffn)
+        results["dg_build"] = attrs["dg_build"]
         results["merge_limit"] = int(os.environ["AFD_DG_MERGE_LIMIT"])
         check(
             all(f["merge_limit"] == results["merge_limit"] for f in ffn),

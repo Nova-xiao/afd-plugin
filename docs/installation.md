@@ -114,5 +114,8 @@ The [offline A5 recipe](../recipe/npu/va035/README.md) targets vLLM
 `2.13.0+cpu`, torch-npu `2.13.0.post1+dev20261216` and DeepGEMM
 `fd5d22d`. Run `bash afd_va035_offline.sh build` to compile the local
 `afd_deep_gemm` extension with PyTorch and precompile its three Ascend kernels.
-The launcher selects a private build per DBO capacity. The image's native
+For a sweep, build once with the largest token budget, for example
+`AFD_MAX_MBT=32768 bash afd_va035_offline.sh build`. The launcher uses the last
+successful build for every runtime MBT up to that maximum and all eight merge
+limits. Rebuild once when migrating from the per-limit builds. The image's native
 DeepGEMM still supplies mHC and gate. No custom AFD OPP is needed for this mode.

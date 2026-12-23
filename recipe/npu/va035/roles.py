@@ -172,8 +172,11 @@ def standalone(role, smoke, workload: FlashWorkload, abort: threading.Event):
         connector.serve(verify_idle=smoke)
         claims = torch.stack(connector.receipts).cpu().long().tolist()
         receipts, sizes = unpack_dg_claims(claims, limit)
-        if smoke and sizes != [limit] * (2 * A_RANKS // limit) + [1] * (2 * A_RANKS):
-            raise RuntimeError(f"Unexpected smoke merge sizes {sizes}")
+        if smoke:
+            ready = 2 * A_RANKS
+            groups = [min(limit, ready - i) for i in range(0, ready, limit)]
+            if sizes != groups + [1] * ready:
+                raise RuntimeError(f"Unexpected smoke merge sizes {sizes}")
         routes = check_dg_receipts(receipts, layers, connector.capacity)
         idle = sum(row[0] == 0 and row[1] == -1 for row in receipts)
         snapshot = memory()

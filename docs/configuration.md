@@ -139,11 +139,12 @@ The [VA035 launcher](../recipe/npu/va035/README.md) sets
 `AFD_VA035_OFFLINE=1` to isolate the process from the general 0.34 patches
 and assigns a separate loopback `AFD_UNION_PORT`. Its worker selects
 `DSV41AsyncMegaAFDConnector` with the in-tree DeepGEMM kernels, async DP and
-gate-on-Attention. Build with the same `AFD_MBT` before changing the slot
-capacity (4096 through 65536 rows, rounded up to a power of two).
-The launcher resolves `AFD_DG_ROOT` and `DG_JIT_CACHE_DIR` per capacity and
-merge limit. Use the same limit for build, smoke, accuracy and benchmark.
-Recalibrate after switching builds.
+gate-on-Attention. Set `AFD_MAX_MBT` at build time. Each slot holds half this
+maximum rounded up to a power of two (4096 through 65536 rows). All eight
+sources share a fixed FFN layout. Each run resolves `AFD_DG_ROOT` and
+`DG_JIT_CACHE_DIR` from the latest successful build. Recalibrate after changing
+the build, runtime MBT or DP load. Changing only the merge limit reuses the
+same KV calibration.
 Use `CONTAINER` and `MODEL_PATH` for host paths. `AFD_RUN_ROOT` defaults
 to the sibling directory `afd_va035_runs`. `AFD_INITIAL_GIB` and
 `AFD_MARGIN_GIB` each default to 4 per card. `AFD_STEPS` defaults to 120
@@ -152,12 +153,14 @@ controls the binding build. `AFD_RUN` and `AFD_KV_BYTES` are generated
 internally. This connector is private to the offline worker.
 
 The offline benchmark accepts these host environment variables. The launcher
-passes them into the container. Smoke and accuracy modes use fixed inputs. Smoke also exercises both outstanding slots.
+passes them into the container. AFD smoke and accuracy use fixed inputs at MBT 8192
+and honor the runtime merge limit. Smoke also exercises both outstanding slots.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `AFD_DG_MERGE_LIMIT` | 4 | Maximum ready same-layer tickets per FFN launch in the VA035 CP1 build. Use 1 for individual claims, or 2, 4 or 8 for dynamic grouping |
-| `AFD_MBT` | 8192 | Token capacity per AFD Attention DP before splitting into two microbatches |
+| `AFD_MAX_MBT` | 8192 | Build only. Maximum tokens per AFD Attention DP, up to 131072. Use at least 8192 for smoke and accuracy |
+| `AFD_DG_MERGE_LIMIT` | 4 | Runtime limit on ready same-layer tickets per FFN launch. Any integer from 1 through 8, with 1 for individual claims |
+| `AFD_MBT` | 8192 | Runtime tokens per AFD Attention DP before the two-way split, bounded by the compiled maximum |
 | `NATIVE_MBT` | 4096 | Token capacity per native DP |
 | `INPUT_LEN` | 4096 | Tokens per request on every DP |
 | `DP_INPUT_LENS` | Unset | Comma-separated prompt lengths in DP rank order, overriding `INPUT_LEN` |

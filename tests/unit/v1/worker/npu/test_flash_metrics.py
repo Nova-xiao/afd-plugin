@@ -239,11 +239,11 @@ def test_dg_same_layer_claims_keep_per_lane_generation_and_phase_accounting():
     full = [[1, 0, 8, 2, 3], [2, 1, 8, 4, 0], [1, 7, 8, 8, 12]]
     tail = [2, 7, 25, 1, 1]
     claims = [
-        [warmup, pad, pad, pad],
-        [idle, pad, pad, pad],
-        [*full, pad],
-        [tail, pad, pad, pad],
-        [pad, pad, pad, pad],
+        [warmup] + [pad] * 7,
+        [idle] + [pad] * 7,
+        full + [pad] * 5,
+        [tail] + [pad] * 7,
+        [pad] * 8,
     ]
     receipts, sizes = unpack_dg_claims(claims, 4)
     assert sizes == [1, 3, 1]
@@ -269,4 +269,25 @@ def test_dg_same_layer_claims_keep_per_lane_generation_and_phase_accounting():
 )
 def test_dg_rejects_mixed_layers_duplicate_slots_or_invalid_padding(second):
     with pytest.raises(RuntimeError, match="claim"):
-        unpack_dg_claims([[[1, 0, 3, 4, 2], second, [1, 2, 3, 4, 2], [0] * 5]], 4)
+        unpack_dg_claims(
+            [[[1, 0, 3, 4, 2], second, [1, 2, 3, 4, 2]] + [[0] * 5] * 5], 4
+        )
+
+
+@pytest.mark.parametrize("limit", range(1, 9))
+def test_dg_runtime_limit_uses_fixed_width_receipts(limit):
+    tickets = [[1, lane, 3, 4, 2] for lane in range(8)]
+    groups = [tickets[i : i + limit] for i in range(0, 8, limit)]
+    claims = [group + [[0] * 5] * (8 - len(group)) for group in groups]
+    assert unpack_dg_claims(claims, limit) == (tickets, list(map(len, groups)))
+    if limit < 8:
+        with pytest.raises(RuntimeError, match="exceeds runtime merge limit"):
+            unpack_dg_claims([tickets], limit)
+    with pytest.raises(RuntimeError, match="claim shape"):
+        unpack_dg_claims([tickets[:-1]], limit)
+
+
+@pytest.mark.parametrize("limit", [0, 9])
+def test_dg_rejects_out_of_range_merge_limit(limit):
+    with pytest.raises(ValueError, match="merge limit"):
+        unpack_dg_claims([], limit)

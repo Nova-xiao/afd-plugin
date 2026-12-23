@@ -28,8 +28,10 @@ bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
 
 脚本在宿主机通过 `docker exec` 调用容器。VA035 路径只构建仓内的 `afd_deep_gemm` 扩展和三个异步内核。镜像内的 `deep_gemm` 继续提供 mHC 和 BF16 Gate。无需安装 AFD OPP。请使用无空格的工作目录。
 
-- `build` 在 `csrc/npu/deep_gemm/build/va035-<单槽容量>-merge<归并上限>/` 下创建独立源码副本和 JIT 缓存。看到 `BUILD_OK DG` 后再执行 `check`。更新算子源码后重新构建。
-- 单槽容量按 MBT 的一半向上取整到 2 的幂，最小 4096，最大 65536。默认 MBT 8192。跨容量调参时先带相同的 `AFD_MBT` 执行 `build`，再重新校准。冒烟与精度始终使用默认构建。
+- `build` 只读取容量参数 `AFD_MAX_MBT`，默认 8192，最大 131072。计划测 8K、16K、32K 时，准备阶段直接运行 `AFD_MAX_MBT=32768 bash afd_va035_offline.sh build`，后续共用这份构建。
+- 扩展和 JIT 缓存保存在 `csrc/npu/deep_gemm/build/va035-max<最大MBT>/`。构建成功后 `va035-current` 指向最新版本，每次运行启动时固定使用该版本。首次切换到此版本、更新算子源码或提高最大 MBT 时重新构建。
+- 运行时设置 `AFD_MBT` 和 `AFD_DG_MERGE_LIMIT`，默认分别为 8192 和 4。每个 A 的实际 MBT 受构建时指定的最大值约束。单槽物理行数按最大 MBT 的一半向上取整到 2 的幂，最小 4096，最大 65536。归并容量固定为 8。
+- `smoke` 和 `accuracy` 复用当前构建和运行时归并上限，固定使用 MBT 8192。要运行这两项，请将最大 MBT 设为至少 8192。
 - 推荐先完成默认的 `build → check → smoke → accuracy`。其中 `smoke` 检查真实首层，`accuracy` 执行 40 层模型并检查首 token。跑性能前执行 `calibrate`，旧 CANN 基线的校准文件会被签名检查拒绝。
 
 ## 4K 请求与 DeepSelect
@@ -43,20 +45,21 @@ AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数�
 ## 调整 MBT 和 DP 负载
 
 在宿主机设置[实验参数](../../../docs/configuration.md#va035-offline-flash-experiment)。不传参数沿用原来的 4K 满批配置。
-每组 AFD 参数先执行 `calibrate`，再带相同参数执行 `benchmark` 或 `profile`。参数会写入校准签名。使用同一槽容量时可以复用构建。
+更换构建、实际 MBT 或 DP 负载后先执行 `calibrate`，再执行 `benchmark` 或 `profile`。仅改变归并上限可复用校准结果。
 下面每个括号内的环境变量只对本组命令生效。先清除旧设置，避免前一次实验的参数串入下一次。
 
 ### 固定 Native，增大 AFD 的 MBT
 
 ```bash
-unset AFD_MBT NATIVE_MBT INPUT_LEN DP_INPUT_LENS DP_BATCH_SIZES
+unset AFD_MBT NATIVE_MBT INPUT_LEN DP_INPUT_LENS DP_BATCH_SIZES AFD_DG_MERGE_LIMIT
+# 已有最大 MBT 至少 32768 的构建时跳过下一行
+AFD_MAX_MBT=32768 bash afd_va035_offline.sh build
 NATIVE_MBT=4096 bash afd_va035_offline.sh native-benchmark
 (
     set -e
     export INPUT_LEN=4096
     for AFD_MBT in 8192 16384 32768; do
         export AFD_MBT
-        bash afd_va035_offline.sh build
         bash afd_va035_offline.sh calibrate
         bash afd_va035_offline.sh benchmark
     done
@@ -64,7 +67,7 @@ NATIVE_MBT=4096 bash afd_va035_offline.sh native-benchmark
 ```
 
 保持 4K 请求时，三个预算分别对应每个 A 每次 forward 处理 2、4、8 条请求。DBO 将其拆成两个微批，每个微批分别有 4096、8192、16384 行。
-大预算会增加通信窗口和工作区占用，以实机校准与冷启动检查为准。比较吞吐时查看 `input_tps`，同时记录每步处理量和 `dp_latency`。
+按算子布局计算，最大 MBT 8192 时每卡对称窗口为 1110 MiB，最大 MBT 32768 时为 2974 MiB。使用同一构建时，降低运行时 MBT 或归并上限会保留这块分配。比较吞吐时查看 `input_tps`，同时记录每步处理量和 `dp_latency`。
 
 ### 给不同 DP 分配不同负载
 
@@ -84,7 +87,7 @@ NATIVE_MBT=4096 bash afd_va035_offline.sh native-benchmark
 )
 ```
 
-下例固定请求长度，只修改各 DP 每步的请求数。两组每步合计均为 10 条 4K 请求。
+下例沿用最大 MBT 至少为 16384 的构建，固定请求长度，只修改各 DP 每步的请求数。两组每步合计均为 10 条 4K 请求。
 Native 各 rank 仍受每卡 MBT 约束。
 
 ```bash
@@ -93,7 +96,6 @@ Native 各 rank 仍受每卡 MBT 约束。
     export INPUT_LEN=4096
     NATIVE_MBT=8192 DP_BATCH_SIZES=2,2,1,1,1,1,1,1 bash afd_va035_offline.sh native-benchmark
     export AFD_MBT=16384 DP_BATCH_SIZES=4,3,2,1
-    bash afd_va035_offline.sh build
     bash afd_va035_offline.sh calibrate
     bash afd_va035_offline.sh benchmark
 )
@@ -106,6 +108,7 @@ Native 各 rank 仍受每卡 MBT 约束。
 
 ### 核对实际负载
 
+- `preflight.json` 与 `summary.json` 的 `dg_build` 记录最大 MBT、单槽行数、归并容量和每卡对称窗口字节数。`summary.json` 的 `merge_limit` 记录本次运行的归并上限。
 - `preflight.json` 的 `shape` 和 `summary.json` 的 `workload` 给出 MBT、各 DP 请求长度和请求数。`effective0.json` 等文件记录各 rank 实际的 `mbt`、`budget` 和 `slots`。
 - `A*.json` 的 `probe.schedules` 和 `steady.calls` 可核对调度结果、输入行数与微批划分。若实际批次偏离目标，测量会失败。
 - `dp_completed_tokens` 给出公共稳态窗口内各 DP 完成的输入 token 数。`input_tps` 用这些 token 的总和除以窗口秒数。`including_drain_tps` 使用全部请求和完整墙钟时间。
@@ -116,23 +119,27 @@ Native 各 rank 仍受每卡 MBT 约束。
 
 每个 F 独立轮转扫描 8 个槽。第一笔就绪任务确定层号，随后一轮扫描把已就绪的同层任务并入本次计算。跨 DP、同一 DP 的两个微批均可归并，各自的序号和 token 数可以不同。只有一笔也立即执行。每个来源仍用自己的票据和槽位接收结果。A 侧保留原来的双槽和 DBO 交接顺序。
 
-`AFD_DG_MERGE_LIMIT` 是编译时上限，默认 4，允许 1、2、4、8。上限 1 用于测量同一版持续预投递下的单任务基线。每档使用独立构建目录。默认 MBT 8192 时，四档每个端点的对称窗口均为 1110 MiB。
+`AFD_DG_MERGE_LIMIT` 在每次启动时设置，允许 1 到 8 的整数。上限 1 用作单任务基线。上限 8 允许一笔计算覆盖四个 DP 各自的两个槽。实际归并数取决于领取时同层任务的就绪情况。
 
-在仓库根目录依次运行以下对照。每档沿用相同的 MBT、输入和请求数，保留各自的 `RUN_DIR`。如需跑满四档，将循环列表改为 `1 2 4 8`。
+以下对照沿用准备阶段的构建。固定负载后校准一次，依次测试各档，保留每次输出的 `RUN_DIR`。需要跑满八档时将循环列表改为 `1 2 3 4 5 6 7 8`。
 
 ```bash
 (
     set -e
-    for limit in 1 4; do
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export INPUT_LEN=4096 AFD_MBT=8192 AFD_DG_MERGE_LIMIT=4
+    bash afd_va035_offline.sh check
+    bash afd_va035_offline.sh calibrate
+    for limit in 1 2 4 8; do
         export AFD_DG_MERGE_LIMIT="$limit"
-        for mode in build check smoke accuracy calibrate benchmark; do
+        for mode in smoke accuracy benchmark; do
             bash afd_va035_offline.sh "$mode"
         done
     done
 )
 ```
 
-- `smoke` 在各 F 验证空闲返回后，先让四个 A 的双槽都发布，再允许 F 领取，强制覆盖满宽归并。逆序接收结果后，各 A 依次单独执行同一输入，逐元素比对。仅冒烟阶段设置这两个同步点。
+- `smoke` 在各 F 验证空闲返回后，先让四个 A 的双槽都发布，再允许 F 领取，检查满宽归并和尾组。例如上限为 3 时，八笔任务分成 3、3、2。逆序接收结果后，各 A 依次单独执行同一输入，逐元素比对。仅冒烟阶段设置这两个同步点。
 - `benchmark` 先比较 `summary.json` 中的 `input_tps` 和 `dp_latency`。再看 `steady_merge`，数组顺序为 F0 到 F3。每张卡分别报告 `layers_0_19` 和 `layers_20_39`。同一张卡同一阶段的 `mean_width = tickets / claims`，分子是原始任务数，分母是实际领取到任务的 FFN 调用次数。`by_width` 按实际归并份数统计调用次数，空闲和关闭均排除。
 - `cross_dp` 统计包含多个 DP 的调用次数，`same_dp_both_slots` 统计包含同一 DP 两个槽的调用次数。一笔归并可同时满足两项。`merge_all_phases` 包括预热与测试，性能分析只用 `steady_merge`。
 - 各 F 可独立分组。`F*.json` 的 `claim_sizes` 依次记录每次有效领取的份数，按此切分 `receipts` 中代号非零的记录即可还原每次归并。每张 F 都必须覆盖相同的原始任务集合。
@@ -169,7 +176,7 @@ FlashMLA 工作区按 DBO 微批独立分配。A 侧加载时为微批 0 预留�
 
 - `effective0.json` 中的 `deepselect_eligible` 记录 VA 的实际选择条件。每个 A 进程的 `path*.json` 保存首次默认 4K generate 的调用计数，`first_generate_min_calls` 取各项的跨进程最小值。每个 4K 微批应至少有 8 次 MQA 和 9 次 DeepSelect TopK，C1 生产层额外选一次候选块。异步排空可能引入额外调用。
 - A/F 共用一个八卡 HCCL 域。A 的两个 DBO 微批分别写入槽 0 和槽 1。每个槽保存 E4M3 激活、成对的 E8M0 缩放和 Top6 路由。F 在一条流上按就绪情况选择 DP 和槽。每个微批交出执行权后，恢复时领取自己的结果。
-- 更新后用对应的 `AFD_MBT` 重新执行 `bash afd_va035_offline.sh build`。仅 VA035 离线构建启用空闲返回，独立算子测试仍按固定次数投递。
+- 仅 VA035 离线构建启用空闲返回，独立算子测试仍按固定次数投递。
 - 每个 F 在单条流上持续预投递，最多排队 8 次。设备扫描各 DP 的两个槽，有任务就领取。空闲约 1 秒返回一次，保留槽位进度，由 F 补投。A 无需按层通知。每个 A 收完最后一笔结果后通知排空并通过 `finish()` 发出 `closed`。F 收到所有 A 的排空通知后停止补投，等待已投递的调用退出。检查 `AFD_UNION_OK drain` 和启动器的 `PASS`。
 - `summary.json` 按 F 分列 `F_idle_polls` 和 `F_close_polls`。两者均从真实任务和路由统计中剔除。冒烟时每个 F 的空闲次数应至少为 1。
 - 启动器发现进程失败、启动 300 秒仍缺心跳或心跳中断 60 秒时，在本轮目录写入 `abort`。检测到标记的 worker 停止投递并跳过正常排空，启动器等 2 秒后清理残留进程。设备执行超时和整轮超时仍生效。

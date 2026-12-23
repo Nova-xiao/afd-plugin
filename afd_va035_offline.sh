@@ -15,6 +15,7 @@ if [[ ${2:-} != inside ]]; then
     exec docker exec -i -w "$root" \
         -e MODEL_PATH="${MODEL_PATH:-/mnt/xds/sfs/DeepSeek-V4.1-Flash-1017/v1}" \
         -e AFD_RUN_ROOT="${AFD_RUN_ROOT:-$root/../afd_va035_runs}" \
+        -e AFD_MAX_MBT="${AFD_MAX_MBT:-8192}" \
         -e AFD_MBT="${AFD_MBT:-8192}" -e NATIVE_MBT="${NATIVE_MBT:-4096}" \
         -e INPUT_LEN="${INPUT_LEN:-4096}" -e DP_INPUT_LENS="${DP_INPUT_LENS:-}" \
         -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}" \
@@ -46,22 +47,17 @@ export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
 export AFD_VA035_OFFLINE=1
 if [[ $mode != native-* ]]; then
     dg="$root/csrc/npu/deep_gemm"
-    mbt=${AFD_MBT:-8192}
-    if [[ $mode == smoke || $mode == accuracy ]]; then mbt=8192; fi
-    if [[ ! $mbt =~ ^[1-9][0-9]{0,5}$ ]] || (( mbt > 131072 )); then
-        echo "AFD_MBT must be in 1..131072" >&2
-        exit 2
-    fi
-    # Two independent slots. Keep the standalone 4K and sweep builds intact.
-    capacity=4096
-    while (( capacity * 2 < mbt )); do capacity=$((capacity * 2)); done
-    export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}"
-    if [[ ! $AFD_DG_MERGE_LIMIT =~ ^(1|2|4|8)$ ]]; then
-        echo "AFD_DG_MERGE_LIMIT must be 1, 2, 4 or 8" >&2
-        exit 2
-    fi
-    build_dir="$dg/build/va035-$capacity-merge$AFD_DG_MERGE_LIMIT"
+    active="$dg/build/va035-current"
     if [[ $mode == build ]]; then
+        max_mbt=${AFD_MAX_MBT:-8192}
+        if [[ ! $max_mbt =~ ^[1-9][0-9]{0,5}$ ]] || (( max_mbt > 131072 )); then
+            echo "AFD_MAX_MBT must be in 1..131072" >&2
+            exit 2
+        fi
+        # One physical row budget per slot, independent of the workload.
+        capacity=4096
+        while (( capacity * 2 < max_mbt )); do capacity=$((capacity * 2)); done
+        build_dir="$dg/build/va035-max$max_mbt"
         mkdir -p "$build_dir"
         target=$(mktemp -d "$build_dir/extension.XXXXXXXX")
         cp -R "$dg"/{csrc,third-party,setup.py,env.sh,build_async.sh} "$target/"
@@ -69,23 +65,27 @@ if [[ $mode != native-* ]]; then
         cp -R "$dg"/afd_deep_gemm/{__init__.py,include,mega} "$target/afd_deep_gemm/"
         header="$target/afd_deep_gemm/include/deep_gemm/layout/async_capacity.hpp"
         sed -i "s/kCapacity = 4096;/kCapacity = $capacity;/" "$header"
-        sed -i 's/kReturnOnIdle = false;/kReturnOnIdle = true;/' "$header"
-        sed -i "s/kMergeLimit = 1;/kMergeLimit = $AFD_DG_MERGE_LIMIT;/" "$header"
-        grep -q "kMergeLimit = $AFD_DG_MERGE_LIMIT;" "$header"
+        sed -i "s/kMaxMbt = 0;/kMaxMbt = $max_mbt;/" "$header"
+        grep -q "kMaxMbt = $max_mbt;" "$header"
         grep -q "kCapacity = $capacity;" "$header"
-        grep -q 'kReturnOnIdle = true;' "$header"
         bash "$target/build_async.sh" | tee "$target/offline.log"
         grep -q '^ASYNC_BUILD_OK ' "$target/offline.log"
+        # Publish only a successful build. Each run pins one extension and JIT cache.
         ln -s "$target" "$target/next"
-        mv -Tf "$target/next" "$build_dir/current"
-        echo "BUILD_OK DG rows_per_slot=$capacity merge_limit=$AFD_DG_MERGE_LIMIT"
+        mv -Tf "$target/next" "$active"
+        echo "BUILD_OK DG max_mbt=$max_mbt rows_per_slot=$capacity merge_capacity=8"
         exit
     fi
-    if [[ ! -s $build_dir/current/offline.log ]]; then
-        echo "Run AFD_MBT=$mbt bash afd_va035_offline.sh build first" >&2
+    export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}"
+    if [[ ! $AFD_DG_MERGE_LIMIT =~ ^[1-8]$ ]]; then
+        echo "AFD_DG_MERGE_LIMIT must be in 1..8" >&2
+        exit 2
+    fi
+    if [[ ! -s $active/offline.log ]]; then
+        echo "Run AFD_MAX_MBT=<maximum> bash afd_va035_offline.sh build first" >&2
         exit 1
     fi
-    AFD_DG_ROOT=$(readlink -f "$build_dir/current")
+    AFD_DG_ROOT=$(readlink -f "$active")
     DG_JIT_CACHE_DIR=$(sed -n 's/^OFFLINE_CACHE=//p' "$AFD_DG_ROOT/offline.log")
     test -d "$DG_JIT_CACHE_DIR"
     export AFD_DG_ROOT DG_JIT_CACHE_DIR
