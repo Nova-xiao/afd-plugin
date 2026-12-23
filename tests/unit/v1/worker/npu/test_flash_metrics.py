@@ -6,6 +6,8 @@ import pytest
 
 from afd_plugin.v1.worker.npu.flash_metrics import (
     FlashWorkload,
+    check_dg_drain,
+    check_dg_receipts,
     check_flashmla_workspace,
     check_forced_load,
     physical_budget,
@@ -177,3 +179,32 @@ def test_forced_routes_handle_empty_tail_and_mixed_stage_sizes():
     workers[2] = dict(rank=2, per_task=[191, 193, *counts[::-1][2:]])
     with pytest.raises(RuntimeError, match="F2"):
         check_forced_load(reports, workers, "probe")
+
+
+def test_dg_completion_matches_both_slots_across_different_claim_orders():
+    # Independent generations per DP slot. Generation zero is a spare post.
+    a = [{"sent": 2, "received": 2}, {"sent": 1, "received": 1}]
+    a.extend([{"sent": 0, "received": 0}] * 2)
+    records = [[1, 0, 0, 2, 3], [1, 1, 0, 4, 6], [1, 2, 1, 8, 12]]
+    spare = [0, 3, 0, 0, 0]
+    f = []
+    streams = []
+    for i in range(4):
+        ordered = (records if i % 2 else records[::-1]) + [spare]
+        counts = check_dg_receipts(ordered, 2, 8)
+        assert counts == ([3, 6, 12] if i % 2 else [12, 6, 3])
+        streams.append(ordered)
+        f.append({"submissions": len(counts), "receipts": ordered})
+    check_dg_drain(a, f)
+    streams[0][0] = [1, 2, 1, 8, 11]
+    with pytest.raises(RuntimeError, match="routes"):
+        check_dg_drain(a, f)
+    streams[0][0] = [1, 4, 1, 8, 12]
+    with pytest.raises(RuntimeError, match="different"):
+        check_dg_drain(a, f)
+
+
+@pytest.mark.parametrize("next_generation", [1, 3])
+def test_dg_rejects_replayed_or_skipped_generation_per_slot(next_generation):
+    with pytest.raises(RuntimeError, match="receipt"):
+        check_dg_receipts([[1, 1, 0, 4, 6], [next_generation, 1, 1, 4, 6]], 2, 4)

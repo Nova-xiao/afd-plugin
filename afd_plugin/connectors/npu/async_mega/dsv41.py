@@ -1,186 +1,322 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Single-window A5 transport for offline Flash, including bounded shutdown."""
+"""VA035 Flash 1017 transport with one DeepGEMM endpoint per rank."""
 
 from __future__ import annotations
 
 import time
+from collections import deque
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_yield
 
 from afd_plugin.config import VA035_CONNECTOR
+from afd_plugin.connectors.base import AFDConnectorBase
 from afd_plugin.connectors.metadata import AFDTransferContext, AFDTransferMetadata
+from afd_plugin.distributed.afd_process_group import (
+    DefaultProcessGroupSwitcher,
+    init_afd_process_group,
+)
 
-from .connector import FFN_SUBMISSION_DEPTH, STARTUP_TIMEOUT, CAMAsyncMegaAFDConnector
-from .mega_layers import MegaModelSpec
-from .mega_startup import wait_for_mega_peers
+from .connector import (
+    FFN_QUEUE_POLL_SECONDS,
+    FFN_SUBMISSION_DEPTH,
+    STARTUP_TIMEOUT,
+    MegaExtraInfo,
+)
+from .mega_startup import agree_layer_selection, wait_for_mega_peers
 
 if TYPE_CHECKING:
-    from .mega_layers import LayerWeights
-    from .mega_runtime import DispatchTicket, SplitBuffer
+    from afd_deep_gemm.mega.async_mega import AsyncMegaBuffer, Layer, Ticket
+    from torch_npu.npu import Event
 
 
-class DSV41AsyncMegaAFDConnector(CAMAsyncMegaAFDConnector):
-    """Every Send reserves a snapshot. Recv uses the corresponding layer and stage."""
+class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
+    """Each DBO stage owns one slot. Each F services both slots on one stream."""
 
-    shared_experts = 1
-    use_store_barriers = True
+    use_router_config = True
 
-    @staticmethod
-    def model_spec_for(config) -> MegaModelSpec:
-        model = config.model_config.hf_text_config
-        geometry = (
+    @classmethod
+    def parse_extra_config(cls, raw) -> MegaExtraInfo:
+        if raw and (
+            set(raw) != {"attn_ranks_per_dp"}
+            or type(raw["attn_ranks_per_dp"]) is not int
+            or raw["attn_ranks_per_dp"] != 1
+        ):
+            raise ValueError("VA035 Flash requires attn_ranks_per_dp=1")
+        return MegaExtraInfo(1)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        cfg = self.afd_config
+        self.attn_size, self.ffn_size = cfg.num_attention_ranks, cfg.num_ffn_ranks
+        self.attention = cfg.is_attention_server
+        self.world_rank = (
+            self.role_rank if self.attention else self.attn_size + self.role_rank
+        )
+        p = self.vllm_config.parallel_config
+        model = self.vllm_config.model_config.hf_text_config
+        if (
+            cfg.connector != VA035_CONNECTOR
+            or (
+                self.attn_size,
+                self.ffn_size,
+                p.data_parallel_size,
+                p.tensor_parallel_size,
+                p.prefill_context_parallel_size,
+            )
+            != (4, 4, 4, 1, 1)
+            or (self.attention and (not p.enable_dbo or p.num_ubatches != 2))
+        ):
+            raise ValueError("Use VA035 4A4F DP4 TP1 CP1 with Attention DBO2")
+        if (
             model.hidden_size,
             model.moe_intermediate_size,
             model.n_routed_experts,
             model.num_experts_per_tok,
-        )
-        if geometry != (5120, 2304, 384, 6) or model.n_shared_experts != 1:
+            model.n_shared_experts,
+        ) != (5120, 2304, 384, 6, 1):
             raise ValueError("Expected Flash 1017 mixed expert geometry")
-        return MegaModelSpec(
-            *geometry, activation_parameters=(float(model.swiglu_limit), 1.702, 1.0)
-        )
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if self.afd_config.connector != VA035_CONNECTOR:
-            raise ValueError("Wrong connector for VA035")
-        self.shared: dict[int, LayerWeights] = {}
-        self.pending_layers = [-1, -1]
+        self.clamp = float(model.swiglu_limit)
+        self.capacity = (
+            self.vllm_config.scheduler_config.max_num_batched_tokens + 1
+        ) // 2
+        self.buffer: AsyncMegaBuffer | None = None
+        self.weights: dict[int, Layer] = {}
+        self.pending: list[Ticket | None] = [None, None]
+        self.force_eplb_ids: torch.Tensor | None = None
+        self.remaining = [0, 0]
         self.dispatched = self.combined = 0
         self.trace: list[tuple[int, int, int]] | None = None
         self.audit = None
-        self.counts: list[torch.Tensor] = []
+        self.receipts: list[torch.Tensor] = []
 
     @property
-    def submissions(self):
-        return len(self.counts)
+    def is_initialized(self) -> bool:
+        return self.buffer is not None
 
-    def post(self):
-        counts = self.execute_next_experts()
-        if counts is not None:
-            self.counts.append(counts)
+    def init_afd_connector(self) -> None:
+        if self.is_initialized:
+            return
+        import afd_deep_gemm as dg
+        from afd_deep_gemm.mega import async_mega as spec
 
-    def start(self) -> None:
-        self.init_afd_connector()
-        if self.lane is None or self.lane.buffer.shared_experts != 1:
-            raise RuntimeError("Missing shared expert snapshot")
-        if self.afd_config.is_attention_server and (
-            self.num_ubatches != 2 or set(self.layer_slots) != self.shared.keys()
-        ):
-            raise RuntimeError("A/F layers or DBO stages disagree")
-        assert self._shutdown_store is not None
-        self.store = self._shutdown_store
-        self.store.set_timeout(STARTUP_TIMEOUT)
+        self.ops = dg
+        if self.capacity > spec.CAPACITY:
+            raise ValueError(
+                f"DBO needs {self.capacity} rows per slot, build has {spec.CAPACITY}"
+            )
+
+        def startup(store):
+            self.store = store
+            self.layer_slots = agree_layer_selection(
+                store,
+                self.attn_size,
+                self.ffn_size,
+                self.world_rank,
+                list(self.weights),
+                timeout=STARTUP_TIMEOUT,
+                preparation_error=None
+                if self.weights
+                else ValueError("Missing expert weights"),
+            )
+            store.set_timeout(STARTUP_TIMEOUT)
+            if set(self.weights) != self.layer_slots.keys():
+                raise ValueError("Shared and routed layers disagree")
+            if self.world_rank == 0:
+                store.add("work", 0)
+
+        group = init_afd_process_group(
+            backend="hccl",
+            init_method=f"tcp://{self.afd_config.host}:{self.afd_config.port}",
+            world_size=self.attn_size + self.ffn_size,
+            rank=self.world_rank,
+            group_name="afd_mega",
+            timeout=STARTUP_TIMEOUT,
+            store_callback=startup,
+        )
+        try:
+            with DefaultProcessGroupSwitcher(dist.group.WORLD, group):
+                self.buffer = dg.AsyncMegaBuffer(
+                    group, attn_ranks_per_dp=1, clamp=self.clamp, union_store=self.store
+                )
+                self.buffer.bind_weights([self.weights[i] for i in self.layer_slots])
+            self.weights.clear()
+            if self.attention and self.use_router_config:
+                self._prepare_router()
+            if not self.attention:
+                self.stream = torch.npu.Stream()
+                self.stream.wait_stream(torch.npu.current_stream())
+            wait_for_mega_peers(self.store, "bound", self.world_rank, group.size())
+        except Exception as exc:
+            self.buffer = None
+            try:
+                dist.destroy_process_group(group)
+            except Exception as cleanup_error:
+                exc.add_note(f"DG group cleanup failed: {cleanup_error}")
+            raise
         print(
             "AFD_READY",
             self.world_rank,
-            "capacity",
-            self.lane.buffer.layout.capacity,
+            "DG capacity",
+            self.capacity,
             "layers",
             len(self.layer_slots),
-            "shared",
-            self.shared_experts,
             flush=True,
         )
 
-    def exchange(
-        self, layer: int, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor
-    ) -> torch.Tensor:
-        stage = dbo_current_ubatch_id()
-        rows = x.shape[0]
-        if self.lane is None or not 0 < rows <= self.lane.buffer.layout.capacity:
+    def _prepare_router(self) -> None:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if get_ascend_config().enable_force_eplb:
+            from vllm_ascend.ops.fused_moe.force_eplb import _build_round_robin_topk
+
+            model = self.vllm_config.model_config.hf_text_config
+            top_k, experts = model.num_experts_per_tok, model.n_routed_experts
+            self.force_eplb_ids = _build_round_robin_topk(
+                num_tokens=self.capacity + (experts + top_k - 1) // top_k,
+                top_k=top_k,
+                num_logical_experts=experts,
+                ep_size=self.ffn_size,
+                ep_rank=0,
+                dtype=torch.int64,
+                device=torch.device("npu", torch.npu.current_device()),
+            ).flatten()
+
+    def send_attn_output(
+        self, hidden_states: torch.Tensor, context: AFDTransferContext, **kwargs
+    ) -> None:
+        import torch_npu
+
+        stage, layer = context.metadata.stage_idx, context.metadata.layer_idx
+        rows = hidden_states.shape[0]
+        if self.buffer is None or not 0 < rows <= self.capacity or stage not in (0, 1):
             raise RuntimeError(
-                f"Invalid AFD rows {rows} at layer {layer}, stage {stage}"
+                f"Invalid DG rows {rows} at layer {layer}, stage {stage}"
             )
-        if self.pending_layers[stage] != -1:
-            raise RuntimeError("Attempt to overwrite an outstanding shared snapshot")
-        self.pending_layers[stage] = layer
-        context = AFDTransferContext(AFDTransferMetadata(layer, stage, [rows]))
-        self.send_attn_output(x, context, topk_ids=ids, topk_weights=weights)
+        if self.pending[stage] is not None:
+            raise RuntimeError("Unconsumed DeepGEMM ticket")
+        budget = kwargs.get("budget", 1)
+        if budget < 0 or (budget == 0) != (self.remaining[stage] > 0):
+            raise RuntimeError(
+                f"Unexpected FFN segment at layer {layer}, stage {stage}"
+            )
+        layer_slot = self.layer_slots[layer]
+        ids = kwargs["topk_ids"]
+        if self.force_eplb_ids is not None:
+            experts = self.vllm_config.model_config.hf_text_config.n_routed_experts
+            start = (ids.numel() + 1) * self.role_rank % experts
+            ids = self.force_eplb_ids.narrow(0, start, ids.numel()).view_as(ids)
+        inputs = self.buffer.acquire(stage, rows)
+        quant, scale = torch_npu.npu_dynamic_mx_quant(
+            hidden_states.contiguous(), dst_type=torch.float8_e4m3fn
+        )
+        inputs.x.view(torch.uint8).copy_(quant.view(torch.uint8))
+        inputs.x_sf.copy_(scale.contiguous().view(torch.int16).reshape_as(inputs.x_sf))
+        inputs.topk_idx.copy_(ids)
+        inputs.topk_weights.copy_(kwargs["topk_weights"])
+        self.pending[stage] = self.ops.async_attn_send(self.buffer, stage, layer_slot)
         self.dispatched += 1
         if self.trace is not None:
             self.trace.append((layer, stage, rows))
-        # One handoff per layer, including the empty-tail counterpart. The peer
-        # issues our Recv on the same compute stream before its next Send.
-        dbo_yield()
-        output = self.recv_ffn_output(ubatch_idx=stage)
-        self.ubatch_outputs[stage] = None
+        # Limit device polling to real work. A model segment announces its
+        # length once. Standalone probes announce one call. No DP is assigned.
+        self.remaining[stage] += budget - 1
+        if budget:
+            self.store.add("work", budget)
+
+    def recv_ffn_output(
+        self, ref_tensor: torch.Tensor | None = None, ubatch_idx: int = 0, **kwargs
+    ) -> torch.Tensor:
+        if self.buffer is None or ubatch_idx not in (0, 1):
+            raise RuntimeError("Invalid DeepGEMM receive")
+        ticket = self.pending[ubatch_idx]
+        if ticket is None:
+            raise RuntimeError("Missing matching DeepGEMM ticket")
+        output = self.ops.async_attn_recv(self.buffer, ticket)
+        if self.audit is not None:
+            inputs = self.buffer.slots[ubatch_idx].inputs
+            self.audit.observe(ticket.layer, ubatch_idx, inputs, output)
+        self.pending[ubatch_idx] = None
+        self.combined += 1
         return output
 
-    def combine(
-        self, ticket: DispatchTicket, buffer: SplitBuffer, stage: int
+    def exchange(
+        self,
+        layer: int,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        *,
+        budget: int = 1,
     ) -> torch.Tensor:
-        layer = self.pending_layers[stage]
-        if (
-            layer < 0
-            or not ticket.snapshot_data.numel()
-            or not ticket.snapshot_scales.numel()
-        ):
-            raise RuntimeError("Missing Send snapshot or layer owner")
-        parts = self.shared[layer]
-        output = self.ops.atten_recv(ticket, buffer, *parts)
-        self.combined += 1
-        self.pending_layers[stage] = -1
-        if self.audit is not None:
-            self.audit.observe(layer, stage, ticket, output)
-        return output
+        stage = dbo_current_ubatch_id()
+        context = AFDTransferContext(AFDTransferMetadata(layer, stage, [x.shape[0]]))
+        self.send_attn_output(
+            x, context, topk_ids=ids, topk_weights=weights, budget=budget
+        )
+        dbo_yield()
+        return self.recv_ffn_output(ubatch_idx=stage)
 
     def serve(self) -> None:
-        """Keep F posted until every A stream has consumed its final result."""
+        """Prepost on one stream. Only the device chooses a ready DP and slot."""
+        from afd_deep_gemm.mega.async_mega import RECEIPT_WORDS
+
+        assert self.buffer is not None
         done = [f"done/{i}" for i in range(self.attn_size)]
         self.store.set(f"serving/{self.role_rank}", "1")
+        pending: deque[Event] = deque()
+        target = 0
         deadline = time.monotonic() + STARTUP_TIMEOUT.total_seconds()
-        while not self.store.check(done):
-            if time.monotonic() > deadline:
-                raise TimeoutError("A did not finish within the service deadline")
-            for _ in range(FFN_SUBMISSION_DEPTH):
-                self.post()
-        self.store.set(f"posted/{self.role_rank}", str(self.submissions))
-        target = self.drain_target()
-        while self.submissions < target:
-            self.post()
-            if time.monotonic() > deadline:
-                raise TimeoutError("Timed out posting remaining F drain tasks")
-        self.finish()
-
-    def drain_target(self) -> int:
-        return max(int(self.store.get(f"posted/{i}")) for i in range(self.ffn_size))
-
-    def drain(self) -> None:
-        # SplitClaimNextDp polls indefinitely. Account for *successful launches*
-        # instead of assuming every F has exactly eight outstanding kernels.
-        torch.npu.synchronize()
-        if self.dispatched != self.combined or any(self.ubatch_tickets):
-            raise RuntimeError("Unconsumed AFD tickets before drain")
-        self.store.set(f"done/{self.role_rank}", str(self.dispatched))
-        total = sum(int(self.store.get(f"done/{i}")) for i in range(self.attn_size))
-        posts = self.drain_target()
-        extra = posts - total
-        if not 0 <= extra <= FFN_SUBMISSION_DEPTH:
-            raise RuntimeError(
-                f"AFD dispatch count {total} inconsistent with {posts} F launches"
-            )
-        if self.role_rank == 0 and extra:
-            assert self.lane is not None
-            device = self.lane.buffer.context.device
-            x = torch.zeros(
-                (1, self.model_spec.hidden_size), device=device, dtype=torch.bfloat16
-            )
-            ids = torch.arange(self.model_spec.top_k, device=device, dtype=torch.int32)[
-                None, :
-            ]
-            weights = torch.zeros_like(ids, dtype=torch.float32)
-            for _ in range(extra):
-                self.exchange(0, x, ids, weights)
-        self.finish()
-
-    def finish(self) -> None:
-        assert self.lane is not None
-        torch.npu.synchronize()
-        wait_for_mega_peers(
-            self.store, "drain", self.world_rank, self.attn_size + self.ffn_size
-        )
+        with torch.npu.stream(self.stream):
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Flash FFN service deadline exceeded")
+                if len(self.receipts) == target:
+                    target = int(self.store.get("work"))
+                    if len(self.receipts) == target:
+                        if self.store.check(done):
+                            break
+                        time.sleep(FFN_QUEUE_POLL_SECONDS)
+                        continue
+                if len(pending) == FFN_SUBMISSION_DEPTH and not pending[0].query():
+                    time.sleep(FFN_QUEUE_POLL_SECONDS)
+                    continue
+                receipt = torch.empty(RECEIPT_WORDS, dtype=torch.int32, device="npu")
+                self.ops.async_mega_ffn(self.buffer, receipt)
+                self.receipts.append(receipt)
+                event = (
+                    pending.popleft()
+                    if len(pending) == FFN_SUBMISSION_DEPTH
+                    else torch.npu.Event()
+                )
+                event.record(self.stream)
+                pending.append(event)
         self.close()
+
+    def recv_attn_output(self, *args, **kwargs):
+        raise RuntimeError("DeepGEMM receives inside async_mega_ffn")
+
+    def send_ffn_output(self, *args, **kwargs):
+        raise RuntimeError("DeepGEMM sends inside async_mega_ffn")
+
+    def close(self) -> None:
+        if self.buffer is None:
+            return
+        if self.attention:
+            if (
+                self.dispatched != self.combined
+                or any(self.pending)
+                or any(self.remaining)
+            ):
+                raise RuntimeError("Unconsumed DG tickets before drain")
+            torch.npu.synchronize()
+            self.store.set(f"done/{self.role_rank}", str(self.dispatched))
+        group = self.buffer.group
+        with DefaultProcessGroupSwitcher(dist.group.WORLD, group):
+            self.buffer.finish()
+        self.buffer = None
+        wait_for_mega_peers(self.store, "drain", self.world_rank, group.size())
+        dist.destroy_process_group(group)

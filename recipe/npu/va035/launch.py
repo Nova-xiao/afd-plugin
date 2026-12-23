@@ -23,6 +23,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     MIN_STEPS,
     TOTAL_CARDS,
     FlashWorkload,
+    check_dg_drain,
     check_forced_load,
     physical_budget,
     throughput,
@@ -107,20 +108,47 @@ def preflight(native):
         "DeepGEMM missing",
     )
     if not native:
-        from afd_plugin import __file__ as plugin
-        from afd_plugin.compat.npu.ops import ensure_mega_ops_available
+        import afd_deep_gemm as dg
+        from afd_deep_gemm.mega import async_mega as spec
 
-        check(Path(plugin).resolve().parent == ROOT / "afd_plugin", "Wrong AFD import")
-        ensure_mega_ops_available()
+        from afd_plugin import __file__ as plugin
         from afd_plugin.v1.worker.npu.flash035 import FlashAttentionWorker
 
-        print("IMPORT", plugin, FlashAttentionWorker.__name__)
-        for op in (
-            "afd_async_atten_send",
-            "afd_async_atten_recv",
-            "afd_async_mega_ffn",
-        ):
-            check(callable(getattr(torch.ops.afd_ascend, op)), f"Missing {op}")
+        check(Path(plugin).resolve().parent == ROOT / "afd_plugin", "Wrong AFD import")
+        dg_root = Path(os.environ["AFD_DG_ROOT"]).resolve() / "afd_deep_gemm"
+        check(Path(dg._C.__file__).resolve().parent == dg_root, "Wrong DG extension")
+        check(
+            (
+                spec.ATTENTION,
+                spec.OWNERS,
+                spec.SLOTS,
+                spec.LAYERS,
+                spec.HIDDEN,
+                spec.TOPK,
+                spec.LOCAL,
+                spec.RECEIPT_WORDS,
+            )
+            == (4, 4, 2, 40, 5120, 6, 96, 5),
+            "Unexpected DG geometry",
+        )
+        check(workload.mbt <= 2 * spec.CAPACITY, "Rebuild DG for this AFD_MBT")
+        check(
+            callable(getattr(torch_npu, "npu_dynamic_mx_quant", None)),
+            "Missing MX quantization",
+        )
+        print(
+            "IMPORT",
+            plugin,
+            FlashAttentionWorker.__name__,
+            dg._C.__file__,
+            dg._C._async_dims,
+        )
+        kernels = dg.precompile_async(arch=3510, attn_ranks_per_dp=1)
+        for op in ("async_attn_send", "async_attn_recv", "async_mega_ffn"):
+            check(
+                callable(getattr(dg, op)) and (kernels[op] / "kernel.o").is_file(),
+                f"Missing {op}",
+            )
     config = digest(MODEL / "config.json")
     check(
         config == "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
@@ -152,12 +180,9 @@ def preflight(native):
         *(ROOT / "afd_plugin").rglob("*.py"),
     ]
     if not native:
-        paths.extend((ROOT / "afd_plugin").glob("_C_afd_async_mega*.so"))
-        paths.extend(
-            p
-            for p in (ROOT / "afd_plugin/_cann_ops_custom").rglob("*")
-            if p.is_file() and p.suffix in (".so", ".o", ".json")
-        )
+        paths.append(Path(dg._C.__file__).resolve())
+        paths.extend(dg_root.rglob("*.py"))
+        paths.extend(path / "kernel.o" for path in kernels.values())
     signature = dict(
         manifest=manifest,
         model=str(MODEL.resolve()),
@@ -303,15 +328,10 @@ def summary(mode, native, signature):
         }
     if not native:
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
-        check(len({f["submissions"] for f in ffn}) == 1, "F post counts disagree")
+        check_dg_drain(reports, ffn)
         results["F_free_GiB"] = [round(r["memory"]["free"] / GIB, 2) for r in ffn]
-        results["F_routes_all_phases"] = [sum(f["per_expert"]) for f in ffn]
+        results["F_routes_all_phases"] = [sum(f["per_task"]) for f in ffn]
         if mode != "smoke":
-            check(
-                sum(r["sent"] + r["drain_tasks"] for r in reports)
-                == ffn[0]["submissions"],
-                "Drain mismatch",
-            )
             results["stages"] = reports[0]["stages"]
             results["A_free_GiB"] = [
                 round(r["memory"]["free"] / GIB, 2) for r in reports

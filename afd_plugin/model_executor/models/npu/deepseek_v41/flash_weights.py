@@ -14,15 +14,11 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from afd_plugin.connectors.npu.async_mega.mega_weights import (
-    PACKED_BYTE_NZ_C0_16,
-    _nz_bytes,
-)
-
 if TYPE_CHECKING:
-    from afd_plugin.connectors.npu.async_mega.mega_layers import LayerWeights
+    from afd_deep_gemm.mega.async_mega import Layer
 
 HIDDEN, INTERMEDIATE, EXPERTS, TOP_K, LAYERS = 5120, 2304, 384, 6, 40
+REPLAY_START = 20
 MX_BLOCK = 32
 SHARED = -1
 EXPERT_KEY = re.compile(
@@ -108,40 +104,26 @@ class ExpertCheckpoint(ExitStack):
         down, ds = projection("w2")
         return torch.cat((gate, up)), down, torch.cat((gs, us)), ds
 
-    def shared(self, layer: int) -> LayerWeights:
-        gate_up, down, s1, s2 = self.matrices(layer, SHARED)
-        return (
-            [gate_up.to("npu").view(torch.float8_e4m3fn)],
-            [down.to("npu").view(torch.float8_e4m3fn)],
-            [s1.to("npu").view(torch.float8_e8m0fnu)],
-            [s2.to("npu").view(torch.float8_e8m0fnu)],
-        )
+    def shared(self, layer: int) -> Layer:
+        return _transform(self.matrices(layer, SHARED), shared=True)
 
-    def routed(self, layer: int, rank: int, width: int) -> LayerWeights:
-        # The native connector consumes one layer-major list per projection.
-        # Transfer uint8 before tiling to preserve both FP4 nibbles.
+    def routed(self, layer: int, rank: int, width: int) -> Layer:
         local = EXPERTS // width
         if not 0 <= rank < width or local * width != EXPERTS:
             raise ValueError("Invalid static expert partition")
         owner = range(rank * local, (rank + 1) * local)
         columns = zip(*(self.matrices(layer, i) for i in owner), strict=True)
-        first, second, s1, s2 = (torch.stack(column).to("npu") for column in columns)
-        return [_pack_fp4(first)], [_pack_fp4(second)], [s1], [s2]
+        return _transform(tuple(torch.stack(c) for c in columns), shared=False)
 
 
-def _pack_fp4(raw: torch.Tensor) -> torch.Tensor:
-    import torch_npu
+def _transform(matrices, *, shared: bool) -> Layer:
+    """Keep both FP4 nibbles and pair adjacent E8M0 bytes before DG tiling."""
+    from afd_deep_gemm import transform_weights_for_mega_moe
 
-    packed = torch_npu.empty_with_format(
-        tuple(raw.shape),
-        dtype=torch.uint8,
-        device=raw.device,
-        acl_format=PACKED_BYTE_NZ_C0_16,
-    )
-    if (
-        torch_npu.get_npu_format(packed) != PACKED_BYTE_NZ_C0_16
-        or packed.untyped_storage().nbytes() != raw.numel()
-    ):
-        raise RuntimeError("A5 requires exact C0=16 packed-byte NZ storage for W4")
-    torch.ops.npu.copy_memory_(packed, _nz_bytes(raw))
-    return packed
+    first, second, s1, s2 = matrices
+    dtype = torch.float8_e4m3fn if shared else torch.int8
+
+    def pair(w, sf):
+        return w.to("npu").view(dtype), sf.to("npu").view(torch.int16).squeeze(-1)
+
+    return transform_weights_for_mega_moe(pair(first, s1), pair(second, s2))

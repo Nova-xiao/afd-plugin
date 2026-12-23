@@ -590,9 +590,9 @@ def run(mode, workload: FlashWorkload):
             p.enable_dbo
             and p.num_ubatches == 2
             and effective["thresholds"] == [8, 2]
-            and (conn.lane.force_eplb_ids is not None) == force
+            and (conn.force_eplb_ids is not None) == force
             and effective["kv"] == opts["kv_cache_memory_bytes"]
-            and conn.lane.buffer.layout.capacity == (workload.mbt + 1) // 2,
+            and conn.capacity == (workload.mbt + 1) // 2,
             "DBO, force, capacity or KV differs",
         )
         # InprocClient.dp_engines_running() is local False. Keep the actual
@@ -729,8 +729,7 @@ def run(mode, workload: FlashWorkload):
         report["sent"] = conn.dispatched
         report["received"] = conn.combined
         save(RUN / f"A{RANK}.pre_drain.json", report)
-        conn.drain()
-        report["drain_tasks"] = conn.dispatched - report["sent"]
+        conn.close()
     else:
         report["memory"] = memory()
     save(RUN / f"A{RANK}.json", report)

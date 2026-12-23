@@ -84,16 +84,16 @@ class FusionAudit:
                 factor=module.factor,
             )
 
-    def observe(self, layer, stage, ticket, output):
-        # Recv can run on the peer's thread. Use the ticket's stage here.
+    def observe(self, layer, stage, inputs, output):
+        # Restrict negative slices to live rows before the next slot reuse.
         row = self.samples.get((layer, stage))
         if row is not None and "out" not in row:
             sample = row["sample"]
             row.update(
                 out=output[sample].clone(),
                 stage=stage,
-                code=ticket.snapshot_data[sample].clone(),
-                sf=ticket.snapshot_scales[sample].clone(),
+                code=inputs.x[: len(output)][sample].view(torch.uint8).clone(),
+                sf=inputs.x_sf[: len(output)][sample].view(torch.uint8).clone(),
             )
 
     def verify(self, connector):
@@ -194,7 +194,7 @@ class TwinAudit:
     def gate(self, module, x, ids, weights):
         self.capture(module.layer_idx, dbo_current_ubatch_id(), "gate_in", x)
 
-    def observe(self, layer, stage, ticket, output):
+    def observe(self, layer, stage, inputs, output):
         self.capture(layer, stage, "recv", output)
 
     def generate(self, runner, llm, prompts, sp):

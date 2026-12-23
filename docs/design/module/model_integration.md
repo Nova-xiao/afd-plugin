@@ -618,5 +618,6 @@ until the linked issues and owner review are complete.
 The [offline VA035 path](../../../recipe/npu/va035/README.md) binds
 `flash035.py` only while loading the native VL wrapper. Its remote MoE owns
 the BF16 gate. `flash_weights.py` reads MXFP8 shared weights on A and static
-MXFP4 shards on F. Stage-local FlashMLA plan dictionaries and replay buffers
+MXFP4 shards on F. Both are transformed once by DeepGEMM. The connector
+quantizes BF16 into the selected MXFP8 slot before publishing routes. Stage-local FlashMLA plan dictionaries and replay buffers
 are separate. The empty stage still writes the cut KV and yields to its peer.

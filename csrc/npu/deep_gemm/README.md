@@ -1,6 +1,6 @@
 # A5 同步 MegaMoE 基线
 
-本目录提供独立的 `afd_deep_gemm` 模块，供后续拆分异步算子时对照。它使用本目录下的 C++ 扩展、设备头文件和 Ascend JIT。现有 AFD connector、异步 CANN 算子和镜像安装的 `deep_gemm` 保持原样。
+本目录提供独立的 `afd_deep_gemm` 模块，供同步基线与拆分异步算子对照。它使用本目录下的 C++ 扩展、设备头文件和 Ascend JIT。[VA035 端到端实验](../../../recipe/npu/va035/README.md) 使用此模块的异步三算子，镜像中的 `deep_gemm` 继续提供 mHC 与 Gate。
 
 异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
@@ -60,7 +60,7 @@ bash csrc/npu/deep_gemm/compare.sh --warmup 10 --steps 100
 代码提交 `0f40f9b9`，2026-12-22，8 张 Ascend 950。单位为 ms，均值取上述 100 步。两档的路由计数通过，所有输出与镜像参考逐位相同。
 
 | 每卡行数 | 镜像预编译 | 镜像重新 JIT | AFD 重新 JIT | AFD 相对预编译 |
-|---:|---:|---:|---:|---:|
+| ---: | ---: | ---: | ---: | ---: |
 | 4096 | 2.472083 | 2.471891 | 2.469732 | −0.095% |
 | 128 | 0.618476 | 0.618892 | 0.618751 | +0.045% |
 

@@ -184,7 +184,6 @@ def register_afd() -> None:
     # The 0.35 offline worker is selected explicitly, never install the
     # online 0.34 EngineCore and architecture patches into that process.
     if os.environ.get("AFD_VA035_OFFLINE") == "1":
-        prepare_afd_ascend950_vendor()
         _registered = True
         return
     _force_spawn_multiprocessing_if_requested()

@@ -385,4 +385,6 @@ The [VA035 offline experiment](../../../recipe/npu/va035/README.md) uses
 `FlashAttentionWorker` to allocate two workspaces after Ascend configuration.
 `FlashRunner` keeps native KV planning and uses local dispatch for independent
 A ranks. `flash_metrics.py` checks submitted rows, physical budgets and common
-completion windows. The native early profile is capped at one lane.
+completion windows. The native early profile is capped at one DBO slot.
+The offline summary matches per-slot generations and aggregate Top6 route
+counts across all four FFN receipt streams.

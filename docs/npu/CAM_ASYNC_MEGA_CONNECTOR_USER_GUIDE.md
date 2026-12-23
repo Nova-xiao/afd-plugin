@@ -143,7 +143,7 @@ the following device behaviors beyond the host suite and 2A2F configuration:
 ## VA035 offline Flash experiment
 
 Use the [dedicated offline recipe](../../recipe/npu/va035/README.md)
-for fused shared experts on A. The older service commands in this guide
+for DeepSeek V4.1 Flash with split DeepGEMM, two A slots and one FFN stream. The older service commands in this guide
 do not exercise the VA035 offline worker. The [offline workload controls](../configuration.md#va035-offline-flash-experiment)
 set a common Attention token capacity before DBO and a separate scheduling
-limit per DP. The single FFN lane and shared window protocol stay unchanged.
+limit per DP. Each stage receives its own ticket after the DBO handoff.

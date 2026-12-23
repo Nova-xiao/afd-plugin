@@ -374,7 +374,8 @@ compares the original operator with two deferred reductions in a private build.
 The [single-slot comparison](../../../csrc/npu/deep_gemm/CANN_SINGLE.md)
 feeds the installed CANN Send snapshot to DG and measures both asynchronous
 implementations with one batch in flight.
-The VA035 connector continues to use its existing CANN operators.
+The VA035 offline connector builds the three asynchronous kernels from a private
+copy sized for one DBO slot. Native gate and mHC continue to use the image package.
 
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
 the four compact dispatch and combine operators built for Ascend 910C.

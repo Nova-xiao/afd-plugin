@@ -196,7 +196,7 @@ def test_engram_lookups_use_parent_token_offsets_for_each_stage(pcp_run):
 
 @pytest.mark.parametrize("has_ids", [False, True])
 @pytest.mark.parametrize("write_kv", [False, True])
-def test_empty_replay_only_services_peer_per_layer(runtime, has_ids, write_kv):
+def test_empty_replay_yields_without_receiving_peer_ticket(runtime, has_ids, write_kv):
     module, _ = runtime
     hooks = sys.modules["vllm.v1.worker.ubatching"]
     hidden, pre_mix = torch.ones(3, 2, 4), torch.ones(3, 2)
@@ -211,10 +211,7 @@ def test_empty_replay_only_services_peer_per_layer(runtime, has_ids, write_kv):
     layers = SimpleNamespace(write_batch_kv=hooks.write_kv if write_kv else None)
     result = module._empty_replay(model, layers, hidden, pre_mix, positions, ids)
     expected = [call.write_kv(hidden, pre_mix, positions, ids)] if write_kv else []
-    assert (
-        hooks.mock_calls
-        == expected + [call.dbo_maybe_run_recv_hook(), call.dbo_yield()] * 2
-    )
+    assert hooks.mock_calls == expected + [call.dbo_yield()] * 2
     assert [x.shape for x in result] == [hidden.shape, pre_mix.shape, (3, 4)]
     assert all(x.count_nonzero() == 0 for x in result)
 

@@ -15,6 +15,7 @@ import torch_npu  # noqa: F401
 
 from afd_plugin.config import VA035_CONNECTOR, AFDConfig
 from afd_plugin.connectors.factory import AFDConnectorFactory
+from afd_plugin.connectors.metadata import AFDTransferContext, AFDTransferMetadata
 from afd_plugin.model_executor.models.npu.deepseek_v41.flash_weights import (
     EXPERTS,
     HIDDEN,
@@ -22,7 +23,12 @@ from afd_plugin.model_executor.models.npu.deepseek_v41.flash_weights import (
     TOP_K,
     ExpertCheckpoint,
 )
-from afd_plugin.v1.worker.npu.flash_metrics import A_RANKS, GIB, FlashWorkload
+from afd_plugin.v1.worker.npu.flash_metrics import (
+    A_RANKS,
+    GIB,
+    FlashWorkload,
+    check_dg_receipts,
+)
 
 RUN = Path(os.environ["AFD_RUN"])
 ROOT = Path(os.environ["MODEL_PATH"])
@@ -98,17 +104,15 @@ def standalone(role, smoke, workload: FlashWorkload):
     layers = 1 if smoke else LAYERS
     with ExpertCheckpoint(ROOT) as checkpoint:
         if attention:
-            connector.shared[0] = checkpoint.shared(0)
+            connector.weights[0] = checkpoint.shared(0)
         else:
-            bank = {}
             for layer in range(layers):
-                bank[layer] = checkpoint.routed(layer, RANK, A_RANKS)
+                connector.weights[layer] = checkpoint.routed(layer, RANK, A_RANKS)
                 if layer % 5 == 0:
                     print("F_LOAD", RANK, layer, flush=True)
-            connector.prepare_layers(bank)
             torch.npu.synchronize()
             torch.npu.empty_cache()
-    connector.start()
+    connector.init_afd_connector()
     if attention:
         connector.store.wait([f"serving/{i}" for i in range(A_RANKS)])
         torch.manual_seed(20261219 + RANK)
@@ -121,32 +125,47 @@ def standalone(role, smoke, workload: FlashWorkload):
         )
         scores = torch.full_like(ids, 0.25, dtype=torch.float32)
         first = connector.exchange(0, x, ids, scores)
-        second = connector.exchange(0, x, ids, scores)
+        # Exercise both outstanding slots without a vLLM engine. Reverse the
+        # receive order so a shared window or a swapped ticket fails smoke.
+        for stage, data in enumerate((x, -x)):
+            connector.send_attn_output(
+                data,
+                AFDTransferContext(AFDTransferMetadata(0, stage, [len(x)])),
+                topk_ids=ids,
+                topk_weights=scores,
+            )
+        other = connector.recv_ffn_output(ubatch_idx=1)
+        second = connector.recv_ffn_output(ubatch_idx=0)
+        reference = connector.exchange(0, -x, ids, scores)
         if (
             not torch.isfinite(first).all()
             or not first.abs().max()
             or not torch.equal(first, second)
+            or not torch.equal(other, reference)
+            or torch.equal(first, other)
         ):
             raise RuntimeError("Repeated 128-row exchange failed")
-        connector.drain()
-        result = dict(rank=RANK, repeat=True, shape=list(first.shape))
+        connector.close()
+        result = dict(
+            rank=RANK,
+            repeat=True,
+            shape=list(first.shape),
+            sent=connector.dispatched,
+            received=connector.combined,
+        )
     else:
         connector.serve()
-        load = torch.stack(connector.counts).cpu().long()
-        if (
-            load.shape != (connector.submissions, EXPERTS // A_RANKS)
-            or (load < 0).any()
-        ):
-            raise RuntimeError("Invalid F expert counts")
+        receipts = torch.stack(connector.receipts).cpu().long().tolist()
+        routes = check_dg_receipts(receipts, layers, connector.capacity)
         snapshot = memory()
         if snapshot["free"] < int(os.environ["AFD_MARGIN_GIB"]) * GIB:
             raise RuntimeError(f"Insufficient F headroom {snapshot}")
         result = dict(
             rank=RANK,
-            submissions=connector.submissions,
+            submissions=len(routes),
             memory=snapshot,
-            per_expert=load.sum(0).tolist(),
-            per_task=load.sum(1).tolist(),
+            per_task=routes,
+            receipts=receipts,
         )
     save(RUN / f"{role}{RANK}.json", result)
     dist.destroy_process_group()

@@ -470,11 +470,11 @@ Operational material: [NCCL P2P guide](../../gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.m
 ## VA035 offline Flash experiment
 
 The [offline A5 connector](../../../recipe/npu/va035/README.md) in
-`async_mega/dsv41.py` binds one shared expert per Recv to the outstanding
-stage ticket. It initializes the union HCCL communicator directly for AIV
-channels. All ranks rendezvous on the union TCPStore after communicator
-creation, after MTE window setup and after local drain. These host barriers
-run outside the forward loop. After the last real Recv, all F ranks agree on
-the maximum posted count. A0 sends just enough one-row jobs to retire any
-outstanding polls.
+`async_mega/dsv41.py` uses a single 4A4F DeepGEMM endpoint group. A binds
+shared weights and F binds routed weights in the same layer order. Each
+Attention stage owns a separate slot and receives its own result after yielding.
+The union TCPStore coordinates HCCL setup and shutdown. It also counts calls
+at the start of each live 20-layer segment to avoid device polling during
+startup and long idle periods. Each F independently claims any ready slot on
+one stream. After the last real Recv, A sends the endpoint close notification.
 Warmup and drain jobs are excluded from throughput accounting.

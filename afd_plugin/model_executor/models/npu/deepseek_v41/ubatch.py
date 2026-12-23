@@ -14,7 +14,7 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu import ubatch_utils
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.ubatch_utils import UBatchSlice
-from vllm.v1.worker.ubatching import dbo_maybe_run_recv_hook, dbo_yield
+from vllm.v1.worker.ubatching import dbo_yield
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -42,9 +42,8 @@ def _empty_replay(
 ):
     if layers.write_batch_kv is not None:
         layers.write_batch_kv(hidden, pre_mix, positions, ids)
-    # Drain the peer's pending receive and preserve its per-layer DBO handoff.
+    # Each stage owns its receive. An empty tail only hands off per layer.
     for _ in range(model.decoder_replay_start, model.end_layer):
-        dbo_maybe_run_recv_hook()
         dbo_yield()
     return (
         torch.zeros_like(hidden),

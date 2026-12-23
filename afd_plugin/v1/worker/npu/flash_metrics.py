@@ -243,3 +243,52 @@ def check_forced_load(reports, workers, phase):
             raise RuntimeError(f"Invalid {phase} expert loads at F{ffn['rank']}")
         actual.append(sum(counts))
     return actual
+
+
+def check_dg_receipts(receipts, layers, capacity):
+    """Keep FFN launch order for phase accounting, validate each queue separately."""
+    last = [0] * (A_RANKS * 2)
+    counts = []
+    for generation, lane, layer, rows, routes in receipts:
+        generation &= 0xFFFFFFFF
+        if generation == 0:
+            if rows or routes:
+                raise RuntimeError("Invalid DeepGEMM close receipt")
+            continue
+        if not (
+            0 <= lane < len(last)
+            and generation == last[lane] + 1
+            and 0 <= layer < layers
+            and 0 < rows <= capacity
+            and 0 <= routes <= rows * TOP_K
+        ):
+            raise RuntimeError(
+                f"Bad DeepGEMM receipt {generation, lane, layer, rows, routes}"
+            )
+        last[lane] = generation
+        counts.append(routes)
+    return counts
+
+
+def check_dg_drain(reports, workers):
+    """All F ranks must have processed the same tickets, in any order."""
+    if len(workers) != A_RANKS or len(reports) != A_RANKS:
+        raise RuntimeError("Incomplete DeepGEMM 4A4F reports")
+    sent = sum(r["sent"] for r in reports)
+    if not sent or any(r["sent"] != r["received"] for r in reports):
+        raise RuntimeError("Unpaired DeepGEMM sends")
+    expected = None
+    totals: Counter[tuple[int, ...]] = Counter()
+    for worker in workers:
+        tasks = {tuple(row[:4]): row[4] for row in worker["receipts"] if row[0]}
+        if len(tasks) != sent or worker["submissions"] != sent:
+            raise RuntimeError("DeepGEMM task count mismatch")
+        if expected is not None and tasks.keys() != expected:
+            raise RuntimeError("FFN ranks processed different DeepGEMM tickets")
+        expected = tasks.keys()
+        totals.update(tasks)
+    sources = Counter(lane // 2 for _, lane, _, _ in totals)
+    if any(sources[i] != report["sent"] for i, report in enumerate(reports)):
+        raise RuntimeError("DeepGEMM source rank mismatch")
+    if any(routes != key[3] * TOP_K for key, routes in totals.items()):
+        raise RuntimeError("Missing or duplicate DeepGEMM routes")

@@ -138,7 +138,10 @@ prefixes:
 The [VA035 launcher](../recipe/npu/va035/README.md) sets
 `AFD_VA035_OFFLINE=1` to isolate the process from the general 0.34 patches
 and assigns a separate loopback `AFD_UNION_PORT`. Its worker selects
-`DSV41AsyncMegaAFDConnector`, async DP and gate-on-Attention.
+`DSV41AsyncMegaAFDConnector` with the in-tree DeepGEMM kernels, async DP and
+gate-on-Attention. Build with the same `AFD_MBT` before changing the slot
+capacity (4096 through 65536 rows, rounded up to a power of two).
+The launcher resolves `AFD_DG_ROOT` and `DG_JIT_CACHE_DIR` per build.
 Use `CONTAINER` and `MODEL_PATH` for host paths. `AFD_RUN_ROOT` defaults
 to the sibling directory `afd_va035_runs`. `AFD_INITIAL_GIB` and
 `AFD_MARGIN_GIB` each default to 4 per card. `AFD_STEPS` defaults to 120
@@ -147,7 +150,7 @@ controls the binding build. `AFD_RUN` and `AFD_KV_BYTES` are generated
 internally. This connector is private to the offline worker.
 
 The offline benchmark accepts these host environment variables. The launcher
-passes them into the container. Smoke and accuracy modes retain their original inputs.
+passes them into the container. Smoke and accuracy modes use fixed inputs. Smoke also exercises both outstanding slots.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

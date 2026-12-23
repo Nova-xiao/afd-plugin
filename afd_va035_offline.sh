@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")" && pwd -P)
 cd "$root"
 mode=${1:-check}
 case "$mode" in
-  build|opp|check|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
+  build|check|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
 if [[ ${2:-} != inside ]]; then
@@ -41,41 +41,45 @@ AFD_RUN=$(mktemp -d "$AFD_RUN_ROOT/${mode}_$(date +%Y%m%d_%H%M%S)_XXXXXX")
 export AFD_RUN
 echo "RUN_DIR=$AFD_RUN"
 exec > >(tee "$AFD_RUN/run.log") 2>&1
-if [[ $mode == build ]]; then
-    # Build only the A5 Mega pybind module, no global pip installation.
-    for tool in msopgen cmake g++ bisheng; do
-        command -v "$tool" || { echo "Missing build tool $tool"; exit 1; }
-    done
-    if ! python3 -m pybind11 --cmakedir >/dev/null 2>&1; then
-        wheel="$root/../pybind11-2.13.6-py3-none-any.whl"
-        echo "237c41e29157b962835d356b370ededd57594a26d5894a795960f0047cb5caf5  $wheel" | sha256sum -c -
-        python3 -m pip install --no-index --no-deps --target "$AFD_RUN/deps" "$wheel"
-        export PYTHONPATH="$AFD_RUN/deps${PYTHONPATH:+:$PYTHONPATH}"
-    fi
-    pybind=$(python3 -m pybind11 --cmakedir)
-    cmake -S csrc/npu/pybind -B "$AFD_RUN/cmake" -DAFD_SOC_VERSION=950 \
-        -DCMAKE_BUILD_TYPE=Release -DASCEND_HOME_PATH="$ASCEND_HOME_PATH" \
-        -DPYTHON_EXECUTABLE="$(command -v python3)" -DCMAKE_PREFIX_PATH="$pybind" \
-        -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$root/afd_plugin" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
-    cmake --build "$AFD_RUN/cmake" --target afd_plugin_mega_C -j "$MAX_JOBS"
-fi
-if [[ $mode == build || $mode == opp ]]; then
-    binding="$root/afd_plugin/_C_afd_async_mega$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
-    if [[ ! -s $binding ]]; then
-        echo "Missing $binding. Run bash afd_va035_offline.sh build first." >&2
-        exit 1
-    fi
-    echo "MEGA_BINDING=$binding"
-    bash csrc/npu/build_aclnn.sh "$root" 950
-    echo BUILD_OK
-    exit
-fi
 export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
 export AFD_VA035_OFFLINE=1
 if [[ $mode != native-* ]]; then
-    vendor="$root/afd_plugin/_cann_ops_custom/vendors/afd-plugin"
-    export ASCEND_CUSTOM_OPP_PATH="${ASCEND_CUSTOM_OPP_PATH:+$ASCEND_CUSTOM_OPP_PATH:}$vendor"
-    export AFD_CUST_OPAPI_LIB_PATH="$vendor/op_api/lib/libafd_cust_opapi.so"
+    dg="$root/csrc/npu/deep_gemm"
+    mbt=${AFD_MBT:-8192}
+    if [[ $mode == smoke || $mode == accuracy ]]; then mbt=8192; fi
+    if [[ ! $mbt =~ ^[1-9][0-9]{0,5}$ ]] || (( mbt > 131072 )); then
+        echo "AFD_MBT must be in 1..131072" >&2
+        exit 2
+    fi
+    # Two independent slots. Keep the standalone 4K and sweep builds intact.
+    capacity=4096
+    while (( capacity * 2 < mbt )); do capacity=$((capacity * 2)); done
+    build_dir="$dg/build/va035-$capacity"
+    if [[ $mode == build ]]; then
+        mkdir -p "$build_dir"
+        target=$(mktemp -d "$build_dir/extension.XXXXXXXX")
+        cp -R "$dg"/{csrc,third-party,setup.py,env.sh,build_async.sh} "$target/"
+        mkdir "$target/afd_deep_gemm"
+        cp -R "$dg"/afd_deep_gemm/{__init__.py,include,mega} "$target/afd_deep_gemm/"
+        header="$target/afd_deep_gemm/include/deep_gemm/layout/async_capacity.hpp"
+        sed -i "s/kCapacity = 4096;/kCapacity = $capacity;/" "$header"
+        grep -q "kCapacity = $capacity;" "$header"
+        bash "$target/build_async.sh" | tee "$target/offline.log"
+        grep -q '^ASYNC_BUILD_OK ' "$target/offline.log"
+        ln -s "$target" "$target/next"
+        mv -Tf "$target/next" "$build_dir/current"
+        echo "BUILD_OK DG rows_per_slot=$capacity"
+        exit
+    fi
+    if [[ ! -s $build_dir/current/offline.log ]]; then
+        echo "Run AFD_MBT=$mbt bash afd_va035_offline.sh build first" >&2
+        exit 1
+    fi
+    AFD_DG_ROOT=$(readlink -f "$build_dir/current")
+    DG_JIT_CACHE_DIR=$(sed -n 's/^OFFLINE_CACHE=//p' "$AFD_DG_ROOT/offline.log")
+    test -d "$DG_JIT_CACHE_DIR"
+    export AFD_DG_ROOT DG_JIT_CACHE_DIR
+    export PYTHONPATH="$AFD_DG_ROOT:$PYTHONPATH"
 fi
 npu-smi info > "$AFD_RUN/npu.txt"
 if [[ $mode != check && $(grep -c 'No running processes found in NPU' "$AFD_RUN/npu.txt" || true) != 8 ]]; then

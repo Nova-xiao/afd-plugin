@@ -31,6 +31,7 @@ from afd_plugin.model_executor.models.npu.deepseek_v41.flash035 import (
 )
 from afd_plugin.model_executor.models.npu.deepseek_v41.flash_weights import (
     LAYERS,
+    REPLAY_START,
     ExpertCheckpoint,
 )
 from afd_plugin.model_executor.models.npu.deepseek_v41.ubatch import (
@@ -143,7 +144,7 @@ class FlashRunner(NPUModelRunner):
             or not model.has_engram
             or not model.engram_dp_shared_memory
             or model.decoder_replay_layers is None
-            or model.decoder_replay_start != 20
+            or model.decoder_replay_start != REPLAY_START
             or model.decoder_replay_layers.write_batch_kv is None
             or len(model.layers) != LAYERS
         ):
@@ -171,8 +172,8 @@ class FlashRunner(NPUModelRunner):
                 ):
                     raise RuntimeError(f"Layer {idx} has no async BF16 mHC path")
                 layer.mlp.connector = conn
-                conn.shared[idx] = checkpoint.shared(idx)
-        conn.start()
+                conn.weights[idx] = checkpoint.shared(idx)
+        conn.init_afd_connector()
         conn.store.wait([f"serving/{i}" for i in range(conn.ffn_size)])
         print(
             "AFD_A_MODEL_OK",
@@ -186,8 +187,7 @@ class FlashRunner(NPUModelRunner):
 
     def _dummy_run(self, num_tokens, *args, is_profile=False, **kwargs):
         if is_profile:
-            assert self.connector.lane is not None
-            num_tokens = min(num_tokens, self.connector.lane.buffer.layout.capacity)
+            num_tokens = min(num_tokens, self.connector.capacity)
         return super()._dummy_run(num_tokens, *args, is_profile=is_profile, **kwargs)
 
     def initialize_kv_cache(self, kv_cache_config, kv_cache_allocation_context=None):
