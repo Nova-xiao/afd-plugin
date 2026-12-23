@@ -32,7 +32,19 @@ bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
 - 扩展和 JIT 缓存保存在 `csrc/npu/deep_gemm/build/va035-max<最大MBT>/`。构建成功后 `va035-current` 指向最新版本，每次运行启动时固定使用该版本。首次切换到此版本、更新算子源码或提高最大 MBT 时重新构建。
 - 运行时设置 `AFD_MBT` 和 `AFD_DG_MERGE_LIMIT`，默认分别为 8192 和 4。每个 A 的实际 MBT 受构建时指定的最大值约束。单槽物理行数按最大 MBT 的一半向上取整到 2 的幂，最小 4096，最大 65536。归并容量固定为 8。
 - `smoke` 和 `accuracy` 复用当前构建和运行时归并上限，固定使用 MBT 8192。要运行这两项，请将最大 MBT 设为至少 8192。
-- 推荐先完成默认的 `build → check → smoke → accuracy`。其中 `smoke` 检查真实首层，`accuracy` 执行 40 层模型并检查首 token。跑性能前执行 `calibrate`，旧 CANN 基线的校准文件会被签名检查拒绝。
+- 推荐按 `build → check → full → benchmark` 顺序运行。需要定位单个阶段的问题时，可单独运行下文的各项检查。
+
+## 一次加载完成冒烟、精度和校准
+
+`full` 在一个 4A4F 进程组内加载一次 A 模型和 F 专家。先用第 0 层权重做双槽冒烟，再用真实路由检查 8 道长题和 8 道短题，最后恢复强制均衡路由，按指定负载预热并校准 KV。中途保持通信窗口和票据序号连续，最后统一排空。单独运行 `smoke` 可额外隔离验证首层加载和退出。
+
+```bash
+bash afd_va035_offline.sh full && bash afd_va035_offline.sh benchmark
+```
+
+- `full` 的每个 DP 必须能在一步内调度两条 4K 精度请求，即输入长度乘请求数至少 8192。较小负载请分开运行 `smoke`、`accuracy` 和 `calibrate`。
+- `summary.json` 的 `smoke`、`accuracy` 和 `kv_bytes` 分别记录三步结果。精度阶段另存 `accuracy.json` 和 `accuracy_path*.json`。校准使用常驻进程观测到的显存峰值，可能比单独校准保守。全部检查通过才更新公共 `calibration.json`。
+- `benchmark` 独立冷启动，读取同一配置的校准记录。单项模式和 Native 用法保持可用。
 
 ## 4K 请求与 DeepSelect
 
@@ -160,6 +172,7 @@ bash afd_va035_offline.sh profile
 
 | 命令 | 判断依据 |
 | --- | --- |
+| `full` | 单次加载，顺序执行冒烟、精度和校准，性能测试另启 |
 | `smoke` | 4A4F 加载第一层真实专家，每个 F 验证空闲恢复和满宽领取，A 双槽分别发出 128 行正负输入并逆序接收，与单独执行结果逐一核对，观察排空和退出。建议连跑两次 |
 | `native-accuracy` | 可选。DP8 原生 VA 每卡一长一短，保存 16 个首 token |
 | `accuracy` | 关闭专家强均，使用独立的保守 KV。每个 A 两道 4K 题和两道短选择题，验证首 token 和单条 4K 的空尾。已有同配置原生答案时还核对 token ID |

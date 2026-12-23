@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")" && pwd -P)
 cd "$root"
 mode=${1:-check}
 case "$mode" in
-  build|check|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
+  build|check|full|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
 if [[ ${2:-} != inside ]]; then

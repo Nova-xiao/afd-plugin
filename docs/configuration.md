@@ -155,6 +155,9 @@ internally. This connector is private to the offline worker.
 The offline benchmark accepts these host environment variables. The launcher
 passes them into the container. AFD smoke and accuracy use fixed inputs at MBT 8192
 and honor the runtime merge limit. Smoke also exercises both outstanding slots.
+Use `full` to keep the model resident for smoke, real-router accuracy and
+balanced calibration. Each DP needs a scheduled budget of at least 8192
+tokens for this mode. Run `benchmark` separately with the same settings.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

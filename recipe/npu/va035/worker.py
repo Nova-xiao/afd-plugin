@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
-from roles import RANK, ROOT, RUN, memory, save, standalone
+from roles import RANK, ROOT, RUN, memory, save, smoke_exchange, standalone
 
 from afd_plugin.v1.worker.npu.flash_metrics import (
     A_RANKS,
@@ -509,8 +509,31 @@ def compare_slots(llm, runner, requests, expected, sp, tok):
     return checks
 
 
+@contextmanager
+def startup_smoke(result):
+    """Run before vLLM profiling can submit its first dummy DG ticket."""
+    from afd_plugin.v1.worker.npu.flash035 import FlashRunner
+
+    load = FlashRunner.load_model
+
+    @wraps(load)
+    def load_and_check(runner, *args, **kwargs):
+        value = load(runner, *args, **kwargs)
+        conn = runner.connector
+        with (
+            torch.inference_mode(),
+            torch.random.fork_rng(devices=[RANK], device_type="npu"),
+            patch.object(conn, "force_eplb_ids", None),
+        ):
+            result.update(smoke_exchange(conn))
+        return value
+
+    with patch.object(FlashRunner, "load_model", load_and_check):
+        yield
+
+
 def run(mode, workload: FlashWorkload, abort: threading.Event):
-    from vllm import LLM, SamplingParams
+    from vllm import LLM
     from vllm.distributed.parallel_state import get_dp_group
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.utils import use_deepselect_indexer
@@ -522,10 +545,13 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
     opts = options(native, not accuracy, workload)
     batch = workload.batches[RANK]
     length = workload.lengths[RANK]
-    stages = 1 if native else 2
     if RANK == 0:
         save(RUN / "requested.json", opts)
-    llm = LLM(**opts)
+    smoke_result = {}
+    with ExitStack() as setup:
+        if mode == "full":
+            setup.enter_context(startup_smoke(smoke_result))
+        llm = LLM(**opts)
     engine = llm.llm_engine
     cfg = engine.vllm_config
     p = cfg.parallel_config
@@ -601,6 +627,83 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
         # InprocClient.dp_engines_running() is local False. Keep the actual
         # DP group for startup/teardown, disable only engine idle alignment.
         engine.dp_group = None
+    report = dict(rank=RANK, config=effective)
+    if conn:
+        report["startup_memory"] = memory(runner.physical_kv_bytes, runner.cold_peak)
+    if mode == "full":
+        report["smoke"] = smoke_result
+        accuracy_report = dict(rank=RANK, routing="real")
+        # Only the connector substitutes expert IDs on this AFD path. Keep
+        # all weights, slots and ticket generations live across phases.
+        with patch.object(conn, "force_eplb_ids", None):
+            exercise(
+                "accuracy",
+                FlashWorkload.parse({}, native=False),
+                llm,
+                runner,
+                accuracy_report,
+                prefix="accuracy_path",
+            )
+            torch.npu.synchronize()
+        check(conn.force_eplb_ids is not None, "Calibration requires balanced routing")
+        report["accuracy"] = accuracy_report
+        dist.barrier(group=group)
+        mode = "calibrate"
+    requests, sp = exercise(mode, workload, llm, runner, report)
+    if mode in ("calibrate", "benchmark", "native-benchmark", "profile"):
+        warm = 3 if mode == "profile" else 10
+        llm.generate(requests * warm, sp, use_tqdm=False)
+        if mode == "profile":
+            report["profile"] = measured(llm, runner, requests * 3, sp, group, workload)
+        else:
+            # Use the same number of iterations on every DP, including native
+            # ranks that must participate in each other's expert collectives.
+            probe_steps = max(1, 10 // max(workload.batches))
+            report["probe"] = measured(
+                llm,
+                runner,
+                requests * probe_steps,
+                sp,
+                group,
+                workload,
+                schedule=True,
+            )
+            if mode.endswith("benchmark"):
+                report["steady"] = measured(
+                    llm,
+                    runner,
+                    requests * int(os.environ["AFD_STEPS"]),
+                    sp,
+                    group,
+                    workload,
+                )
+    torch.npu.synchronize()
+    if conn:
+        report["memory"] = memory(runner.physical_kv_bytes, runner.cold_peak)
+        report["memory"]["resident_peak"] = max(
+            report["memory"]["resident_peak"], report["startup_memory"]["resident_peak"]
+        )
+        report["sent"] = conn.dispatched
+        report["received"] = conn.combined
+        save(RUN / f"A{RANK}.pre_drain.json", report)
+        conn.close()
+    else:
+        report["memory"] = memory()
+    save(RUN / f"A{RANK}.json", report)
+    dist.barrier(group=group)
+    engine.engine_core.shutdown()
+
+
+def exercise(mode, workload, llm, runner, report, *, prefix="path"):
+    """Validate one prefill shape and optionally audit the original answers."""
+    from vllm import SamplingParams
+
+    native = mode.startswith("native-")
+    accuracy = mode.endswith("accuracy")
+    cfg = llm.llm_engine.vllm_config
+    conn = None if native else runner.connector
+    batch, length = workload.batches[RANK], workload.lengths[RANK]
+    stages = 1 if native else 2
     tok = llm.get_tokenizer()
     # Cycle through the original eight templates for large performance batches.
     # The accuracy path always retains its exact 4K inputs and answer mapping.
@@ -615,10 +718,8 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
         for i in range(batch)
     ]
     sp = SamplingParams(max_tokens=1, temperature=0, skip_special_tokens=False)
-    report = dict(rank=RANK, config=effective)
     if not native:
         report["stages"] = []
-        report["startup_memory"] = memory(runner.physical_kv_bytes, runner.cold_peak)
     with ExitStack() as stack:
         counts = observe_path(stack)
         if conn and accuracy and RANK == 0:
@@ -631,7 +732,7 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
             else llm.generate(requests, sp, use_tqdm=False)
         )
         report["path"] = dict(counts)
-        save(RUN / f"path{RANK}.json", report["path"])
+        save(RUN / f"{prefix}{RANK}.json", report["path"])
         # Count actual microbatches, not requests. A stage with no retained
         # suffix skips the last 20 layers and still hands off to its peer.
         layers = (
@@ -696,48 +797,7 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
             == RANK + 1,
             "DP drain",
         )
-    if mode in ("calibrate", "benchmark", "native-benchmark", "profile"):
-        warm = 3 if mode == "profile" else 10
-        llm.generate(requests * warm, sp, use_tqdm=False)
-        if mode == "profile":
-            report["profile"] = measured(llm, runner, requests * 3, sp, group, workload)
-        else:
-            # Use the same number of iterations on every DP, including native
-            # ranks that must participate in each other's expert collectives.
-            probe_steps = max(1, 10 // max(workload.batches))
-            report["probe"] = measured(
-                llm,
-                runner,
-                requests * probe_steps,
-                sp,
-                group,
-                workload,
-                schedule=True,
-            )
-            if mode.endswith("benchmark"):
-                report["steady"] = measured(
-                    llm,
-                    runner,
-                    requests * int(os.environ["AFD_STEPS"]),
-                    sp,
-                    group,
-                    workload,
-                )
-    torch.npu.synchronize()
-    if conn:
-        report["memory"] = memory(runner.physical_kv_bytes, runner.cold_peak)
-        report["memory"]["resident_peak"] = max(
-            report["memory"]["resident_peak"], report["startup_memory"]["resident_peak"]
-        )
-        report["sent"] = conn.dispatched
-        report["received"] = conn.combined
-        save(RUN / f"A{RANK}.pre_drain.json", report)
-        conn.close()
-    else:
-        report["memory"] = memory()
-    save(RUN / f"A{RANK}.json", report)
-    dist.barrier(group=group)
-    engine.engine_core.shutdown()
+    return requests, sp
 
 
 @contextmanager
@@ -784,7 +844,9 @@ if __name__ == "__main__":
         with monitor_worker(role, mode.startswith("native-")) as abort:
             if role == "F" or mode == "smoke":
                 with torch.inference_mode():
-                    standalone(role, mode == "smoke", workload, abort)
+                    standalone(
+                        role, mode == "smoke", workload, abort, full=mode == "full"
+                    )
             else:
                 run(mode, workload, abort)
     except BaseException:

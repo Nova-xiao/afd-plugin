@@ -62,7 +62,9 @@ def memory(kv=0, cold=0):
     )
 
 
-def standalone(role, smoke, workload: FlashWorkload, abort: threading.Event):
+def standalone(
+    role, smoke, workload: FlashWorkload, abort: threading.Event, *, full=False
+):
     if torch.npu.device_count() != A_RANKS:
         raise RuntimeError("Expected a four-NPU role mask")
     torch.npu.set_device(RANK)
@@ -117,66 +119,20 @@ def standalone(role, smoke, workload: FlashWorkload, abort: threading.Event):
             torch.npu.empty_cache()
     connector.init_afd_connector()
     if attention:
-        connector.store.wait([f"serving/{i}" for i in range(A_RANKS)])
-        torch.manual_seed(20261219 + RANK)
-        x = torch.randn(128, HIDDEN, device="npu", dtype=torch.bfloat16)
-        ids = (
-            torch.arange(len(x) * TOP_K, device="npu", dtype=torch.int32).reshape(
-                len(x), TOP_K
-            )
-            % EXPERTS
-        )
-        scores = torch.full_like(ids, 0.25, dtype=torch.float32)
-        # Exercise both outstanding slots without a vLLM engine. Reverse the
-        # receive order so a shared window or a swapped ticket fails smoke.
-        for stage, data in enumerate((x, -x)):
-            connector.send_attn_output(
-                data,
-                AFDTransferContext(AFDTransferMetadata(0, stage, [len(x)])),
-                topk_ids=ids,
-                topk_weights=scores,
-            )
-        torch.npu.synchronize()
-        connector.store.set(f"smoke_ready/{RANK}", "1")
-        other = connector.recv_ffn_output(ubatch_idx=1)
-        second = connector.recv_ffn_output(ubatch_idx=0)
-        # Compare the forced full-width claims to isolated single-ticket
-        # executions on the same weights. Keep barriers out of real forwards.
-        torch.npu.synchronize()
-        connector.store.set(f"smoke_received/{RANK}", "1")
-        connector.store.wait([f"smoke_received/{i}" for i in range(A_RANKS)])
-        if RANK:
-            connector.store.wait([f"smoke_reference/{RANK - 1}"])
-        first = connector.exchange(0, x, ids, scores)
-        reference = connector.exchange(0, -x, ids, scores)
-        torch.npu.synchronize()
-        connector.store.set(f"smoke_reference/{RANK}", "1")
-        if (
-            not torch.isfinite(first).all()
-            or not first.abs().max()
-            or not torch.equal(first, second)
-            or not torch.equal(other, reference)
-            or torch.equal(first, other)
-        ):
-            raise RuntimeError("Repeated 128-row exchange failed")
+        result = smoke_exchange(connector)
         connector.close()
-        result = dict(
-            rank=RANK,
-            repeat=True,
-            shape=list(first.shape),
-            sent=connector.dispatched,
-            received=connector.combined,
-        )
     else:
         limit = connector.merge_limit
-        connector.serve(verify_idle=smoke)
+        connector.serve(verify_idle=smoke or full)
         claims = torch.stack(connector.receipts).cpu().long().tolist()
         receipts, sizes = unpack_dg_claims(claims, limit)
-        if smoke:
+        if smoke or full:
             ready = 2 * A_RANKS
             groups = [min(limit, ready - i) for i in range(0, ready, limit)]
-            if sizes != groups + [1] * ready:
-                raise RuntimeError(f"Unexpected smoke merge sizes {sizes}")
+            expected = groups + [1] * ready
+            prefix = sizes[: len(expected)] if full else sizes
+            if prefix != expected:
+                raise RuntimeError(f"Unexpected smoke merge sizes {prefix}")
         routes = check_dg_receipts(receipts, layers, connector.capacity)
         idle = sum(row[0] == 0 and row[1] == -1 for row in receipts)
         snapshot = memory()
@@ -195,3 +151,58 @@ def standalone(role, smoke, workload: FlashWorkload, abort: threading.Event):
         )
     save(RUN / f"{role}{RANK}.json", result)
     dist.destroy_process_group()
+
+
+def smoke_exchange(connector):
+    """Check both layer-zero slots before the first model forward."""
+    connector.store.wait([f"serving/{i}" for i in range(A_RANKS)])
+    torch.manual_seed(20261219 + RANK)
+    x = torch.randn(128, HIDDEN, device="npu", dtype=torch.bfloat16)
+    ids = (
+        torch.arange(len(x) * TOP_K, device="npu", dtype=torch.int32).reshape(
+            len(x), TOP_K
+        )
+        % EXPERTS
+    )
+    scores = torch.full_like(ids, 0.25, dtype=torch.float32)
+    # Exercise both outstanding slots without a vLLM engine. Reverse the
+    # receive order so a shared window or a swapped ticket fails smoke.
+    for stage, data in enumerate((x, -x)):
+        connector.send_attn_output(
+            data,
+            AFDTransferContext(AFDTransferMetadata(0, stage, [len(x)])),
+            topk_ids=ids,
+            topk_weights=scores,
+        )
+    torch.npu.synchronize()
+    connector.store.set(f"smoke_ready/{RANK}", "1")
+    other = connector.recv_ffn_output(ubatch_idx=1)
+    second = connector.recv_ffn_output(ubatch_idx=0)
+    # Compare the forced full-width claims to isolated single-ticket
+    # executions on the same weights. Keep barriers out of real forwards.
+    torch.npu.synchronize()
+    connector.store.set(f"smoke_received/{RANK}", "1")
+    connector.store.wait([f"smoke_received/{i}" for i in range(A_RANKS)])
+    if RANK:
+        connector.store.wait([f"smoke_reference/{RANK - 1}"])
+    first = connector.exchange(0, x, ids, scores)
+    reference = connector.exchange(0, -x, ids, scores)
+    torch.npu.synchronize()
+    connector.store.set(f"smoke_reference/{RANK}", "1")
+    if (
+        not torch.isfinite(first).all()
+        or not first.abs().max()
+        or not torch.equal(first, second)
+        or not torch.equal(other, reference)
+        or torch.equal(first, other)
+    ):
+        raise RuntimeError("Repeated 128-row exchange failed")
+    # Do not let a dummy forward enter the reference-only claims.
+    connector.store.wait([f"smoke_reference/{i}" for i in range(A_RANKS)])
+    return dict(
+        rank=RANK,
+        repeat=True,
+        shape=list(first.shape),
+        sent=connector.dispatched,
+        received=connector.combined,
+    )

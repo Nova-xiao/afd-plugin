@@ -22,6 +22,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     GIB,
     MAX_MODEL_LEN,
     MIN_STEPS,
+    PROMPT,
     TOTAL_CARDS,
     FlashWorkload,
     check_dg_drain,
@@ -70,6 +71,15 @@ def preflight(native):
     fixed = sys.argv[1] == "smoke" or sys.argv[1].endswith("accuracy")
     env = {} if fixed else os.environ
     workload = FlashWorkload.parse(env, native=native)
+    if sys.argv[1] == "full":
+        check(
+            all(
+                n * b >= 2 * PROMPT
+                for n, b in zip(workload.lengths, workload.batches, strict=True)
+            ),
+            "full needs 8192 scheduled tokens per DP to fit both accuracy prompts. "
+            "Run smoke, accuracy and calibrate separately for smaller budgets.",
+        )
     print("WORKLOAD", asdict(workload), flush=True)
     import torch
     import torch_npu
@@ -363,6 +373,48 @@ def supervise(mode, native):
                     proc.wait(timeout=40 if sig == signal.SIGTERM else 5)
 
 
+def validate_accuracy(reports, results, native, identity):
+    answers = [a for kind in ("answers", "choices") for r in reports for a in r[kind]]
+    results["answers"] = answers
+    mismatches = [
+        (i, row["expected_id"], row["token"])
+        for i, row in enumerate(answers)
+        if row["token"] != row["expected_id"] or row["actual"] != row["expected"]
+    ]
+    if not native:
+        slot_checks = [
+            row for r in reports for rows in r["slots"].values() for row in rows
+        ]
+        diagnostics = {
+            "long": [[a["token"] for a in r["answers"]] for r in reports],
+            **{
+                kind: [[a["token"] for a in r["slots"][kind]] for r in reports]
+                for kind in ("swapped", "twins")
+            },
+        }
+        print("SLOT_IDS", diagnostics)
+        print("TWIN_DIFF", read(RUN / "twin_summary.json"))
+        results["slot_checks"] = diagnostics
+    check(
+        len(answers) == 2 * TOTAL_CARDS and not mismatches,
+        f"Answers={len(answers)} mismatches (index, expected, got)={mismatches}",
+    )
+    reference = RUN.parent / "native-accuracy.json"
+    if native:
+        save(reference, results)
+    else:
+        check(
+            all(
+                a["actual"] == a["expected"] and a["token"] == a["expected_id"]
+                for a in slot_checks
+            ),
+            f"Incorrect swapped or repeated requests: {diagnostics}",
+        )
+        if reference.exists() and read(reference).get("compare_key") == identity:
+            check(read(reference)["answers"] == answers, "Different native token IDs")
+            results["native_match"] = True
+
+
 def summary(mode, native, signature):
     width = TOTAL_CARDS if native else A_RANKS
     reports = [read(RUN / f"A{i}.json") for i in range(width)]
@@ -421,13 +473,6 @@ def summary(mode, native, signature):
                     results[phase + "_merge"] = [
                         dg_merge_stats(f, start, stop) for f in ffn
                     ]
-            if mode == "calibrate":
-                budget = physical_budget(
-                    [r["memory"] for r in reports], INITIAL, MARGIN
-                )
-                results["kv_bytes"] = budget
-                save(RUN / "calibration.json", results)
-                save(BUDGET, results)
             if mode in ("benchmark", "profile"):
                 check(
                     all(
@@ -437,49 +482,32 @@ def summary(mode, native, signature):
                     "Insufficient A memory margin on cold restart",
                 )
     if mode.endswith("accuracy"):
-        answers = [
-            a for kind in ("answers", "choices") for r in reports for a in r[kind]
-        ]
-        results["answers"] = answers
-        mismatches = [
-            (i, row["expected_id"], row["token"])
-            for i, row in enumerate(answers)
-            if row["token"] != row["expected_id"] or row["actual"] != row["expected"]
-        ]
-        if not native:
-            slot_checks = [
-                row for r in reports for rows in r["slots"].values() for row in rows
-            ]
-            diagnostics = {
-                "long": [[a["token"] for a in r["answers"]] for r in reports],
-                **{
-                    kind: [[a["token"] for a in r["slots"][kind]] for r in reports]
-                    for kind in ("swapped", "twins")
-                },
-            }
-            print("SLOT_IDS", diagnostics)
-            print("TWIN_DIFF", read(RUN / "twin_summary.json"))
-            results["slot_checks"] = diagnostics
+        validate_accuracy(reports, results, native, identity)
+    if mode == "full":
+        smoke = [r["smoke"] for r in reports]
+        count = 4
         check(
-            len(answers) == 2 * TOTAL_CARDS and not mismatches,
-            f"Answers={len(answers)} mismatches (index, expected, got)={mismatches}",
+            all(r["repeat"] and r["sent"] == r["received"] == count for r in smoke),
+            "Incomplete startup smoke",
         )
-        reference = RUN.parent / "native-accuracy.json"
-        if native:
-            save(reference, results)
-        else:
-            check(
-                all(
-                    a["actual"] == a["expected"] and a["token"] == a["expected_id"]
-                    for a in slot_checks
-                ),
-                f"Incorrect swapped or repeated requests: {diagnostics}",
-            )
-            if reference.exists() and read(reference).get("compare_key") == identity:
-                check(
-                    read(reference)["answers"] == answers, "Different native token IDs"
-                )
-                results["native_match"] = True
+        results["smoke"] = smoke
+        accuracy = [r["accuracy"] for r in reports]
+        # Compare the fixed 4K accuracy phase to native, regardless of
+        # the calibration workload and the engine's forced routing setting.
+        base = dict(common, force=False, input_length=PROMPT)
+        base.pop("dp_load", None)
+        key = hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest()
+        results["accuracy"] = dict(
+            compare_key=key, routing="real", stages=accuracy[0]["stages"]
+        )
+        validate_accuracy(accuracy, results["accuracy"], False, key)
+        save(RUN / "accuracy.json", results["accuracy"])
+    if mode in ("calibrate", "full"):
+        results["kv_bytes"] = physical_budget(
+            [r["memory"] for r in reports], INITIAL, MARGIN
+        )
+        save(RUN / "calibration.json", results)
+        save(BUDGET, results)
     if mode.endswith("benchmark"):
         results.update(throughput(reports, width))
         reference = RUN.parent / "native-benchmark.json"
