@@ -143,6 +143,7 @@ def standalone(
             submissions=len(routes),
             claim_sizes=sizes,
             merge_limit=limit,
+            source_order=connector.source_order,
             idle_polls=idle,
             close_polls=len(receipts) - idle - len(routes),
             memory=snapshot,

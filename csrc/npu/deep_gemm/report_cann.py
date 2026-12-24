@@ -196,6 +196,13 @@ def one(ranks, cp, n, previous):
 
 def report(path, out, prior):
     runs, head, _ = read(path)
+    orders = {
+        r.get("source_order", "contiguous")
+        for ranks in runs.values()
+        for r in ranks.values()
+    }
+    check(len(orders) == 1, "mixed DG source orders")
+    source_order = orders.pop()
     previous = load(prior) if prior else None
     out.mkdir(exist_ok=True, parents=True)
     comparisons = []
@@ -231,6 +238,8 @@ def report(path, out, prior):
         ("parity", checks),
         ("samples", observations),
     ]:
+        for item in items:
+            item["dg_source_order"] = source_order
         save(out / f"{name}.csv", items)
     print(
         "raw",

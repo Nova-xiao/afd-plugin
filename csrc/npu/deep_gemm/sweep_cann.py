@@ -300,6 +300,7 @@ def run(args):
         report = dict(
             rank=rank,
             cp=args.cp,
+            source_order=bench.case.buf.source_order,
             weights=bench.weights,
             extension=str(ext),
             plugin=str(plugin),

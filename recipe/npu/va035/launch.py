@@ -154,6 +154,15 @@ def preflight(native):
             getattr(dg._C, "_async_merge_capacity", None) == DG_MERGE_CAPACITY,
             "Missing runtime DG merge support. Rerun bash afd_va035_offline.sh build",
         )
+        check(
+            hasattr(dg._C._AsyncEndpoint, "interleaved"),
+            "Missing DG source order support. Rerun bash afd_va035_offline.sh build",
+        )
+        order = os.environ["AFD_DG_SOURCE_ORDER"]
+        check(
+            order in spec.SOURCE_ORDERS,
+            f"AFD_DG_SOURCE_ORDER must be one of {spec.SOURCE_ORDERS}",
+        )
         max_mbt = dg._C._async_max_mbt
         limit = int(os.environ["AFD_DG_MERGE_LIMIT"])
         check(1 <= limit <= DG_MERGE_CAPACITY, "AFD_DG_MERGE_LIMIT must be in 1..8")
@@ -163,7 +172,15 @@ def preflight(native):
             f"Run AFD_MAX_MBT={workload.mbt} bash afd_va035_offline.sh build",
         )
         print(
-            "DG_RUNTIME", "max_mbt", max_mbt, "mbt", workload.mbt, "merge_limit", limit
+            "DG_RUNTIME",
+            "max_mbt",
+            max_mbt,
+            "mbt",
+            workload.mbt,
+            "merge_limit",
+            limit,
+            "source_order",
+            order,
         )
         check(
             callable(getattr(torch_npu, "npu_dynamic_mx_quant", None)),
@@ -448,6 +465,11 @@ def summary(mode, native, signature):
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check_dg_drain(reports, ffn)
         results["dg_build"] = attrs["dg_build"]
+        results["source_order"] = os.environ["AFD_DG_SOURCE_ORDER"]
+        check(
+            all(f["source_order"] == results["source_order"] for f in ffn),
+            "FFN source order mismatch",
+        )
         results["merge_limit"] = int(os.environ["AFD_DG_MERGE_LIMIT"])
         check(
             all(f["merge_limit"] == results["merge_limit"] for f in ffn),

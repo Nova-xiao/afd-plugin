@@ -57,13 +57,13 @@ AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数�
 ## 调整 MBT 和 DP 负载
 
 在宿主机设置[实验参数](../../../docs/configuration.md#va035-offline-flash-experiment)。不传参数沿用原来的 4K 满批配置。
-更换构建、实际 MBT 或 DP 负载后先执行 `calibrate`，再执行 `benchmark` 或 `profile`。仅改变归并上限可复用校准结果。
+更换构建、实际 MBT 或 DP 负载后先执行 `calibrate`，再执行 `benchmark` 或 `profile`。仅改变归并上限或来源读取顺序可复用校准结果。
 下面每个括号内的环境变量只对本组命令生效。先清除旧设置，避免前一次实验的参数串入下一次。
 
 ### 固定 Native，增大 AFD 的 MBT
 
 ```bash
-unset AFD_MBT NATIVE_MBT INPUT_LEN DP_INPUT_LENS DP_BATCH_SIZES AFD_DG_MERGE_LIMIT
+unset AFD_MBT NATIVE_MBT INPUT_LEN DP_INPUT_LENS DP_BATCH_SIZES AFD_DG_MERGE_LIMIT AFD_DG_SOURCE_ORDER
 # 已有最大 MBT 至少 32768 的构建时跳过下一行
 AFD_MAX_MBT=32768 bash afd_va035_offline.sh build
 NATIVE_MBT=4096 bash afd_va035_offline.sh native-benchmark
@@ -126,6 +126,27 @@ Native 各 rank 仍受每卡 MBT 约束。
 - `dp_completed_tokens` 给出公共稳态窗口内各 DP 完成的输入 token 数。`input_tps` 用这些 token 的总和除以窗口秒数。`including_drain_tps` 使用全部请求和完整墙钟时间。
 - 仅在各自负载均匀、输入长度一致且公共环境匹配时自动关联最近一次 Native 结果。`native_workload` 给出关联的配置。负载偏斜时分别读取两份 `summary.json` 比较，注意各 DP 的排空时间。
 - 若公共稳态窗口不足每个 DP 各 100 批，增大 `AFD_STEPS` 后重新校准并测试。一次只保存最新的校准记录。
+
+## 跨卡交错读取对照
+
+`AFD_DG_SOURCE_ORDER` 默认 `contiguous`，按归并顺序读取每个来源。设置为 `interleaved` 后，F 在每个专家内部按 [Native DG 的互质步长](../../../csrc/npu/deep_gemm/README.md#va035-同层归并)交错拉取已领取的多张 A 卡的数据。同一张 A 的两个微批按一个物理来源计数。只收到一张 A 的数据时仍连续读取。无额外等待，不改变归并上限、工作区或通信协议。
+
+升级后需重新构建一次。下面固定默认负载，先跑完整校验，再用相同的校准预算各测一次性能。两次 `benchmark` 独立启动。
+
+```bash
+(
+    set -e
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export INPUT_LEN=4096 AFD_MBT=8192 AFD_DG_MERGE_LIMIT=4
+    AFD_MAX_MBT=8192 bash afd_va035_offline.sh build
+    AFD_DG_SOURCE_ORDER=interleaved bash afd_va035_offline.sh full
+    for order in contiguous interleaved; do
+        AFD_DG_SOURCE_ORDER="$order" bash afd_va035_offline.sh benchmark
+    done
+)
+```
+
+核对两份 `summary.json` 的 `source_order`、`merge_limit` 和各 F 的 `steady_merge`，比较 `input_tps` 和 `dp_latency`。归并宽度可能随时序变化，优先看 `cross_dp`。若需固定来源数，使用[单算子对照](../../../csrc/npu/deep_gemm/SWEEP.md)。Native 基线不受此参数影响。
 
 ## 同层归并对照
 
