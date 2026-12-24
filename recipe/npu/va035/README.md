@@ -54,6 +54,29 @@ Flash 1017 的 C1 索引候选覆盖 `2048 × 8 = 16384` 个 token。VA 9191355f
 默认原生每个 DP 的预算为 4096，AFD 每个 A 的预算为 8192。两条 4K 请求能在同一步调度，
 AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数。旧配置的原生结果和 KV 校准需重新生成。
 
+## FFN 流水打点
+
+更新本版本后先重建一次扩展。运行时 `AFD_DG_FFN_PROFILE=1` 开启，`0` 关闭（默认）。支持 MTE 和 URMA 回写。首次切换会在预检阶段准备对应 JIT 内核。开关写入校准签名，切换后需重新校准。直接使用 `benchmark` 即可采集，不依赖 msprof，也无需改动 DP、TP 或 DBO。
+
+```bash
+(
+    set -e
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export AFD_MAX_MBT=32768 AFD_MBT=32768 INPUT_LEN=4096
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_MERGE_LIMIT=4
+    export AFD_DG_COMBINE_TRANSPORT=mte AFD_DG_FFN_PROFILE=1
+    bash afd_va035_offline.sh build
+    bash afd_va035_offline.sh full
+    bash afd_va035_offline.sh benchmark
+)
+```
+
+先看 benchmark 输出目录的 `ffn_pipeline.csv`，选 `phase=steady`。按 F、层段、物理槽数和独立 A 卡数分别统计。每条记录沿用 `steady_merge` 的原始票据边界，排除空轮询、关闭和预热。校准或其他有独立区间的运行按 probe、profile 等区间统计，未划分区间的运行标为 all。原始 `pipeline-F*.json` 按每张 F 的有效领取顺序保存，可和同一目录的 `F*.json` 中的 `claim_sizes`、有效回执对应。队列排空后统一读回，每次提交额外保留 256 字节设备数据，另有分配器开销。
+
+- 先比较前 20 层单来源和多来源的 `dispatch_wait_pct`，再看 `other_half_pct` 和中途新增来源比例 `new_other_half_pct`。前者高、后者也高，说明输入等待明显且拉取中途已有其他 A 的任务可供预取。是否有空余带宽仍需单独验证。
+- 如果 `ring_wait_pct` 高，优先检查回写对输出环复用的阻塞。结合 `push_tail_cycles` 和 `drain_cycles` 判断是否集中在末尾。后 20 层单独分析，避免小任务固定成本混入。
+- 参见[单算子对照与指标定义](../../../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点)。打点会扰动时序，正式吞吐应关掉打点重新校准后测量。回传分析至少保留 `summary.json` 和 `ffn_pipeline.csv`。
+
 ## 调整 MBT 和 DP 负载
 
 在宿主机设置[实验参数](../../../docs/configuration.md#va035-offline-flash-experiment)。不传参数沿用原来的 4K 满批配置。

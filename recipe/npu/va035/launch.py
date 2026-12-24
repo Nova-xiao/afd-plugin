@@ -31,6 +31,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     physical_budget,
     throughput,
 )
+from csrc.npu.deep_gemm.ffn_profile import PipelineReport, add_worker
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -162,6 +163,11 @@ def preflight(native):
             hasattr(dg._C._AsyncEndpoint, "init_urma"),
             "Missing URMA support. Rerun bash afd_va035_offline.sh build",
         )
+        check(
+            getattr(dg._C, "_async_profile_words", None) == 32,
+            "Rebuild the FFN extension with bash afd_va035_offline.sh build",
+        )
+        profiling = spec.profile_enabled()
         transport = os.environ["AFD_DG_COMBINE_TRANSPORT"]
         check(
             transport in spec.COMBINE_TRANSPORTS,
@@ -192,6 +198,8 @@ def preflight(native):
             order,
             "combine_transport",
             transport,
+            "ffn_profile",
+            profiling,
         )
         check(
             callable(getattr(torch_npu, "npu_dynamic_mx_quant", None)),
@@ -273,6 +281,7 @@ def preflight(native):
             merge_capacity=dg._C._async_merge_capacity,
             bytes_per_rank=spec.NBYTES,
             combine_transport=transport,
+            ffn_profile=profiling,
         )
     check(all("950" in name for name in signature["hw"]), "Expected A5")
     save(RUN / "preflight.json", signature)
@@ -496,6 +505,7 @@ def summary(mode, native, signature):
         results["F_free_GiB"] = [round(r["memory"]["free"] / GIB, 2) for r in ffn]
         results["F_idle_polls"] = [f["idle_polls"] for f in ffn]
         results["F_close_polls"] = [f["close_polls"] for f in ffn]
+        intervals = {}
         results["F_routes_all_phases"] = [sum(f["per_task"]) for f in ffn]
         if mode != "smoke":
             results["stages"] = reports[0]["stages"]
@@ -509,6 +519,7 @@ def summary(mode, native, signature):
                     )
                     start = sum(r[phase]["first_task"] for r in reports)
                     stop = sum(r[phase]["end_task"] for r in reports)
+                    intervals[phase] = (start, stop)
                     results[phase + "_merge"] = [
                         dg_merge_stats(f, start, stop) for f in ffn
                     ]
@@ -520,6 +531,22 @@ def summary(mode, native, signature):
                     ),
                     "Insufficient A memory margin on cold restart",
                 )
+        if results["dg_build"]["ffn_profile"]:
+            pipeline = PipelineReport()
+            for f in ffn:
+                records = read(RUN / f"pipeline-F{f['rank']}.json")
+                add_worker(
+                    pipeline,
+                    f,
+                    records,
+                    intervals or {"all": (0, sum(f["claim_sizes"]))},
+                    mbt=shape["mbt"],
+                    merge_limit=results["merge_limit"],
+                    source_order=results["source_order"],
+                    combine_transport=results["combine_transport"],
+                )
+            results["ffn_pipeline"] = "ffn_pipeline.csv"
+            pipeline.save(RUN / results["ffn_pipeline"])
     if mode.endswith("accuracy"):
         validate_accuracy(reports, results, native, identity)
     if mode == "full":

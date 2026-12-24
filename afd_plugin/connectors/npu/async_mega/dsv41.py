@@ -93,6 +93,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         self.trace: list[tuple[int, int, int]] | None = None
         self.audit = None
         self.receipts: list[torch.Tensor] = []
+        self.ffn_profiles: list[torch.Tensor] = []
 
     @property
     def is_initialized(self) -> bool:
@@ -284,7 +285,13 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
             receipt = torch.empty(
                 (self.merge_capacity, RECEIPT_WORDS), dtype=torch.int32, device="npu"
             )
-            self.ops.async_mega_ffn(buffer, receipt)
+            profile = None
+            if buffer.ffn_profile:
+                profile = torch.empty(
+                    self.ops._C._async_profile_words, dtype=torch.int64, device="npu"
+                )
+                self.ffn_profiles.append(profile)
+            self.ops.async_mega_ffn(buffer, receipt, profile=profile)
             self.receipts.append(receipt)
 
         done = [f"done/{i}" for i in range(self.attn_size)]

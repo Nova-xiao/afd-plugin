@@ -14,6 +14,10 @@
 
 队列实现来自 [DeepGEMM-Ascend fd5d22d 的 comm/urma.hpp](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7/deep_gemm/include/deep_gemm/comm/urma.hpp)，沿用目录内 MIT 许可。本分支新增异步 FFN 接入和完成错误检查。见[单算子对照](SWEEP.md)和[端到端对照](../../../recipe/npu/va035/README.md#urma-combine-对照)。
 
+## FFN 流水诊断
+
+运行时设置 `AFD_DG_FFN_PROFILE=1` 可记录 F 侧输入等待、输出环复用等待、拉取与回写进度，以及其他 A 卡的就绪情况。默认关闭。见[单算子实验与指标口径](SWEEP.md#ffn-流水打点)和[端到端实验](../../../recipe/npu/va035/README.md#ffn-流水打点)。
+
 ## VA035 同层归并
 
 [异步单算子](ASYNC.md)的固定分组和单条回执适用于默认独立构建。VA035 离线构建在 CP1 下启用动态归并，CP2/CP4 保持静态分组。详见[运行及对照方法](../../../recipe/npu/va035/README.md#同层归并对照)。

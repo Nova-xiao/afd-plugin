@@ -19,6 +19,7 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_MBT="${AFD_MBT:-8192}" -e NATIVE_MBT="${NATIVE_MBT:-4096}" \
         -e INPUT_LEN="${INPUT_LEN:-4096}" -e DP_INPUT_LENS="${DP_INPUT_LENS:-}" \
         -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}" \
+        -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
         -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}" \
         -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}" \
         -e DP_BATCH_SIZES="${DP_BATCH_SIZES:-}" \
@@ -78,6 +79,7 @@ if [[ $mode != native-* ]]; then
         echo "BUILD_OK DG max_mbt=$max_mbt rows_per_slot=$capacity merge_capacity=8"
         exit
     fi
+    export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
     export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
     export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
     export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}"

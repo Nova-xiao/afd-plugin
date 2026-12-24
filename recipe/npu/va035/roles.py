@@ -135,6 +135,22 @@ def standalone(
                 raise RuntimeError(f"Unexpected smoke merge sizes {prefix}")
         routes = check_dg_receipts(receipts, layers, connector.capacity)
         idle = sum(row[0] == 0 and row[1] == -1 for row in receipts)
+        if connector.ffn_profiles:
+            # Keep launch order through idle/close returns, then strip those
+            # records exactly as unpack_dg_claims does for claim_sizes.
+            raw = torch.stack(connector.ffn_profiles).cpu().tolist()
+            if len(raw) != len(claims) or any(
+                row[0] != i for i, row in enumerate(raw, 1)
+            ):
+                raise RuntimeError("FFN profile serial mismatch")
+            active = [
+                row for row, claim in zip(raw, claims, strict=True) if claim[0][0]
+            ]
+            if len(active) != len(sizes):
+                raise RuntimeError("FFN profile count mismatch")
+            (RUN / f"pipeline-F{RANK}.json").write_text(
+                json.dumps(active, separators=(",", ":"))
+            )
         snapshot = memory()
         if snapshot["free"] < int(os.environ["AFD_MARGIN_GIB"]) * GIB:
             raise RuntimeError(f"Insufficient F headroom {snapshot}")

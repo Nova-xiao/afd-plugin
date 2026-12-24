@@ -82,3 +82,6 @@ per-DP prompt lengths and batch sizes are experimental offline controls.
 The connector uses the bundled split DeepGEMM kernels. End-to-end A5
 qualification of this integration is pending. CP2 and CP4 remain operator tests.
 Earlier validation results on other revisions do not cover this path.
+Optional FFN pipeline counters cover the standalone DG sweep, the CP4 ready
+test and the VA035 split recipe with either MTE or URMA Combine. Device
+validation is pending. Use uninstrumented runs for throughput comparisons.
