@@ -14,6 +14,12 @@ test -d "$cache"
 run=$(mktemp -d "$PWD/build/sweep.XXXXXXXX")
 echo "RUN_DIR=$run"
 echo "BS_BUILD=$root"
+export NATIVE_DG_COMBINE_TRANSPORT="${NATIVE_DG_COMBINE_TRANSPORT:-mte}"
+case "$NATIVE_DG_COMBINE_TRANSPORT" in
+    mte|urma) ;;
+    *) echo 'NATIVE_DG_COMBINE_TRANSPORT must be mte or urma' >&2; exit 2 ;;
+esac
+echo "Native EP8 Combine=$NATIVE_DG_COMBINE_TRANSPORT"
 export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
 export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
 export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
@@ -41,7 +47,14 @@ grep -q '^FFN_COMBINE_TRANSPORT_OK ' "$root/offline.log" || {
 for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
     procs=8
     if [[ "$mode" == ep4 ]]; then procs=4; fi
-    if [[ "$mode" == ep* ]]; then
+    if [[ "$mode" == ep8 && $NATIVE_DG_COMBINE_TRANSPORT == urma ]]; then
+        grep -q '^NATIVE_URMA_OK' "$root/offline.log" || {
+            echo 'Rebuild BS_BUILD with build_sweep.sh for Native URMA' >&2
+            exit 1
+        }
+        export DG_JIT_CACHE_DIR="$cache"
+        (cd "$root" && python3 -c 'import afd_deep_gemm as dg; print("EP8 URMA JIT", dg.precompile(8, 384, 65536, 6, 5120, 2304, 1, arch=3510, urma=True))')
+    elif [[ "$mode" == ep* ]]; then
         export DG_JIT_CACHE_DIR="$run/image:/opt/deep-build-cache/dg_jit"
     else
         export DG_JIT_CACHE_DIR="$cache"

@@ -271,6 +271,15 @@ def report(paths, out):
         "mixed DG source orders, Combine transports or FFN profile modes",
     )
     order, transport, profile = next(iter(variants), ("native", "native", False))
+    ep8 = {
+        rank.get("combine_transport", "native")
+        for src in sources
+        for rank in src.get("ep8", {}).values()
+    }
+    # Older EP8 archives called the image MTE path "native".
+    ep8 = {"mte" if name == "native" else name for name in ep8}
+    check(len(ep8) <= 1, "mixed Native EP8 Combine transports")
+    native_paths = {"ep4": "mte", "ep8": next(iter(ep8), "mte")}
     pipeline = PipelineReport()
     print("DG source order", order, "Combine transport", transport)
     references = [src["ep4"] for src in sources if "ep4" in src]
@@ -342,7 +351,9 @@ def report(paths, out):
         for record in records:
             split = record["mode"].startswith("cp")
             record["source_order"] = order if split else "native"
-            record["combine_transport"] = transport if split else "native"
+            record["combine_transport"] = (
+                transport if split else native_paths[record["mode"]]
+            )
             record["ffn_profile"] = split and profile
     if profile:
         pipeline.save(out / "ffn_pipeline.csv")
@@ -367,6 +378,7 @@ def report(paths, out):
                         rows=n,
                         global_tokens=4 * n,
                         baseline=baseline,
+                        baseline_transport=native_paths[baseline],
                         baseline_rows=size,
                         baseline_tokens=ref["tokens"],
                         card_ns_route=rec["card_ns_route"],

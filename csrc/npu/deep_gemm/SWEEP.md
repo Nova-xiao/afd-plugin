@@ -55,6 +55,27 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 比较 `stats/claims.csv` 同一 `mode`、`rows_per_A` 下的 `mean_F_ms_per_claim` 和 `stable`。回写包含在 F 侧 FFN 内，A 侧 `recv_ms` 测的是接收与归约，不能单独代表 URMA 传输时间。原始 JSON 和 CSV 记录 `combine_transport`，历史异步数据默认为 `mte`。不同传输或读取顺序的异步归档分开汇总。
 
+### 同步 EP8 基线
+
+重建 `BS_BUILD` 后设置 `NATIVE_DG_COMBINE_TRANSPORT=urma`，仅 EP8 切到仓内同步 URMA，EP4 始终使用镜像 MTE 核对输出。默认值 `mte` 保留镜像 EP8。该参数与异步 F 侧的 `AFD_DG_COMBINE_TRANSPORT` 相互独立。
+
+```bash
+(
+    set -euo pipefail
+    export BS_BUILD=/path/from/build_sweep BS_MODES="ep4 ep8"
+    dg=csrc/npu/deep_gemm
+    for backend in mte urma; do
+        log=$(mktemp)
+        NATIVE_DG_COMBINE_TRANSPORT=$backend bash "$dg/sweep_bs.sh" \
+            --rows 512 16384 | tee "$log"
+        run=$(sed -n 's/^SWEEP_DONE //p' "$log")
+        python3 "$dg/sweep_report.py" "$run/raw.zip" --out "$run/stats"
+    done
+)
+```
+
+512 和 16384 对应 Native 16K MBT、四条 4K 请求的后段和前段行数。合成测试为 384 个专家，端到端 Native 另有 32 个冗余专家。分开汇总两次 EP8 的 `summary.csv`，按 `combine_transport` 比较。与异步结果配对时，`comparisons.csv` 用 `baseline_transport` 标注同步传输方式。
+
 ## 对比 F 侧连续和跨卡交错读取
 
 FFN 内核新增启动参数，先用上面的 `build_sweep.sh` 重新生成一次 `BS_BUILD`。两个模式复用同一构建。以下命令在容器内执行，EP4 参考只生成一次，两次单独汇总，各自验证输入、权重、输出和回执。

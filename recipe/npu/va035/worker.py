@@ -11,7 +11,8 @@ import time
 import traceback
 from collections import Counter
 from contextlib import ExitStack, contextmanager
-from functools import wraps
+from functools import partial, wraps
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -25,9 +26,11 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     LAYERS,
     MAX_MODEL_LEN,
     PROMPT,
+    REPLAY_WINDOW,
     TOTAL_CARDS,
     FlashWorkload,
     check_flashmla_workspace,
+    layer_intervals,
     verify_stages,
 )
 
@@ -279,7 +282,9 @@ def options(native, force, workload: FlashWorkload):
     return opts
 
 
-def measured(llm, runner, requests, sp, group, workload, *, schedule=False):
+def measured(
+    llm, runner, requests, sp, group, workload, *, schedule=False, timing=False
+):
     """One pair of NPU markers around all child forwards of each MRV2 call."""
     length, batch = workload.lengths[RANK], workload.batches[RANK]
     tokens = length * batch
@@ -334,9 +339,19 @@ def measured(llm, runner, requests, sp, group, workload, *, schedule=False):
                 pairs.append(active)
             active = None
 
+    def mark(layer, module, args, output=None):
+        if not active["tokens"]:
+            return
+        event = torch.npu.Event(enable_timing=True)
+        event.record()
+        rows = int(args[1].shape[0]) if layer in (0, CUT) else 0
+        active["marks"].setdefault(layer, []).append((event, rows))
+
     def begin(module, args, kwargs):
         if not active["rows"]:
             active["start"].record()
+            if timing:
+                active["marks"] = {}
         positions = kwargs["positions"] if "positions" in kwargs else args[1]
         active["rows"].append(int(positions.shape[-1]))
 
@@ -356,6 +371,22 @@ def measured(llm, runner, requests, sp, group, workload, *, schedule=False):
             language.register_forward_pre_hook(begin, with_kwargs=True).remove
         )
         stack.callback(language.register_forward_hook(end).remove)
+        if timing:
+            backbone = language.model
+            check(
+                len(backbone.layers) == LAYERS and backbone.decoder_replay_start == CUT,
+                "Unexpected Flash replay boundary",
+            )
+            for i in (0, CUT):
+                stack.callback(
+                    backbone.layers[i]
+                    .register_forward_pre_hook(partial(mark, i))
+                    .remove
+                )
+            for i in (CUT - 1, LAYERS - 1):
+                stack.callback(
+                    backbone.layers[i].register_forward_hook(partial(mark, i)).remove
+                )
         torch.npu.synchronize()
         dist.barrier(group=group)
         first_task = connector.dispatched if connector else 0
@@ -385,6 +416,22 @@ def measured(llm, runner, requests, sp, group, workload, *, schedule=False):
             if real is not None and pair["tokens"]
             else None,
         )
+        if timing:
+            markers = pair.pop("marks")
+            if pair["tokens"]:
+                offsets = {
+                    i: [(start.elapsed_time(event), rows) for event, rows in events]
+                    for i, events in markers.items()
+                }
+                pair["layers"] = layer_intervals(pair["ms"], offsets, len(pair["rows"]))
+                check(
+                    pair["layers"]["front_rows"] == pair["tokens"], "Missing front rows"
+                )
+                if connector is not None:
+                    check(
+                        pair["layers"]["replay_rows"] == batch * REPLAY_WINDOW,
+                        "Missing DBO replay rows",
+                    )
         calls.append(pair)
         last = stop
         if pair["tokens"]:
@@ -532,6 +579,37 @@ def startup_smoke(result):
         yield
 
 
+def native_urma_setup(stack):
+    """Scope the alternate runtime to VA035 DeepGemmExperts construction."""
+    import afd_deep_gemm as dg
+    from afd_deep_gemm.mega.native_urma import UrmaSymmBuffer
+    from vllm_ascend.ops.fused_moe import deepgemm_mega_moe as moe
+
+    load_image = moe.load_deepgemm
+
+    def load_runtime():
+        # Let VA select the local NPU before loading image DG. Its cold
+        # compile toggles runtime._C dry-run, so that must match the kernel.
+        image = load_image()
+        return SimpleNamespace(
+            _C=dg._C,
+            SymmBuffer=UrmaSymmBuffer,
+            fp8_fp4_mega_moe=dg.fp8_fp4_mega_moe,
+            transform_weights_for_mega_moe=image.transform_weights_for_mega_moe,
+            bf16_mega_gate=image.bf16_mega_gate,
+        )
+
+    stack.enter_context(patch.object(moe, "load_deepgemm", load_runtime))
+
+
+def native_urma_launches():
+    from vllm.distributed import get_ep_group
+
+    buffers = getattr(get_ep_group(), "_deepgemm_mega_moe_buffers", {})
+    handles = {id(buf.handle): buf.handle for buf in buffers.values()}
+    return sum(handle.urma_launches for handle in handles.values())
+
+
 def run(mode, workload: FlashWorkload, abort: threading.Event):
     from vllm import LLM
     from vllm.distributed.parallel_state import get_dp_group
@@ -542,6 +620,7 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
     accuracy = mode.endswith("accuracy")
     width = TOTAL_CARDS if native else A_RANKS
     check(torch.npu.device_count() == width, "NPU mask mismatch")
+    urma = native and os.environ.get("NATIVE_DG_COMBINE_TRANSPORT") == "urma"
     opts = options(native, not accuracy, workload)
     batch = workload.batches[RANK]
     length = workload.lengths[RANK]
@@ -549,6 +628,8 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
         save(RUN / "requested.json", opts)
     smoke_result = {}
     with ExitStack() as setup:
+        if urma:
+            native_urma_setup(setup)
         if mode == "full":
             setup.enter_context(startup_smoke(smoke_result))
         llm = LLM(**opts)
@@ -649,7 +730,12 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
         report["accuracy"] = accuracy_report
         dist.barrier(group=group)
         mode = "calibrate"
+    before = native_urma_launches() if urma else 0
     requests, sp = exercise(mode, workload, llm, runner, report)
+    if urma:
+        launches = native_urma_launches() - before
+        check(launches >= LAYERS, f"Native URMA did not cover one forward ({launches})")
+        report["native_urma_launches"] = launches
     if mode in ("calibrate", "benchmark", "native-benchmark", "profile"):
         warm = 3 if mode == "profile" else 10
         llm.generate(requests * warm, sp, use_tqdm=False)
@@ -676,6 +762,7 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
                     sp,
                     group,
                     workload,
+                    timing=os.environ.get("AFD_DG_LAYER_TIMING") == "1",
                 )
     torch.npu.synchronize()
     if conn:

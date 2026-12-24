@@ -118,4 +118,6 @@ For a sweep, build once with the largest token budget, for example
 `AFD_MAX_MBT=32768 bash afd_va035_offline.sh build`. The launcher uses the last
 successful build for every runtime MBT up to that maximum and all eight merge
 limits. Rebuild once when migrating from the per-limit builds. The image's native
-DeepGEMM still supplies mHC and gate. No custom AFD OPP is needed for this mode.
+DeepGEMM still supplies mHC and gate. The optional Native URMA baseline uses
+the same rebuilt extension and JIT-compiles the synchronous kernel during
+model loading. No custom AFD OPP is needed for this mode.

@@ -84,4 +84,6 @@ qualification of this integration is pending. CP2 and CP4 remain operator tests.
 Earlier validation results on other revisions do not cover this path.
 Optional FFN pipeline counters cover the standalone DG sweep, the CP4 ready
 test and the VA035 split recipe with either MTE or URMA Combine. Device
-validation is pending. Use uninstrumented runs for throughput comparisons.
+validation is pending. Both benchmark modes optionally report the two 20-layer
+segments. Native EP8 defaults to image DG and offers an experimental bundled
+URMA Combine baseline. Use uninstrumented runs for throughput comparisons.

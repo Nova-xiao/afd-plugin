@@ -11,6 +11,8 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     check_flashmla_workspace,
     check_forced_load,
     dg_merge_stats,
+    layer_intervals,
+    layer_timing_stats,
     physical_budget,
     throughput,
     unpack_dg_claims,
@@ -291,3 +293,72 @@ def test_dg_runtime_limit_uses_fixed_width_receipts(limit):
 def test_dg_rejects_out_of_range_merge_limit(limit):
     with pytest.raises(ValueError, match="merge limit"):
         unpack_dg_claims([], limit)
+
+
+def test_layer_timing_excludes_overlap_transition_and_skipped_replay_child():
+    mixed = layer_intervals(
+        16,
+        {
+            0: [(1, 4096), (3, 4096)],
+            19: [(8, 0), (11, 0)],
+            20: [(9, 128), (12, 128)],
+            39: [(13, 0), (15, 0)],
+        },
+        2,
+    )
+    assert mixed == dict(
+        layers_0_19=8,
+        layers_20_39=4,
+        mixed=2,
+        transition=0,
+        outside=2,
+        front_rows=8192,
+        replay_rows=256,
+        replay_children=2,
+    )
+    single = layer_intervals(
+        12,
+        {
+            0: [(0, 2048), (1, 2048)],
+            19: [(4, 0), (5, 0)],
+            20: [(7, 128)],
+            39: [(11, 0)],
+        },
+        2,
+    )
+    assert single["replay_children"] == 1 and single["replay_rows"] == 128
+    assert single["transition"] == 2 and single["mixed"] == 0
+    ranks = [
+        dict(
+            rank=0,
+            steady=dict(
+                calls=[dict(tokens=8192, ms=16, layers=mixed), dict(tokens=0, ms=180)]
+            ),
+        ),
+        dict(rank=1, steady=dict(calls=[dict(tokens=4096, ms=12, layers=single)])),
+    ]
+    stats = layer_timing_stats(ranks)
+    assert stats["by_rank"]["0"]["samples"] == 1
+    pooled = stats["pooled"]
+    assert pooled["samples"] == 2 and pooled["mean_replay_rows"] == 192
+    assert pooled["layers_0_19"] == dict(
+        mean_ms=6.5, p50_ms=6.5, p95_ms=8, share_pct=100 * 13 / 28
+    )
+    assert sum(
+        v["share_pct"]
+        for v in pooled.values()
+        if isinstance(v, dict) and "share_pct" in v
+    ) == pytest.approx(100)
+
+
+def test_native_layer_timing_and_invalid_boundaries():
+    marks = {0: [(1, 4096)], 19: [(5, 0)], 20: [(6, 128)], 39: [(9, 0)]}
+    result = layer_intervals(10, marks, 1)
+    assert result["layers_0_19"] == 4 and result["layers_20_39"] == 3
+    assert result["outside"] == 2 and result["transition"] == 1
+    with pytest.raises(ValueError, match="boundaries"):
+        layer_intervals(10, marks, 2)
+    with pytest.raises(ValueError, match="order"):
+        layer_intervals(8, marks, 1)
+    with pytest.raises(ValueError, match="Incomplete"):
+        layer_timing_stats([dict(rank=0, steady=dict(calls=[dict(tokens=1, ms=4)]))])

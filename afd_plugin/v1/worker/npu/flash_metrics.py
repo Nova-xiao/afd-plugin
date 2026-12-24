@@ -195,6 +195,68 @@ def throughput(reports, width):
     )
 
 
+def layer_intervals(forward_ms, marks, children):
+    """Partition one parent forward on the common compute stream, in ms."""
+    front, cut, replay, finish = (
+        marks.get(i, []) for i in (0, CUT - 1, CUT, LAYERS - 1)
+    )
+    if not (
+        len(front) == len(cut) == children
+        and 0 < len(replay) == len(finish) <= children
+        and all(rows > 0 for _, rows in front + replay)
+    ):
+        raise ValueError("Missing layer timing boundaries")
+    start, end = min(t for t, _ in front), max(t for t, _ in finish)
+    left, right = max(t for t, _ in cut), min(t for t, _ in replay)
+    if not 0 <= start <= min(left, right) <= max(left, right) <= end <= forward_ms:
+        raise ValueError("Inconsistent layer timing order")
+    return dict(
+        layers_0_19=min(left, right) - start,
+        layers_20_39=end - max(left, right),
+        mixed=max(0, left - right),
+        transition=max(0, right - left),
+        outside=start + (forward_ms - end),
+        front_rows=sum(n for _, n in front),
+        replay_rows=sum(n for _, n in replay),
+        replay_children=len(replay),
+    )
+
+
+def layer_timing_stats(reports):
+    """Pool real rank-forwards, keeping per-rank distributions separately."""
+
+    def summarize(calls):
+        total = sum(c["ms"] for c in calls)
+        if total <= 0 or any("layers" not in c for c in calls):
+            raise ValueError("Incomplete layer samples")
+        rows = [c["layers"] for c in calls]
+        result = dict(
+            samples=len(rows),
+            mean_forward_ms=total / len(rows),
+            mean_front_rows=sum(r["front_rows"] for r in rows) / len(rows),
+            mean_replay_rows=sum(r["replay_rows"] for r in rows) / len(rows),
+            replay_children=dict(Counter(r["replay_children"] for r in rows)),
+        )
+        for name in ("layers_0_19", "layers_20_39", "mixed", "transition", "outside"):
+            values = sorted(r[name] for r in rows)
+            result[name] = dict(
+                mean_ms=sum(values) / len(values),
+                p50_ms=median(values),
+                p95_ms=values[math.ceil(len(values) * 0.95) - 1],
+                share_pct=100 * sum(values) / total,
+            )
+        return result
+
+    ranks = {
+        str(r["rank"]): [c for c in r["steady"]["calls"] if c["tokens"]]
+        for r in reports
+    }
+    return dict(
+        pooled=summarize([c for calls in ranks.values() for c in calls]),
+        by_rank={rank: summarize(calls) for rank, calls in ranks.items()},
+    )
+
+
 def latencies(calls):
     def stats(values):
         if not values:

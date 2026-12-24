@@ -28,6 +28,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     check_dg_drain,
     check_forced_load,
     dg_merge_stats,
+    layer_timing_stats,
     physical_budget,
     throughput,
 )
@@ -123,16 +124,25 @@ def preflight(native):
         ),
         "DeepGEMM missing",
     )
-    if not native:
+    native_transport = os.environ.get("NATIVE_DG_COMBINE_TRANSPORT", "mte")
+    bundled = not native or native_transport == "urma"
+    if bundled:
         import afd_deep_gemm as dg
+
+        dg_root = Path(os.environ["AFD_DG_ROOT"]).resolve() / "afd_deep_gemm"
+        check(Path(dg._C.__file__).resolve().parent == dg_root, "Wrong DG extension")
+        if native:
+            check(
+                hasattr(dg._C.SymmBuffer, "urma_launches"),
+                "Rebuild Native URMA with bash afd_va035_offline.sh build",
+            )
+    if not native:
         from afd_deep_gemm.mega import async_mega as spec
 
         from afd_plugin import __file__ as plugin
         from afd_plugin.v1.worker.npu.flash035 import FlashAttentionWorker
 
         check(Path(plugin).resolve().parent == ROOT / "afd_plugin", "Wrong AFD import")
-        dg_root = Path(os.environ["AFD_DG_ROOT"]).resolve() / "afd_deep_gemm"
-        check(Path(dg._C.__file__).resolve().parent == dg_root, "Wrong DG extension")
         check(
             (
                 spec.ATTENTION,
@@ -248,9 +258,10 @@ def preflight(native):
         ROOT / "afd_va035_offline.sh",
         *(ROOT / "afd_plugin").rglob("*.py"),
     ]
-    if not native:
+    if bundled:
         paths.append(Path(dg._C.__file__).resolve())
         paths.extend(dg_root.rglob("*.py"))
+    if not native:
         paths.extend(path / "kernel.o" for path in kernels.values())
     signature = dict(
         manifest=manifest,
@@ -272,7 +283,11 @@ def preflight(native):
         steps=STEPS,
         hw=[torch.npu.get_device_name(rank) for rank in range(TOTAL_CARDS)],
     )
-    if not native:
+    if native:
+        signature["dg_build"] = dict(
+            combine_transport=native_transport, bundled=bundled
+        )
+    else:
         # The fixed workspace and receipt sizes allow reusing the KV budget
         # across claim limits. Workload MBT remains part of the fingerprint.
         signature["dg_build"] = dict(
@@ -439,6 +454,14 @@ def validate_accuracy(reports, results, native, identity):
     )
     reference = RUN.parent / "native-accuracy.json"
     if native:
+        if results["combine_transport"] == "urma":
+            if reference.exists() and read(reference).get("compare_key") == identity:
+                check(
+                    read(reference)["answers"] == answers,
+                    "Native MTE/URMA tokens differ",
+                )
+                results["native_match"] = True
+            reference = RUN.parent / "native-urma-accuracy.json"
         save(reference, results)
     else:
         check(
@@ -451,6 +474,71 @@ def validate_accuracy(reports, results, native, identity):
         if reference.exists() and read(reference).get("compare_key") == identity:
             check(read(reference)["answers"] == answers, "Different native token IDs")
             results["native_match"] = True
+
+
+def record_benchmark(results, native, reports):
+    timed = os.environ.get("AFD_DG_LAYER_TIMING") == "1"
+    if timed:
+        results["layer_timing"] = layer_timing_stats(reports)
+    shape = results["workload"]
+    results["tokens_per_step"] = sum(
+        n * b for n, b in zip(shape["lengths"], shape["batches"], strict=True)
+    )
+    suffix = f"-layers-{results['tokens_per_step']}" if timed else ""
+    current = results["combine_transport"] if native else None
+    references = {}
+    for transport, name in (("mte", "native"), ("urma", "native-urma")):
+        path = RUN.parent / f"{name}-benchmark{suffix}.json"
+        if transport == current:
+            save(path, results)
+            continue
+        if not path.exists():
+            continue
+        ref = read(path)
+        if ref.get("compare_key") != results["compare_key"]:
+            continue
+        key = name.replace("-", "_")
+        results[key + "_reference"] = ref["run"]
+        results[key + "_workload"] = ref["workload"]
+        results["ratio_to_" + key] = results["input_tps"] / ref["input_tps"]
+        if timed and ref.get("tokens_per_step") == results["tokens_per_step"]:
+            references[name] = ref
+    if not timed:
+        return
+    # Only compare raw milliseconds at equal global work per step.
+    records = []
+    for label, data in [("current", results), *references.items()]:
+        stats = data["layer_timing"]["pooled"]
+        for segment in (
+            "layers_0_19",
+            "layers_20_39",
+            "mixed",
+            "transition",
+            "outside",
+        ):
+            delta = (
+                results["layer_timing"]["pooled"][segment]["mean_ms"]
+                - stats[segment]["mean_ms"]
+            )
+            records.append(
+                dict(
+                    run=data["run"],
+                    baseline=label,
+                    transport=data["combine_transport"],
+                    segment=segment,
+                    samples=stats["samples"],
+                    tokens_per_step=data["tokens_per_step"],
+                    mean_front_rows=stats["mean_front_rows"],
+                    mean_replay_rows=stats["mean_replay_rows"],
+                    **stats[segment],
+                    current_minus_reference_ms=delta,
+                )
+            )
+        print("LAYER_TIMING", label, data["combine_transport"], json.dumps(stats))
+    with (RUN / "layer_timing.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(records[0]))
+        writer.writeheader()
+        writer.writerows(records)
 
 
 def summary(mode, native, signature):
@@ -482,11 +570,14 @@ def summary(mode, native, signature):
             op: min(report["path"].get(op, 0) for report in reports)
             for op in ("prefill", "packed_qkv", "packed_c2", "mqa", "topk", *workspaces)
         }
+    results["dg_build"] = attrs["dg_build"]
+    results["combine_transport"] = attrs["dg_build"]["combine_transport"]
+    if native and results["combine_transport"] == "urma":
+        counts = [r["native_urma_launches"] for r in reports]
+        results["first_generate_urma_launches"] = counts
     if not native:
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check_dg_drain(reports, ffn)
-        results["dg_build"] = attrs["dg_build"]
-        results["combine_transport"] = attrs["dg_build"]["combine_transport"]
         check(
             all(f["combine_transport"] == results["combine_transport"] for f in ffn),
             "FFN Combine transport mismatch",
@@ -576,15 +667,7 @@ def summary(mode, native, signature):
         save(BUDGET, results)
     if mode.endswith("benchmark"):
         results.update(throughput(reports, width))
-        reference = RUN.parent / "native-benchmark.json"
-        if native:
-            save(reference, results)
-        elif reference.exists() and read(reference).get("compare_key") == identity:
-            results["native_reference"] = read(reference)["run"]
-            results["native_workload"] = read(reference)["workload"]
-            results["ratio_to_native"] = (
-                results["input_tps"] / read(reference)["input_tps"]
-            )
+        record_benchmark(results, native, reports)
     if mode == "profile":
         found = sorted((RUN / "profile").rglob("op_summary*.csv"))
         check(

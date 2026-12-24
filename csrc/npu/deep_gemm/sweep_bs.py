@@ -276,11 +276,26 @@ def run(args):
     native = args.mode.startswith("ep")
     wanted = int(args.mode[2:]) if native else 2 * DP
     check(nproc == wanted, "rank count")
-    if not native:
+    # Keep EP4 on the image as an independent bitwise reference.
+    urma = (
+        args.mode == "ep8" and os.environ.get("NATIVE_DG_COMBINE_TRANSPORT") == "urma"
+    )
+    if not native or urma:
         sys.path.insert(0, str(args.build))
     dg = importlib.import_module("deep_gemm" if native else "afd_deep_gemm")
     ext = Path(dg._C.__file__).resolve()
-    if not native:
+    if urma:
+        bundled = importlib.import_module("afd_deep_gemm")
+        from afd_deep_gemm.mega.native_urma import UrmaSymmBuffer
+
+        ext = Path(bundled._C.__file__).resolve()
+        dg = SimpleNamespace(
+            _C=dg._C,  # Use the same device sleep as image EP8.
+            SymmBuffer=UrmaSymmBuffer,
+            transform_weights_for_mega_moe=dg.transform_weights_for_mega_moe,
+            fp8_fp4_mega_moe=bundled.fp8_fp4_mega_moe,
+        )
+    if not native or urma:
         check(ext.parent == args.build / "afd_deep_gemm", "wrong extension")
     dist.init_process_group(
         "hccl", device_id=torch.device("npu", rank), timeout=timedelta(seconds=240)
@@ -297,7 +312,9 @@ def run(args):
             mode=args.mode,
             ffn_profile=not native and bench.case.buf.ffn_profile,
             source_order="native" if native else bench.case.buf.source_order,
-            combine_transport="native" if native else bench.case.buf.combine_transport,
+            combine_transport=("urma" if urma else "mte")
+            if native
+            else bench.case.buf.combine_transport,
             rank=rank,
             extension=str(ext),
             weights=bench.weights,
@@ -307,6 +324,8 @@ def run(args):
             if rank == 0:
                 print("BEGIN", args.mode, n, flush=True)
             data = bench.run_shape(args, n)
+            if urma:
+                check(bench.buf.handle.urma_launches > 0, "Missing EP8 URMA launches")
             report["series"][n] = data
             path = args.run / f"{args.mode}-{rank}.json"
             tmp = path.with_suffix(".tmp")

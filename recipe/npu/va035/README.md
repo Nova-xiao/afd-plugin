@@ -26,7 +26,7 @@ export MODEL_PATH=/mnt/xds/sfs/DeepSeek-V4.1-Flash-1017/v1
 bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
 ```
 
-脚本在宿主机通过 `docker exec` 调用容器。VA035 路径只构建仓内的 `afd_deep_gemm` 扩展和三个异步内核。镜像内的 `deep_gemm` 继续提供 mHC 和 BF16 Gate。无需安装 AFD OPP。请使用无空格的工作目录。
+脚本在宿主机通过 `docker exec` 调用容器。VA035 构建仓内的 `afd_deep_gemm` 扩展，预编译三个异步内核。选择 Native URMA 后，同步内核在加载模型时按实际形状编译。镜像内的 `deep_gemm` 继续提供 mHC 和 BF16 Gate。无需安装 AFD OPP。请使用无空格的工作目录。
 
 - `build` 只读取容量参数 `AFD_MAX_MBT`，默认 8192，最大 131072。计划测 8K、16K、32K 时，准备阶段直接运行 `AFD_MAX_MBT=32768 bash afd_va035_offline.sh build`，后续共用这份构建。
 - 扩展和 JIT 缓存保存在 `csrc/npu/deep_gemm/build/va035-max<最大MBT>/`。构建成功后 `va035-current` 指向最新版本，每次运行启动时固定使用该版本。首次切换到此版本、更新算子源码或提高最大 MBT 时重新构建。
@@ -53,6 +53,37 @@ Flash 1017 的 C1 索引候选覆盖 `2048 × 8 = 16384` 个 token。VA 9191355f
 两组都设 `max_model_len=16384` 并开启 chunked prefill，以满足 vLLM 对上下文上限和调度预算的校验。
 默认原生每个 DP 的预算为 4096，AFD 每个 A 的预算为 8192。两条 4K 请求能在同一步调度，
 AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数。旧配置的原生结果和 KV 校准需重新生成。
+
+## 前后 20 层耗时与 Native URMA 基线
+
+`AFD_DG_LAYER_TIMING=1` 在 `benchmark` 和 `native-benchmark` 的稳态区间记录 NPU Event，默认关闭。单独切换计时开关可以沿用同一版本的校准。两套方案都以一张卡的一次真实父 forward 为一个样本，排除预热、探测和空跑。AFD 计 A 卡的计算流，包含等待 F 返回的时间。Native 计每张 EP 卡的计算流。端到端吞吐仍看 `input_tps`。
+
+下例固定 4K 输入、全机每步 32 条请求。AFD 每个 A 处理 8 条，Native 每卡 4 条。两边各自对照 MTE 与 URMA。首次跑新版本先构建并做 Native 精度对照。
+
+```bash
+(
+    set -e
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export INPUT_LEN=4096 AFD_MAX_MBT=32768 AFD_MBT=32768 NATIVE_MBT=16384
+    export AFD_DG_MERGE_LIMIT=4 AFD_DG_SOURCE_ORDER=interleaved
+    export AFD_DG_LAYER_TIMING=1 AFD_DG_FFN_PROFILE=0
+    bash afd_va035_offline.sh build
+    for backend in mte urma; do
+        NATIVE_DG_COMBINE_TRANSPORT=$backend bash afd_va035_offline.sh native-accuracy
+        NATIVE_DG_COMBINE_TRANSPORT=$backend bash afd_va035_offline.sh native-benchmark
+    done
+    for backend in mte urma; do
+        export AFD_DG_COMBINE_TRANSPORT=$backend
+        bash afd_va035_offline.sh calibrate
+        bash afd_va035_offline.sh benchmark
+    done
+)
+```
+
+- `NATIVE_DG_COMBINE_TRANSPORT=mte` 默认使用镜像 fd5d22d。选 `urma` 时，同步 EP8 使用仓内同步 DG 的对称区、JIT 和算子入口。仅远端 BF16 结果改用 URMA，本卡回写和 Dispatch 沿用 MTE。保留镜像的权重打包、Gate、mHC、FlashMLA、共享专家融合及 384+32 专家配置。要求八卡 UBC_CTP 和 HCOMM 可用。启动时通过 EP 组交换端口，首轮检查每卡实际 URMA 内核提交数 `first_generate_urma_launches`，失败直接报错。
+- 先看 AFD 运行目录的 `layer_timing.csv`。每段列出当前结果和同口径 Native 基线的平均耗时、P50、P95、占比。基线行的 `current_minus_reference_ms` 为当前均值减该基线均值，正值表示当前更慢。比较同传输的两行即可判断差距集中在哪一段。只对公共配置、均匀请求长度和全机每步 token 总量相同的计时运行自动对比。偏斜负载单独分析。计时基线按传输和每步 token 数分开保存，关闭计时的基线另存。吞吐比值分别为 `ratio_to_native` 和 `ratio_to_native_urma`。
+- `layers_0_19` 和 `layers_20_39` 分别统计全量输入段和保留后缀段。取最早进入第 0 层到最后退出第 39 层的设备时间。以最晚退出第 19 层、最早进入第 20 层为分界。两者之间若有前后段交错，记入 `mixed`，若有切换间隔，记入 `transition`。父 forward 内首层前和末层后的时间归入 `outside`。五段合计为父 forward 耗时。各段占比按该段耗时之和除以父 forward 耗时之和计算。计时点只记录事件，整轮结束后统一读回。
+- `summary.json` 的 `layer_timing.pooled` 合并所有 rank 的原始样本，`by_rank` 保留每卡分布。`mean_front_rows` 和 `mean_replay_rows` 为该 rank 每个父 forward 在第 0、20 层实际处理的平均行数，`replay_children` 统计进入后段的微批数分布。跳过后段的微批不计入后段行数。逐次数据见 `A*.json` 的 `steady.calls[].layers`。正式吞吐复测请关闭计时。
 
 ## FFN 流水打点
 
@@ -152,7 +183,7 @@ Native 各 rank 仍受每卡 MBT 约束。
 
 ## URMA Combine 对照
 
-`AFD_DG_COMBINE_TRANSPORT` 默认 `mte`，设为 `urma` 开启 F 到 A 的 URMA 结果回写，独立于归并宽度和读取顺序。需要八卡具备 UBC_CTP 链路及可用的 HCOMM 队列。八卡通过已有的 TCPStore 在启动时交换端口，运行中不增加主机集合通信。Native 对照保持原样。
+`AFD_DG_COMBINE_TRANSPORT` 默认 `mte`，设为 `urma` 开启 F 到 A 的 URMA 结果回写，独立于归并宽度和读取顺序。需要八卡具备 UBC_CTP 链路及可用的 HCOMM 队列。八卡通过已有的 TCPStore 在启动时交换端口，运行中不增加主机集合通信。Native 对照由独立的 `NATIVE_DG_COMBINE_TRANSPORT` 控制。
 
 升级后通过 `build` 重建一次主机扩展。首次切换模式时预检会编译对应的 FFN 设备内核。内核签名和队列占用随传输方式改变，切换后先执行 `full` 或 `calibrate`，再运行独立的 `benchmark`。
 

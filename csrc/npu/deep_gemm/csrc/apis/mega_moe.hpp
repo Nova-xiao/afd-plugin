@@ -47,6 +47,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
 struct SymmBuffer {
     // The root tensor holds the lease, including any URMA channels.
     HCCLSymmetricBuffer* registration;
+    uint64_t urma_launches = 0;
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
     std::vector<int64_t> buffer_ptrs;
@@ -231,7 +232,10 @@ static void fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .combine_channels = handle.registration->urma ? handle.registration->urma->device_channels : nullptr,
     });
+    if (handle.registration->urma && !runtime->get_dry_run())
+        ++handle.urma_launches;
 }
 
 static void register_apis(py::module_& m) {
@@ -241,6 +245,11 @@ static void register_apis(py::module_& m) {
 // ### PATCH END: allow co-import with the image extension
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
+        .def("init_urma", [](SymmBuffer& handle, const UrmaChannels::ExchangePorts& exchange_ports) {
+            handle.registration->init_urma(kNumAICores, exchange_ports);
+            DJ_HOST_ASSERT(handle.registration->urma->device_channels != nullptr);
+        })
+        .def_readonly("urma_launches", &SymmBuffer::urma_launches)
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,

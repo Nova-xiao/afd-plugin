@@ -162,6 +162,8 @@ tokens for this mode. Run `benchmark` separately with the same settings.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `AFD_MAX_MBT` | 8192 | Build only. Maximum tokens per AFD Attention DP, up to 131072. Use at least 8192 for smoke and accuracy |
+| `AFD_DG_LAYER_TIMING` | 0 | Set to `1` for steady-state NPU events in both benchmark modes. See [layer timing and Native URMA](../recipe/npu/va035/README.md#前后-20-层耗时与-native-urma-基线). |
+| `NATIVE_DG_COMBINE_TRANSPORT` | mte | Native EP8 only. `mte` keeps image DG. `urma` requires the rebuilt extension and UBC_CTP links for remote Combine rows. |
 | `AFD_DG_FFN_PROFILE` | 0 | Set to `1` for device pipeline counters on each F rank. Recalibrate after switching. See [sampling and interpretation](../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点). |
 | `AFD_DG_COMBINE_TRANSPORT` | mte | DG FFN return path. `mte` uses mapped UBMEM stores. `urma` requires UBC_CTP links and uses HCOMM queues. Set the same value on all ranks. Recalibrate after switching. |
 | `AFD_DG_SOURCE_ORDER` | contiguous | FFN input reads within each expert. `contiguous` follows the merged source list. `interleaved` uses the Native DG coprime stride across nonempty attention ranks. Set the same value on all ranks before startup. |

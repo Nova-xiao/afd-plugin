@@ -19,6 +19,8 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_MBT="${AFD_MBT:-8192}" -e NATIVE_MBT="${NATIVE_MBT:-4096}" \
         -e INPUT_LEN="${INPUT_LEN:-4096}" -e DP_INPUT_LENS="${DP_INPUT_LENS:-}" \
         -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}" \
+        -e AFD_DG_LAYER_TIMING="${AFD_DG_LAYER_TIMING:-0}" \
+        -e NATIVE_DG_COMBINE_TRANSPORT="${NATIVE_DG_COMBINE_TRANSPORT:-mte}" \
         -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
         -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}" \
         -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}" \
@@ -48,7 +50,17 @@ echo "RUN_DIR=$AFD_RUN"
 exec > >(tee "$AFD_RUN/run.log") 2>&1
 export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
 export AFD_VA035_OFFLINE=1
-if [[ $mode != native-* ]]; then
+export AFD_DG_LAYER_TIMING="${AFD_DG_LAYER_TIMING:-0}"
+export NATIVE_DG_COMBINE_TRANSPORT="${NATIVE_DG_COMBINE_TRANSPORT:-mte}"
+case "$AFD_DG_LAYER_TIMING" in
+    0|1) ;;
+    *) echo 'AFD_DG_LAYER_TIMING must be 0 or 1' >&2; exit 2 ;;
+esac
+case "$NATIVE_DG_COMBINE_TRANSPORT" in
+    mte|urma) ;;
+    *) echo 'NATIVE_DG_COMBINE_TRANSPORT must be mte or urma' >&2; exit 2 ;;
+esac
+if [[ $mode != native-* || $NATIVE_DG_COMBINE_TRANSPORT == urma ]]; then
     dg="$root/csrc/npu/deep_gemm"
     active="$dg/build/va035-current"
     if [[ $mode == build ]]; then
@@ -79,13 +91,15 @@ if [[ $mode != native-* ]]; then
         echo "BUILD_OK DG max_mbt=$max_mbt rows_per_slot=$capacity merge_capacity=8"
         exit
     fi
-    export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
-    export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
-    export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
-    export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}"
-    if [[ ! $AFD_DG_MERGE_LIMIT =~ ^[1-8]$ ]]; then
-        echo "AFD_DG_MERGE_LIMIT must be in 1..8" >&2
-        exit 2
+    if [[ $mode != native-* ]]; then
+        export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
+        export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
+        export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
+        export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}"
+        if [[ ! $AFD_DG_MERGE_LIMIT =~ ^[1-8]$ ]]; then
+            echo "AFD_DG_MERGE_LIMIT must be in 1..8" >&2
+            exit 2
+        fi
     fi
     if [[ ! -s $active/offline.log ]]; then
         echo "Run AFD_MAX_MBT=<maximum> bash afd_va035_offline.sh build first" >&2

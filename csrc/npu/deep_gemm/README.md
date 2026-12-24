@@ -14,6 +14,8 @@
 
 队列实现来自 [DeepGEMM-Ascend fd5d22d 的 comm/urma.hpp](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7/deep_gemm/include/deep_gemm/comm/urma.hpp)，沿用目录内 MIT 许可。本分支新增异步 FFN 接入和完成错误检查。见[单算子对照](SWEEP.md)和[端到端对照](../../../recipe/npu/va035/README.md#urma-combine-对照)。
 
+同步 EP8 通过 `NATIVE_DG_COMBINE_TRANSPORT=urma` 启用仓内基线。每个 AIV1 保留两个本卡回写缓冲区，将第三个用作 URMA 队列状态和描述符空间，保持提前归约的 UB 布局。远端地址按目标卡的 `combine_input` 和原始行号计算。写完成后沿用同步 DG 的进度前缀通知各卡归约。端到端与单算子分别使用各自的构建目录。默认 MTE 仍调用原镜像。
+
 ## FFN 流水诊断
 
 运行时设置 `AFD_DG_FFN_PROFILE=1` 可记录 F 侧输入等待、输出环复用等待、拉取与回写进度，以及其他 A 卡的就绪情况。默认关闭。见[单算子实验与指标口径](SWEEP.md#ffn-流水打点)和[端到端实验](../../../recipe/npu/va035/README.md#ffn-流水打点)。
@@ -37,7 +39,7 @@ VA035 构建通过 `AFD_MAX_MBT` 确定单槽行数，按 8 个来源固定 CP1 
 - AFD 基线为 `feat/va035-dsv41-a5` 的 `6e5ddcd7d62b8bd5c864d9c73042d775cf9aa1eb`。
 - DeepGEMM-Ascend 为 `fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7`，与目标镜像中的 0.1.6+gfd5d22d 对应。保留 [MIT 许可](LICENSE)。
 - DeepJIT 为其子模块 `18fe520b0473fc45d32d2f0e86923da707de19ab`，保留 [MIT 许可](third-party/deep-jit/LICENSE)。只引入 Ascend 后端、编译、缓存、装载与执行所需的头文件。
-- 以 `csrc/apis/mega_moe.hpp`、DeepJIT 的 `python_api.hpp` 和动态生成代码引用的 `deep_gemm/mega_moe.hpp` 为依赖入口。保留 HCCL 对称缓冲区与 URMA 通道。设备侧 11 个头文件和 Python 的 `mega/inference.py` 均与上游逐字节一致。独立 GEMM、Gate、mHC、注意力、CUDA 和上游测试框架不在范围内。
+- 以 `csrc/apis/mega_moe.hpp`、DeepJIT 的 `python_api.hpp` 和动态生成代码引用的 `deep_gemm/mega_moe.hpp` 为依赖入口。保留 HCCL 对称缓冲区与 URMA 通道。同步内核 `mega_moe.hpp` 增加了可选 URMA 回写。Python 的 `mega/inference.py` 保持上游接口。独立 GEMM、Gate、mHC、注意力、CUDA 和上游测试框架不在范围内。
 - 主机侧改动包括独立模块名、局部 pybind 类型、GCC 12 下使用 Torch 自带的 fmt、可选的 libdwfl 符号解析、显式引用布局的整除函数和无设备预编译入口。内核生成与运行时调用共用 `mega_moe_source`。独立版本签名参与 JIT 缓存键。
 
 ## 编译与调用
