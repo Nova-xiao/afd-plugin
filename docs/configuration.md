@@ -162,6 +162,7 @@ tokens for this mode. Run `benchmark` separately with the same settings.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `AFD_MAX_MBT` | 8192 | Build only. Maximum tokens per AFD Attention DP, up to 131072. Use at least 8192 for smoke and accuracy |
+| `AFD_DG_COMBINE_TRANSPORT` | mte | DG FFN return path. `mte` uses mapped UBMEM stores. `urma` requires UBC_CTP links and uses HCOMM queues. Set the same value on all ranks. Recalibrate after switching. |
 | `AFD_DG_SOURCE_ORDER` | contiguous | FFN input reads within each expert. `contiguous` follows the merged source list. `interleaved` uses the Native DG coprime stride across nonempty attention ranks. Set the same value on all ranks before startup. |
 | `AFD_DG_MERGE_LIMIT` | 4 | Runtime limit on ready same-layer tickets per FFN launch. Any integer from 1 through 8, with 1 for individual claims |
 | `AFD_MBT` | 8192 | Runtime tokens per AFD Attention DP before the two-way split, bounded by the compiled maximum |

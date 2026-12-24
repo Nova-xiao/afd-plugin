@@ -4,6 +4,16 @@
 
 异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
+## URMA Combine
+
+`AFD_DG_COMBINE_TRANSPORT=mte` 保留原有 F 到 A 的 BF16 行回写。设置为 `urma` 后，F 卡的 AIV1 把本地输出环中每行的 GM 地址和目标偏移写成 URMA WRITE 描述符，交给 HCOMM 的 UBC_CTP 通道传输。目标偏移由 A 的槽号、Combine 缓冲区偏移和原始 token/TopK 行号计算。Dispatch、共享专家、归约和完成标志继续走原路径。两种模式都可以独立搭配 `AFD_DG_SOURCE_ORDER`。
+
+- 初始化时八个端点在原有对称区上额外注册 URMA 内存。每个端点建立 32 条队列通道，F 上每个 AIV1 独占一条。无需再分配一份专家输出，通信队列本身会占用额外资源。
+- 每个 M 块提交一次描述符。每 16 个 M 块以及最后一组，用带 fence 的 NOP 确认先前的 WRITE 已完成。等完成记录期间，AIV1 仍可推进输入读取和激活计算。该组无数据的核直接报告完成。
+- 确认后发布 `kCombineSent`，允许 AIC 复用本地输出环。全部核完成最后一组后再向对应的 A 槽写 `done`。通道建立失败、完成记录报错或超时均按失败处理，不自动切回 MTE。
+
+队列实现来自 [DeepGEMM-Ascend fd5d22d 的 comm/urma.hpp](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7/deep_gemm/include/deep_gemm/comm/urma.hpp)，沿用目录内 MIT 许可。本分支新增异步 FFN 接入和完成错误检查。见[单算子对照](SWEEP.md)和[端到端对照](../../../recipe/npu/va035/README.md#urma-combine-对照)。
+
 ## VA035 同层归并
 
 [异步单算子](ASYNC.md)的固定分组和单条回执适用于默认独立构建。VA035 离线构建在 CP1 下启用动态归并，CP2/CP4 保持静态分组。详见[运行及对照方法](../../../recipe/npu/va035/README.md#同层归并对照)。

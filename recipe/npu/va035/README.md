@@ -127,6 +127,29 @@ Native 各 rank 仍受每卡 MBT 约束。
 - 仅在各自负载均匀、输入长度一致且公共环境匹配时自动关联最近一次 Native 结果。`native_workload` 给出关联的配置。负载偏斜时分别读取两份 `summary.json` 比较，注意各 DP 的排空时间。
 - 若公共稳态窗口不足每个 DP 各 100 批，增大 `AFD_STEPS` 后重新校准并测试。一次只保存最新的校准记录。
 
+## URMA Combine 对照
+
+`AFD_DG_COMBINE_TRANSPORT` 默认 `mte`，设为 `urma` 开启 F 到 A 的 URMA 结果回写，独立于归并宽度和读取顺序。需要八卡具备 UBC_CTP 链路及可用的 HCOMM 队列。八卡通过已有的 TCPStore 在启动时交换端口，运行中不增加主机集合通信。Native 对照保持原样。
+
+升级后通过 `build` 重建一次主机扩展。首次切换模式时预检会编译对应的 FFN 设备内核。内核签名和队列占用随传输方式改变，切换后先执行 `full` 或 `calibrate`，再运行独立的 `benchmark`。
+
+```bash
+(
+    set -e
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export INPUT_LEN=4096 AFD_MBT=8192 AFD_DG_MERGE_LIMIT=4
+    export AFD_DG_SOURCE_ORDER=contiguous
+    AFD_MAX_MBT=8192 bash afd_va035_offline.sh build
+    for transport in mte urma; do
+        export AFD_DG_COMBINE_TRANSPORT="$transport"
+        bash afd_va035_offline.sh full
+        bash afd_va035_offline.sh benchmark
+    done
+)
+```
+
+确认 `summary.json` 和四份 `F*.json` 的 `combine_transport` 一致。先检查双槽回写和真实路由精度，再对照 `input_tps`、`dp_latency` 和 `steady_merge`。通道创建失败会报错，不能把失败的运行当作 MTE 样本。
+
 ## 跨卡交错读取对照
 
 `AFD_DG_SOURCE_ORDER` 默认 `contiguous`，按归并顺序读取每个来源。设置为 `interleaved` 后，F 在每个专家内部按 [Native DG 的互质步长](../../../csrc/npu/deep_gemm/README.md#va035-同层归并)交错拉取已领取的多张 A 卡的数据。同一张 A 的两个微批按一个物理来源计数。只收到一张 A 的数据时仍连续读取。无额外等待，不改变归并上限、工作区或通信协议。

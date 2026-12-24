@@ -158,6 +158,15 @@ def preflight(native):
             hasattr(dg._C._AsyncEndpoint, "interleaved"),
             "Missing DG source order support. Rerun bash afd_va035_offline.sh build",
         )
+        check(
+            hasattr(dg._C._AsyncEndpoint, "init_urma"),
+            "Missing URMA support. Rerun bash afd_va035_offline.sh build",
+        )
+        transport = os.environ["AFD_DG_COMBINE_TRANSPORT"]
+        check(
+            transport in spec.COMBINE_TRANSPORTS,
+            f"AFD_DG_COMBINE_TRANSPORT must be one of {spec.COMBINE_TRANSPORTS}",
+        )
         order = os.environ["AFD_DG_SOURCE_ORDER"]
         check(
             order in spec.SOURCE_ORDERS,
@@ -181,6 +190,8 @@ def preflight(native):
             limit,
             "source_order",
             order,
+            "combine_transport",
+            transport,
         )
         check(
             callable(getattr(torch_npu, "npu_dynamic_mx_quant", None)),
@@ -261,6 +272,7 @@ def preflight(native):
             rows_per_slot=spec.CAPACITY,
             merge_capacity=dg._C._async_merge_capacity,
             bytes_per_rank=spec.NBYTES,
+            combine_transport=transport,
         )
     check(all("950" in name for name in signature["hw"]), "Expected A5")
     save(RUN / "preflight.json", signature)
@@ -465,6 +477,11 @@ def summary(mode, native, signature):
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check_dg_drain(reports, ffn)
         results["dg_build"] = attrs["dg_build"]
+        results["combine_transport"] = attrs["dg_build"]["combine_transport"]
+        check(
+            all(f["combine_transport"] == results["combine_transport"] for f in ffn),
+            "FFN Combine transport mismatch",
+        )
         results["source_order"] = os.environ["AFD_DG_SOURCE_ORDER"]
         check(
             all(f["source_order"] == results["source_order"] for f in ffn),

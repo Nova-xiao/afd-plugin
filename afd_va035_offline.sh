@@ -20,6 +20,7 @@ if [[ ${2:-} != inside ]]; then
         -e INPUT_LEN="${INPUT_LEN:-4096}" -e DP_INPUT_LENS="${DP_INPUT_LENS:-}" \
         -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}" \
         -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}" \
+        -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}" \
         -e DP_BATCH_SIZES="${DP_BATCH_SIZES:-}" \
         -e AFD_STEPS="${AFD_STEPS:-120}" -e AFD_INITIAL_GIB="${AFD_INITIAL_GIB:-4}" \
         -e AFD_MARGIN_GIB="${AFD_MARGIN_GIB:-4}" -e MAX_JOBS="${MAX_JOBS:-8}" \
@@ -78,6 +79,7 @@ if [[ $mode != native-* ]]; then
         exit
     fi
     export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
+    export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
     export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}"
     if [[ ! $AFD_DG_MERGE_LIMIT =~ ^[1-8]$ ]]; then
         echo "AFD_DG_MERGE_LIMIT must be in 1..8" >&2

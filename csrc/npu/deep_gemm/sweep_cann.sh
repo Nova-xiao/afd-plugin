@@ -1,6 +1,7 @@
 #!/bin/bash
 # Compare installed CANN AFD kernels with the separate 64K DG build, one slot.
 cd "$(dirname "$0")" || exit 1
+# shellcheck source=/dev/null
 source ./env.sh || exit 1
 set -euo pipefail
 export OMP_NUM_THREADS=4 OMP_PROC_BIND=false PYTHONUNBUFFERED=1 TASK_QUEUE_ENABLE=0
@@ -12,6 +13,10 @@ export BS_BUILD=${BS_BUILD:?Set BS_BUILD to the 64K build_sweep.sh directory}
 export DG_JIT_CACHE_DIR
 DG_JIT_CACHE_DIR=$(sed -n 's/^OFFLINE_CACHE=//p' "$BS_BUILD/offline.log")
 test -d "$DG_JIT_CACHE_DIR"
+grep -q '^FFN_COMBINE_TRANSPORT_OK ' "$BS_BUILD/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for Combine transport support' >&2
+    exit 1
+}
 vendor="$CANN_AFD_ROOT/afd_plugin/_cann_ops_custom/vendors/afd-plugin"
 export PYTHONPATH="$BS_BUILD:$CANN_AFD_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export ASCEND_CUSTOM_OPP_PATH="${ASCEND_CUSTOM_OPP_PATH:+$ASCEND_CUSTOM_OPP_PATH:}$vendor"
@@ -26,6 +31,7 @@ git -C "$CANN_AFD_ROOT" rev-parse HEAD | tee "$run/cann-head.txt"
 sha256sum "$AFD_CUST_OPAPI_LIB_PATH" "$CANN_AFD_ROOT"/afd_plugin/_C_afd_async_mega.*.so "$vendor"/op_impl/ai_core/tbe/kernel/ascend950/afd_async_{atten_send,mega_ffn,atten_recv}_arch35/*.o >"$run/cann.sha256"
 for cp in ${CP_WIDTHS:-4 2 1}; do
     echo "START CP$cp"
+    (cd "$BS_BUILD" && python3 -c 'import sys, afd_deep_gemm as dg; print("JIT", dg.precompile_async(arch=3510, attn_ranks_per_dp=int(sys.argv[1])))' "$cp")
     python3 -m torch.distributed.run --standalone --nproc-per-node=8 sweep_cann.py "$cp" "$run" "$@" 2>&1 | tee "$run/cp$cp.log"
     python3 -m zipfile -c "$run/raw.zip" "$run"/{cann-head.txt,cann.sha256} "$run"/cp[124]-*.json
     echo "DONE CP$cp"

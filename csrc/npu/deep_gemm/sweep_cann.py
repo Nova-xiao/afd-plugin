@@ -301,6 +301,7 @@ def run(args):
             rank=rank,
             cp=args.cp,
             source_order=bench.case.buf.source_order,
+            combine_transport=bench.case.buf.combine_transport,
             weights=bench.weights,
             extension=str(ext),
             plugin=str(plugin),
