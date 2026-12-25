@@ -4,15 +4,19 @@
 
 异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
-## URMA Combine
+## URMA Dispatch 与 Combine
 
-`AFD_DG_COMBINE_TRANSPORT=mte` 保留原有 F 到 A 的 BF16 行回写。设置为 `urma` 后，F 卡的 AIV1 把本地输出环中每行的 GM 地址和目标偏移写成 URMA WRITE 描述符，交给 HCOMM 的 UBC_CTP 通道传输。目标偏移由 A 的槽号、Combine 缓冲区偏移和原始 token/TopK 行号计算。Dispatch、共享专家、归约和完成标志继续走原路径。两种模式都可以独立搭配 `AFD_DG_SOURCE_ORDER`。
+两个方向各选 `mte`（默认）或 `urma`。默认路径由同一个 AIV1 轮流下发拉取和回写，两边有各自的 UB 缓冲，都用 MTE2 读、MTE3 写。开启一个方向的 URMA 时每个端点建立 32 条队列，两个方向都开时建立 64 条。每个 AIV1 的读和写使用不同的提交队列和完成队列，仍共享物理链路。
 
-- 初始化时八个端点在原有对称区上额外注册 URMA 内存。每个端点建立 32 条队列通道，F 上每个 AIV1 独占一条。无需再分配一份专家输出，通信队列本身会占用额外资源。
-- 每个 M 块提交一次描述符。每 16 个 M 块以及最后一组，用带 fence 的 NOP 确认先前的 WRITE 已完成。等完成记录期间，AIV1 仍可推进输入读取和激活计算。该组无数据的核直接报告完成。
+`AFD_DG_DISPATCH_TRANSPORT=urma` 时，F 选中任务后按原路由读取 A 槽。每行用两条 URMA READ 分别将 FP8 输入和 MX scale 直接搬到 F 本地 GM 输入环。每个 AIV1 对有数据的 M 块提交带 fence 的 NOP，最多挂起 4 块。收到该块的完成记录后才贡献 `kDispatched`，无行可搬的核直接贡献。AIC 等该块所有核就绪后执行 Linear1。此流水仅覆盖已领取任务，未跨任务预取。A 侧发布、路由元数据和输入环复用条件不变。
+
+`AFD_DG_COMBINE_TRANSPORT=mte` 保留原有 F 到 A 的 BF16 行回写。设置为 `urma` 后，F 卡的 AIV1 把本地输出环中每行的 GM 地址和目标偏移写成 URMA WRITE 描述符，交给 HCOMM 的 UBC_CTP 通道传输。目标偏移由 A 的槽号、Combine 缓冲区偏移和原始 token/TopK 行号计算。共享专家、归约和完成标志继续走原路径。两种模式都可以独立搭配 `AFD_DG_SOURCE_ORDER`。
+
+- 任一方向开启 URMA 时，八个端点在原有对称区上额外注册 URMA 内存。无需再分配一份专家输出，通信队列本身会占用额外资源。
+- 回写时每个 M 块提交一次描述符。每 16 个 M 块以及最后一组，用带 fence 的 NOP 确认先前的 WRITE 已完成。等完成记录期间，AIV1 仍可推进输入读取和激活计算。该组无数据的核直接报告完成。
 - 确认后发布 `kCombineSent`，允许 AIC 复用本地输出环。全部核完成最后一组后再向对应的 A 槽写 `done`。通道建立失败、完成记录报错或超时均按失败处理，不自动切回 MTE。
 
-队列实现来自 [DeepGEMM-Ascend fd5d22d 的 comm/urma.hpp](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7/deep_gemm/include/deep_gemm/comm/urma.hpp)，沿用目录内 MIT 许可。本分支新增异步 FFN 接入和完成错误检查。见[单算子对照](SWEEP.md)和[端到端对照](../../../recipe/npu/va035/README.md#urma-combine-对照)。
+队列实现来自 [DeepGEMM-Ascend fd5d22d 的 comm/urma.hpp](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7/deep_gemm/include/deep_gemm/comm/urma.hpp)，沿用目录内 MIT 许可。本分支新增异步 FFN 接入和完成错误检查。见[单算子对照](SWEEP.md)和[端到端对照](../../../recipe/npu/va035/README.md#urma-dispatch-与-combine-对照)。
 
 同步 EP8 通过 `NATIVE_DG_COMBINE_TRANSPORT=urma` 启用仓内基线。每个 AIV1 保留两个本卡回写缓冲区，将第三个用作 URMA 队列状态和描述符空间，保持提前归约的 UB 布局。远端地址按目标卡的 `combine_input` 和原始行号计算。写完成后沿用同步 DG 的进度前缀通知各卡归约。端到端与单算子分别使用各自的构建目录。默认 MTE 仍调用原镜像。
 

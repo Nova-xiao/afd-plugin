@@ -25,7 +25,7 @@ from .. import _C
 MAX_GENERATION = (1 << 32) - 1
 DEFAULT_CLAMP = 10.0
 SOURCE_ORDERS = ("contiguous", "interleaved")
-COMBINE_TRANSPORTS = ("mte", "urma")
+DISPATCH_TRANSPORTS = COMBINE_TRANSPORTS = ("mte", "urma")
 Pair = tuple[torch.Tensor, torch.Tensor]
 Layer = tuple[Pair, Pair]
 
@@ -35,6 +35,12 @@ def profile_enabled() -> bool:
     if value not in ("0", "1"):
         raise ValueError("AFD_DG_FFN_PROFILE must be 0 or 1")
     return value == "1"
+
+
+def selected_dispatch(override: str | None) -> str:
+    if override is not None:
+        return override
+    return os.environ.get("AFD_DG_DISPATCH_TRANSPORT", "mte")
 
 
 def selected_transport(override: str | None) -> str:
@@ -88,6 +94,7 @@ class AsyncMegaBuffer:
         clamp: float = DEFAULT_CLAMP,
         union_store: dist.Store | None = None,
         source_order: str | None = None,
+        dispatch_transport: str | None = None,
         combine_transport: str | None = None,
     ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
@@ -100,6 +107,7 @@ class AsyncMegaBuffer:
         width = attn_ranks_per_dp
         if source_order is None:
             source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "contiguous")
+        dispatch = selected_dispatch(dispatch_transport)
         transport = selected_transport(combine_transport)
         self.ffn_profile = profile_enabled()
         config = [
@@ -107,6 +115,9 @@ class AsyncMegaBuffer:
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
             if source_order in SOURCE_ORDERS
+            else 0,
+            DISPATCH_TRANSPORTS.index(dispatch) + 1
+            if dispatch in DISPATCH_TRANSPORTS
             else 0,
             COMBINE_TRANSPORTS.index(transport) + 1
             if transport in COMBINE_TRANSPORTS
@@ -134,10 +145,12 @@ class AsyncMegaBuffer:
             raise ValueError(
                 "Ranks must agree on AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
+                f"AFD_DG_DISPATCH_TRANSPORT {DISPATCH_TRANSPORTS}, "
                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
-                f"got {width}/{source_order}/{transport}: {agreed}"
+                f"got {width}/{source_order}/{dispatch}/{transport}: {agreed}"
             )
         self.source_order = source_order
+        self.dispatch_transport = dispatch
         self.combine_transport = transport
         self.attn_ranks_per_dp = width
         self.dp_size = ATTENTION // width
@@ -145,8 +158,10 @@ class AsyncMegaBuffer:
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
         self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
         self.endpoint.interleaved = source_order == "interleaved"
-        if transport == "urma":
-            self.endpoint.init_urma(self._exchange_ports)
+        if dispatch == "urma" or transport == "urma":
+            self.endpoint.init_urma(
+                self._exchange_ports, dispatch == "urma", transport == "urma"
+            )
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
             if self.rank < ATTENTION

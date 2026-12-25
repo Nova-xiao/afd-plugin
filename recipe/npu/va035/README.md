@@ -72,6 +72,7 @@ AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数�
         NATIVE_DG_COMBINE_TRANSPORT=$backend bash afd_va035_offline.sh native-accuracy
         NATIVE_DG_COMBINE_TRANSPORT=$backend bash afd_va035_offline.sh native-benchmark
     done
+    export AFD_DG_DISPATCH_TRANSPORT=mte
     for backend in mte urma; do
         export AFD_DG_COMBINE_TRANSPORT=$backend
         bash afd_va035_offline.sh calibrate
@@ -87,7 +88,7 @@ AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数�
 
 ## FFN 流水打点
 
-更新本版本后先重建一次扩展。运行时 `AFD_DG_FFN_PROFILE=1` 开启，`0` 关闭（默认）。支持 MTE 和 URMA 回写。首次切换会在预检阶段准备对应 JIT 内核。开关写入校准签名，切换后需重新校准。直接使用 `benchmark` 即可采集，不依赖 msprof，也无需改动 DP、TP 或 DBO。
+更新本版本后先重建一次扩展。运行时 `AFD_DG_FFN_PROFILE=1` 开启，`0` 关闭（默认）。支持四种拉取与回写组合。首次切换会在预检阶段准备对应 JIT 内核。开关写入校准签名，切换后需重新校准。直接使用 `benchmark` 即可采集，不依赖 msprof，也无需改动 DP、TP 或 DBO。
 
 ```bash
 (
@@ -181,9 +182,9 @@ Native 各 rank 仍受每卡 MBT 约束。
 - 仅在各自负载均匀、输入长度一致且公共环境匹配时自动关联最近一次 Native 结果。`native_workload` 给出关联的配置。负载偏斜时分别读取两份 `summary.json` 比较，注意各 DP 的排空时间。
 - 若公共稳态窗口不足每个 DP 各 100 批，增大 `AFD_STEPS` 后重新校准并测试。一次只保存最新的校准记录。
 
-## URMA Combine 对照
+## URMA Dispatch 与 Combine 对照
 
-`AFD_DG_COMBINE_TRANSPORT` 默认 `mte`，设为 `urma` 开启 F 到 A 的 URMA 结果回写，独立于归并宽度和读取顺序。需要八卡具备 UBC_CTP 链路及可用的 HCOMM 队列。八卡通过已有的 TCPStore 在启动时交换端口，运行中不增加主机集合通信。Native 对照由独立的 `NATIVE_DG_COMBINE_TRANSPORT` 控制。
+`AFD_DG_DISPATCH_TRANSPORT` 控制 F 从 A 拉取 FP8 输入和 scale，`AFD_DG_COMBINE_TRANSPORT` 控制 F 向 A 回写 BF16 结果。两者默认 `mte`，可独立切换为 `urma`。双向 URMA 时每个端点使用 64 条队列，单方向使用 32 条。需要八卡具备 UBC_CTP 链路及可用的 HCOMM 队列。八卡通过已有的 TCPStore 在启动时交换端口，运行中不增加主机集合通信。Native 对照由独立的 `NATIVE_DG_COMBINE_TRANSPORT` 控制。
 
 升级后通过 `build` 重建一次主机扩展。首次切换模式时预检会编译对应的 FFN 设备内核。内核签名和队列占用随传输方式改变，切换后先执行 `full` 或 `calibrate`，再运行独立的 `benchmark`。
 
@@ -191,18 +192,23 @@ Native 各 rank 仍受每卡 MBT 约束。
 (
     set -e
     unset DP_INPUT_LENS DP_BATCH_SIZES
-    export INPUT_LEN=4096 AFD_MBT=8192 AFD_DG_MERGE_LIMIT=4
-    export AFD_DG_SOURCE_ORDER=contiguous
-    AFD_MAX_MBT=8192 bash afd_va035_offline.sh build
-    for transport in mte urma; do
-        export AFD_DG_COMBINE_TRANSPORT="$transport"
-        bash afd_va035_offline.sh full
-        bash afd_va035_offline.sh benchmark
+    export INPUT_LEN=4096 AFD_MBT=32768 AFD_DG_MERGE_LIMIT=4
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_FFN_PROFILE=0 AFD_DG_LAYER_TIMING=0
+    AFD_MAX_MBT=32768 bash afd_va035_offline.sh build
+    for dispatch in mte urma; do
+        export AFD_DG_DISPATCH_TRANSPORT="$dispatch"
+        for combine in mte urma; do
+            export AFD_DG_COMBINE_TRANSPORT="$combine"
+            bash afd_va035_offline.sh full
+            bash afd_va035_offline.sh benchmark
+        done
     done
 )
 ```
 
-确认 `summary.json` 和四份 `F*.json` 的 `combine_transport` 一致。先检查双槽回写和真实路由精度，再对照 `input_tps`、`dp_latency` 和 `steady_merge`。通道创建失败会报错，不能把失败的运行当作 MTE 样本。
+确认 `summary.json` 和四份 `F*.json` 的 `dispatch_transport`、`combine_transport` 一致。先检查双槽回写和真实路由精度，再对照 `input_tps`、`dp_latency` 和 `steady_merge`。通道创建失败会报错，不能把失败的运行当作 MTE 样本。
+
+诊断时固定 `AFD_DG_COMBINE_TRANSPORT=urma`，只切换 Dispatch。设置 `AFD_DG_FFN_PROFILE=1 AFD_DG_LAYER_TIMING=1` 后分别重跑 `calibrate` 和 `benchmark`，对照 `ffn_pipeline.csv` 的 AIC 等待输入占比、读写 CQ 未就绪次数和 `layer_timing.csv` 的前后 20 层耗时。
 
 ## 跨卡交错读取对照
 

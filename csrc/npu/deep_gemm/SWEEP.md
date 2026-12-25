@@ -33,9 +33,9 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 汇总只需要标准库。可依次传入初测与复测的多个归档，须恰好包含一套完整的 EP4 参考。重复模式按有效样本数加权合并，per_run.csv 记录各作业独立统计。summary.csv 的稳定性标志按所有轮次的极差计算，另列两次作业均值的差异及末次作业自身是否稳定。
 
-## 对比 MTE 和 URMA Combine
+## 对比 Dispatch 和 Combine 的四种传输组合
 
-先用本版本的 `build_sweep.sh` 完整重建一次。把下方命令中的路径替换为它输出的 `BS_BUILD`。固定来源读取顺序和输入规模，两组都运行 EP4 精度参考。第一次启动新传输模式会在计时前预编译对应的 FFN。
+先用本版本的 `build_sweep.sh` 完整重建一次。把下方命令中的路径替换为它输出的 `BS_BUILD`。固定来源读取顺序和输入规模，四组各自运行 EP4 精度参考。第一次启动新传输模式会在计时前预编译对应的 FFN。
 
 ```bash
 (
@@ -43,17 +43,20 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
     export BS_BUILD=/path/from/build_sweep
     export BS_MODES="ep4 cp4 cp2 cp1" AFD_DG_SOURCE_ORDER=contiguous
     dg=csrc/npu/deep_gemm
-    for transport in mte urma; do
-        log=$(mktemp)
-        AFD_DG_COMBINE_TRANSPORT="$transport" bash "$dg/sweep_bs.sh" \
-            --rows 128 4096 16384 65536 | tee "$log"
-        run=$(sed -n 's/^SWEEP_DONE //p' "$log")
-        python3 "$dg/sweep_report.py" "$run/raw.zip" --out "$run/stats"
+    for dispatch in mte urma; do
+        export AFD_DG_DISPATCH_TRANSPORT="$dispatch"
+        for transport in mte urma; do
+            log=$(mktemp)
+            AFD_DG_COMBINE_TRANSPORT="$transport" bash "$dg/sweep_bs.sh" \
+                --rows 128 4096 16384 32768 65536 | tee "$log"
+            run=$(sed -n 's/^SWEEP_DONE //p' "$log")
+            python3 "$dg/sweep_report.py" "$run/raw.zip" --out "$run/stats"
+        done
     done
 )
 ```
 
-比较 `stats/claims.csv` 同一 `mode`、`rows_per_A` 下的 `mean_F_ms_per_claim` 和 `stable`。回写包含在 F 侧 FFN 内，A 侧 `recv_ms` 测的是接收与归约，不能单独代表 URMA 传输时间。原始 JSON 和 CSV 记录 `combine_transport`，历史异步数据默认为 `mte`。不同传输或读取顺序的异步归档分开汇总。
+比较 `stats/claims.csv` 同一 `mode`、`rows_per_A` 下的 `mean_F_ms_per_claim` 和 `stable`。回写包含在 F 侧 FFN 内，A 侧 `recv_ms` 测的是接收与归约，不能单独代表 URMA 传输时间。原始 JSON 和 CSV 记录 `dispatch_transport` 和 `combine_transport`，历史异步数据默认为 `mte`。不同传输或读取顺序的异步归档分开汇总。
 
 ### 同步 EP8 基线
 
@@ -107,7 +110,7 @@ FFN 内核新增启动参数，先用上面的 `build_sweep.sh` 重新生成一�
 
 ## FFN 流水打点
 
-`AFD_DG_FFN_PROFILE` 支持 `0`（默认关闭）和 `1`。更新本版本后重新执行一次 `build_sweep.sh`，后续开关共用同一个 BS_BUILD。FFN 通过 JIT 选择独立内核，关闭时编译消除打点，开启时每次 F 提交另存 32 个 int64，原通信窗口及回执不变。支持 MTE 和 URMA Combine。正式吞吐用关闭打点的结果。
+`AFD_DG_FFN_PROFILE` 支持 `0`（默认关闭）和 `1`。更新本版本后重新执行一次 `build_sweep.sh`，后续开关共用同一个 BS_BUILD。FFN 通过 JIT 选择独立内核，关闭时编译消除打点，开启时每次 F 提交另存 32 个 int64，原通信窗口及回执不变。支持两种方向的全部传输组合。正式吞吐用关闭打点的结果。
 
 固定每张 F 每次处理 24576 条路由，比较 CP1 的 16384 行、CP2 的 8192 行和 CP4 的 4096 行。另测每 A 512 行，对应端到端 MBT 32768、每请求 4096 行、两等分微批时后 20 层的单槽大小。
 
@@ -138,10 +141,11 @@ FFN 内核新增启动参数，先用上面的 `build_sweep.sh` 重新生成一�
 | `dispatch_wait_pct` | AIC 检查和等待激活就绪的累计周期除以 AIC 主循环累计周期 |
 | `linear1_wait_pct` / `ring_wait_pct` | 同一分母，分别为等第一轮计算后处理完成、等旧输出回写后复用环形缓冲区 |
 | `aic_cycles` / `join_cycles` / `weights_cycles` | AIC 主循环含上述等待、结束时核间同步、AIV0 权重流水跨度（含等待下游） |
-| `pull_issue_cycles` / `push_issue_cycles` | AIV1 累计拉取和回写代码段用时，含发指令和局部等待。URMA 回写含投递，CQ 轮询单列 |
+| `pull_issue_cycles` / `push_issue_cycles` | AIV1 累计拉取和回写代码段用时，含发指令和局部等待。URMA 拉取和回写含投递，CQ 轮询单列 |
 | `pull_begin/end`、`push_begin/end` 对应的 `_cycles` 列 | 相对 AIV1 循环起点的首次和末次发起区间边界。`overlap_window_cycles` 取两区间交集长度，含间隙，不能当作 DMA 同时忙碌的周期 |
 | `aiv_cycles` / `drain_cycles` / `push_tail_cycles` | AIV1 循环跨度、循环后等全部核回写完成、最后一次本核回写代码段结束至全核确认的总尾部 |
-| `mean_pull_ring_misses` / `mean_output_misses` / `mean_cq_misses` | 输入环未释放、Linear2 输出未到、URMA CQ 未到的检查次数，结合 `mean_polls` 看。检查失败时仍可推进其他工作 |
+| `mean_read_cq_misses` | URMA 拉取完成记录未到的轮询次数。用 `dispatch_wait_pct` 与 F 执行时间判断收益，次数仅作辅助 |
+| `mean_pull_ring_misses` / `mean_output_misses` / `mean_cq_misses` | 输入环未释放、Linear2 输出未到、URMA 写 CQ 未到的检查次数，结合 `mean_polls` 看。检查失败时仍可推进其他工作 |
 | `other_start_pct` / `other_half_pct` / `other_end_pct` | 当前领取组之外的 A 卡有未领取槽的样本占比。分别在 AIV1 循环前、本核拉取过半 M 块、回写确认后采样，允许不同层。无 M 块时中点记零 |
 
 `new_other_half_pct` 是拉取过半时已有其他 A 卡就绪、且该卡在本次循环开始时没有待取任务的样本占比。单算子分阶段测试在 FFN 前已经提交全部输入。跨任务预取的机会要看端到端数据。计数器不直接测量链路带宽或 MTE 空闲率。

@@ -161,6 +161,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
                     group, attn_ranks_per_dp=1, clamp=self.clamp, union_store=self.store
                 )
                 self.source_order = self.buffer.source_order
+                self.dispatch_transport = self.buffer.dispatch_transport
                 self.combine_transport = self.buffer.combine_transport
                 if not self.attention:
                     self.buffer.endpoint.set_merge_limit(self.merge_limit)

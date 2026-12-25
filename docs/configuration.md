@@ -165,6 +165,7 @@ tokens for this mode. Run `benchmark` separately with the same settings.
 | `AFD_DG_LAYER_TIMING` | 0 | Set to `1` for steady-state NPU events in both benchmark modes. See [layer timing and Native URMA](../recipe/npu/va035/README.md#前后-20-层耗时与-native-urma-基线). |
 | `NATIVE_DG_COMBINE_TRANSPORT` | mte | Native EP8 only. `mte` keeps image DG. `urma` requires the rebuilt extension and UBC_CTP links for remote Combine rows. |
 | `AFD_DG_FFN_PROFILE` | 0 | Set to `1` for device pipeline counters on each F rank. Recalibrate after switching. See [sampling and interpretation](../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点). |
+| `AFD_DG_DISPATCH_TRANSPORT` | mte | DG FFN input path. `urma` reads activations and scales via UBC_CTP. Independent of Combine. Use the same setting on all ranks and recalibrate after switching. |
 | `AFD_DG_COMBINE_TRANSPORT` | mte | DG FFN return path. `mte` uses mapped UBMEM stores. `urma` requires UBC_CTP links and uses HCOMM queues. Set the same value on all ranks. Recalibrate after switching. |
 | `AFD_DG_SOURCE_ORDER` | contiguous | FFN input reads within each expert. `contiguous` follows the merged source list. `interleaved` uses the Native DG coprime stride across nonempty attention ranks. Set the same value on all ranks before startup. |
 | `AFD_DG_MERGE_LIMIT` | 4 | Runtime limit on ready same-layer tickets per FFN launch. Any integer from 1 through 8, with 1 for individual claims |

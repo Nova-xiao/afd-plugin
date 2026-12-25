@@ -160,6 +160,7 @@ def standalone(
             claim_sizes=sizes,
             merge_limit=limit,
             source_order=connector.source_order,
+            dispatch_transport=connector.dispatch_transport,
             combine_transport=connector.combine_transport,
             idle_polls=idle,
             close_polls=len(receipts) - idle - len(routes),

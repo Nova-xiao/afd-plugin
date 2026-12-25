@@ -20,9 +20,11 @@ from .mega.async_attn_recv import async_attn_recv
 from .mega.async_attn_send import async_attn_send
 from .mega.async_mega import (
     COMBINE_TRANSPORTS,
+    DISPATCH_TRANSPORTS,
     AsyncMegaBuffer,
     Ticket,
     profile_enabled,
+    selected_dispatch,
     selected_transport,
 )
 from .mega.async_mega_ffn import async_mega_ffn
@@ -88,9 +90,18 @@ def precompile(
 
 
 def precompile_async(
-    *, arch: int, attn_ranks_per_dp: int = 1, combine_transport: str | None = None
+    *,
+    arch: int,
+    attn_ranks_per_dp: int = 1,
+    dispatch_transport: str | None = None,
+    combine_transport: str | None = None,
 ) -> dict[str, Path]:
     """Build the 4A4F kernels without creating a process group or loading an ELF."""
+    dispatch = selected_dispatch(dispatch_transport)
+    if dispatch not in DISPATCH_TRANSPORTS:
+        raise ValueError(
+            f"AFD_DG_DISPATCH_TRANSPORT must be one of {DISPATCH_TRANSPORTS}"
+        )
     transport = selected_transport(combine_transport)
     if transport not in COMBINE_TRANSPORTS:
         raise ValueError(
@@ -103,6 +114,7 @@ def precompile_async(
             _ROOT,
             arch,
             attn_ranks_per_dp,
+            dispatch == "urma",
             transport == "urma",
             profile_enabled(),
         ).items()

@@ -118,6 +118,7 @@ class Case:
                 dist.group.WORLD, attn_ranks_per_dp=self.cp, clamp=CLAMP
             )
             self.record["source_order"] = self.buf.source_order
+            self.record["dispatch_transport"] = self.buf.dispatch_transport
             self.record["combine_transport"] = self.buf.combine_transport
             check(self.buf.dp_size == self.groups, "wrong logical DP count")
         for kind in (
@@ -487,6 +488,7 @@ def summary(args: argparse.Namespace) -> None:
     check(all(r["cp"] == args.cp for r in reports["split"]), "wrong CP width")
     result = {
         "source_order": reports["split"][0].get("source_order", "contiguous"),
+        "dispatch_transport": reports["split"][0].get("dispatch_transport", "mte"),
         "combine_transport": reports["split"][0].get("combine_transport", "mte"),
         "cp": args.cp,
         "dp": DP // args.cp,

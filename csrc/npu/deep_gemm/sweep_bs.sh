@@ -21,6 +21,7 @@ case "$NATIVE_DG_COMBINE_TRANSPORT" in
 esac
 echo "Native EP8 Combine=$NATIVE_DG_COMBINE_TRANSPORT"
 export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
+export AFD_DG_DISPATCH_TRANSPORT="${AFD_DG_DISPATCH_TRANSPORT:-mte}"
 export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
 export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
 case "$AFD_DG_FFN_PROFILE" in
@@ -31,7 +32,11 @@ grep -q '^FFN_PROFILE_OK ' "$root/offline.log" || {
     echo 'Rebuild BS_BUILD with build_sweep.sh for FFN pipeline support' >&2
     exit 1
 }
-echo "AFD_DG_FFN_PROFILE=$AFD_DG_FFN_PROFILE AFD_DG_SOURCE_ORDER=$AFD_DG_SOURCE_ORDER AFD_DG_COMBINE_TRANSPORT=$AFD_DG_COMBINE_TRANSPORT"
+echo "AFD_DG_FFN_PROFILE=$AFD_DG_FFN_PROFILE AFD_DG_SOURCE_ORDER=$AFD_DG_SOURCE_ORDER AFD_DG_DISPATCH_TRANSPORT=$AFD_DG_DISPATCH_TRANSPORT AFD_DG_COMBINE_TRANSPORT=$AFD_DG_COMBINE_TRANSPORT"
+case "$AFD_DG_DISPATCH_TRANSPORT" in
+    mte|urma) ;;
+    *) echo "AFD_DG_DISPATCH_TRANSPORT must be mte or urma" >&2; exit 2 ;;
+esac
 case "$AFD_DG_COMBINE_TRANSPORT" in
     mte|urma) ;;
     *) echo "Expected mte or urma" >&2; exit 2 ;;
@@ -40,8 +45,8 @@ case "$AFD_DG_SOURCE_ORDER" in
     contiguous|interleaved) ;;
     *) echo "Expected contiguous or interleaved" >&2; exit 2 ;;
 esac
-grep -q '^FFN_COMBINE_TRANSPORT_OK ' "$root/offline.log" || {
-    echo 'Rebuild BS_BUILD with build_sweep.sh for Combine transport support' >&2
+grep -q '^FFN_DISPATCH_TRANSPORT_OK ' "$root/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for separate Dispatch and Combine transports' >&2
     exit 1
 }
 for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do

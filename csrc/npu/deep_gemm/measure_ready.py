@@ -305,6 +305,7 @@ def worker(args: argparse.Namespace) -> None:
             weights=case.record["weights"],
             ffn_profile=case.buf.ffn_profile,
             source_order=case.buf.source_order,
+            dispatch_transport=case.buf.dispatch_transport,
             combine_transport=case.buf.combine_transport,
             extension=dg._C.__file__,
             times={},
@@ -336,6 +337,7 @@ def summary(args: argparse.Namespace) -> None:
         "warmup": args.warmup,
         "ticks": TICKS,
         "source_order": reports[0].get("source_order", "contiguous"),
+        "dispatch_transport": reports[0].get("dispatch_transport", "mte"),
         "combine_transport": reports[0].get("combine_transport", "mte"),
         "cases": {},
     }
@@ -385,6 +387,7 @@ def summary(args: argparse.Namespace) -> None:
                                     slots=width,
                                     f_rank=rank,
                                     source_order=result["source_order"],
+                                    dispatch_transport=result["dispatch_transport"],
                                     combine_transport=result["combine_transport"],
                                 )
                 for k in STAGES:

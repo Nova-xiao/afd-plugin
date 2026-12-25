@@ -312,6 +312,7 @@ def run(args):
             mode=args.mode,
             ffn_profile=not native and bench.case.buf.ffn_profile,
             source_order="native" if native else bench.case.buf.source_order,
+            dispatch_transport="mte" if native else bench.case.buf.dispatch_transport,
             combine_transport=("urma" if urma else "mte")
             if native
             else bench.case.buf.combine_transport,

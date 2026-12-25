@@ -23,6 +23,7 @@ if [[ ${2:-} != inside ]]; then
         -e NATIVE_DG_COMBINE_TRANSPORT="${NATIVE_DG_COMBINE_TRANSPORT:-mte}" \
         -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
         -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}" \
+        -e AFD_DG_DISPATCH_TRANSPORT="${AFD_DG_DISPATCH_TRANSPORT:-mte}" \
         -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}" \
         -e DP_BATCH_SIZES="${DP_BATCH_SIZES:-}" \
         -e AFD_STEPS="${AFD_STEPS:-120}" -e AFD_INITIAL_GIB="${AFD_INITIAL_GIB:-4}" \
@@ -94,7 +95,12 @@ if [[ $mode != native-* || $NATIVE_DG_COMBINE_TRANSPORT == urma ]]; then
     if [[ $mode != native-* ]]; then
         export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
         export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
+        export AFD_DG_DISPATCH_TRANSPORT="${AFD_DG_DISPATCH_TRANSPORT:-mte}"
         export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
+        case "$AFD_DG_DISPATCH_TRANSPORT" in
+            mte|urma) ;;
+            *) echo 'AFD_DG_DISPATCH_TRANSPORT must be mte or urma' >&2; exit 2 ;;
+        esac
         export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}"
         if [[ ! $AFD_DG_MERGE_LIMIT =~ ^[1-8]$ ]]; then
             echo "AFD_DG_MERGE_LIMIT must be in 1..8" >&2

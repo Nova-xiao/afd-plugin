@@ -34,18 +34,18 @@ CP 版本分别编译组宽 1、2、4。以下为三种配置在本次编译中�
 
 脚本检查扩展位置、编译架构、头文件目录、ELF 算子元数据和二次缓存命中。通过标志为 `ASYNC_BUILD_OK dav-3510 cp=1,2,4 cold=9 reuse=9 npu_initialized=False`。离线检查不加载或运行内核。
 
-## 验证 URMA Combine
+## 验证 URMA Dispatch 与 Combine
 
-升级后完整构建一次主机扩展。默认 `mte`，设置 `AFD_DG_COMBINE_TRANSPORT=urma` 可在启动时切换。Python 调用可显式传 `AsyncMegaBuffer(..., combine_transport="urma")`，预编译时也可向 `precompile_async` 传入同名参数。所有 rank 须一致。两种传输各自缓存 FFN 设备内核，首次选择新模式会触发 JIT。需要支持 UBC_CTP 的八卡环境。
+升级后完整构建一次主机扩展。默认 `mte`，`AFD_DG_DISPATCH_TRANSPORT` 和 `AFD_DG_COMBINE_TRANSPORT` 可独立设置为 `urma`。Python 调用可显式传 `AsyncMegaBuffer(..., dispatch_transport="urma", combine_transport="urma")`，预编译时也可向 `precompile_async` 传入同名参数。所有 rank 须一致。四种组合各自缓存 FFN 设备内核，首次选择新模式会触发 JIT。需要支持 UBC_CTP 的八卡环境。
 
 ```bash
-export AFD_DG_COMBINE_TRANSPORT=urma
+export AFD_DG_DISPATCH_TRANSPORT=urma AFD_DG_COMBINE_TRANSPORT=urma
 bash csrc/npu/deep_gemm/build_async.sh
 bash csrc/npu/deep_gemm/compare_cp.sh
-unset AFD_DG_COMBINE_TRANSPORT
+unset AFD_DG_DISPATCH_TRANSPORT AFD_DG_COMBINE_TRANSPORT
 ```
 
-检查 `cp_metrics.zip` 各组的 `equal_summary.json`，确认 `combine_transport=urma` 并通过与原版的逐元素比对。既有实测记录均为 MTE。64K 压测与 VA035 使用各自独立的构建。
+检查 `cp_metrics.zip` 各组的 `equal_summary.json`，确认 `dispatch_transport=urma` 和 `combine_transport=urma` 并通过与原版的逐元素比对。先验证单方向，再验证双向。64K 压测与 VA035 使用各自独立的构建。
 
 ## 运行时切换来源顺序
 

@@ -177,7 +177,16 @@ def preflight(native):
             getattr(dg._C, "_async_profile_words", None) == 32,
             "Rebuild the FFN extension with bash afd_va035_offline.sh build",
         )
+        check(
+            hasattr(dg._C._AsyncEndpoint, "urma_dispatch"),
+            "Missing Dispatch transport support. Rerun bash afd_va035_offline.sh build",
+        )
         profiling = spec.profile_enabled()
+        dispatch = os.environ.get("AFD_DG_DISPATCH_TRANSPORT", "mte")
+        check(
+            dispatch in spec.DISPATCH_TRANSPORTS,
+            f"AFD_DG_DISPATCH_TRANSPORT must be one of {spec.DISPATCH_TRANSPORTS}",
+        )
         transport = os.environ["AFD_DG_COMBINE_TRANSPORT"]
         check(
             transport in spec.COMBINE_TRANSPORTS,
@@ -206,6 +215,8 @@ def preflight(native):
             limit,
             "source_order",
             order,
+            "dispatch_transport",
+            dispatch,
             "combine_transport",
             transport,
             "ffn_profile",
@@ -285,7 +296,9 @@ def preflight(native):
     )
     if native:
         signature["dg_build"] = dict(
-            combine_transport=native_transport, bundled=bundled
+            dispatch_transport="mte",
+            combine_transport=native_transport,
+            bundled=bundled,
         )
     else:
         # The fixed workspace and receipt sizes allow reusing the KV budget
@@ -295,6 +308,7 @@ def preflight(native):
             rows_per_slot=spec.CAPACITY,
             merge_capacity=dg._C._async_merge_capacity,
             bytes_per_rank=spec.NBYTES,
+            dispatch_transport=dispatch,
             combine_transport=transport,
             ffn_profile=profiling,
         )
@@ -524,6 +538,7 @@ def record_benchmark(results, native, reports):
                 dict(
                     run=data["run"],
                     baseline=label,
+                    dispatch_transport=data.get("dispatch_transport", "mte"),
                     transport=data["combine_transport"],
                     segment=segment,
                     samples=stats["samples"],
@@ -571,6 +586,7 @@ def summary(mode, native, signature):
             for op in ("prefill", "packed_qkv", "packed_c2", "mqa", "topk", *workspaces)
         }
     results["dg_build"] = attrs["dg_build"]
+    results["dispatch_transport"] = attrs["dg_build"]["dispatch_transport"]
     results["combine_transport"] = attrs["dg_build"]["combine_transport"]
     if native and results["combine_transport"] == "urma":
         counts = [r["native_urma_launches"] for r in reports]
@@ -578,6 +594,10 @@ def summary(mode, native, signature):
     if not native:
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check_dg_drain(reports, ffn)
+        check(
+            all(f["dispatch_transport"] == results["dispatch_transport"] for f in ffn),
+            "FFN Dispatch transport mismatch",
+        )
         check(
             all(f["combine_transport"] == results["combine_transport"] for f in ffn),
             "FFN Combine transport mismatch",
@@ -634,6 +654,7 @@ def summary(mode, native, signature):
                     mbt=shape["mbt"],
                     merge_limit=results["merge_limit"],
                     source_order=results["source_order"],
+                    dispatch_transport=results["dispatch_transport"],
                     combine_transport=results["combine_transport"],
                 )
             results["ffn_pipeline"] = "ffn_pipeline.csv"

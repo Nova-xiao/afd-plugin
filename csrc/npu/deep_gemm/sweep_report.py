@@ -258,6 +258,7 @@ def report(paths, out):
     variants = {
         (
             rank.get("source_order", "contiguous"),
+            rank.get("dispatch_transport", "mte"),
             rank.get("combine_transport", "mte"),
             rank.get("ffn_profile", False),
         )
@@ -268,9 +269,11 @@ def report(paths, out):
     }
     check(
         len(variants) <= 1,
-        "mixed DG source orders, Combine transports or FFN profile modes",
+        "mixed DG source orders, Dispatch/Combine transports or FFN profile modes",
     )
-    order, transport, profile = next(iter(variants), ("native", "native", False))
+    order, dispatch, transport, profile = next(
+        iter(variants), ("native", "mte", "native", False)
+    )
     ep8 = {
         rank.get("combine_transport", "native")
         for src in sources
@@ -281,7 +284,14 @@ def report(paths, out):
     check(len(ep8) <= 1, "mixed Native EP8 Combine transports")
     native_paths = {"ep4": "mte", "ep8": next(iter(ep8), "mte")}
     pipeline = PipelineReport()
-    print("DG source order", order, "Combine transport", transport)
+    print(
+        "DG source order",
+        order,
+        "Dispatch transport",
+        dispatch,
+        "Combine transport",
+        transport,
+    )
     references = [src["ep4"] for src in sources if "ep4" in src]
     check(len(references) == 1, "supply a single complete native ep4 reference")
     result, rounds, pairs, separate = [], [], [], []
@@ -323,6 +333,7 @@ def report(paths, out):
                                     rows_per_A=n,
                                     f_rank=f_rank,
                                     source_order=order,
+                                    dispatch_transport=dispatch,
                                     combine_transport=transport,
                                 )
                 item, _ = aggregate(group, mode, n, local)
@@ -351,6 +362,7 @@ def report(paths, out):
         for record in records:
             split = record["mode"].startswith("cp")
             record["source_order"] = order if split else "native"
+            record["dispatch_transport"] = dispatch if split else "mte"
             record["combine_transport"] = (
                 transport if split else native_paths[record["mode"]]
             )
@@ -374,6 +386,7 @@ def report(paths, out):
                         mode=rec["mode"],
                         source_order=order,
                         ffn_profile=profile,
+                        dispatch_transport=dispatch,
                         combine_transport=transport,
                         rows=n,
                         global_tokens=4 * n,
@@ -402,6 +415,7 @@ def report(paths, out):
                 dict(
                     source_order=order,
                     ffn_profile=profile,
+                    dispatch_transport=dispatch,
                     combine_transport=transport,
                     input_rows_per_claim=cp * rec["rows"],
                     mode=rec["mode"],

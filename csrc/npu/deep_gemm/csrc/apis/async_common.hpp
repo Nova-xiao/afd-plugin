@@ -17,14 +17,19 @@ struct Endpoint {
     const float clamp;
     uint32_t merge_limit = 1;
     bool interleaved = false;
-    void* combine_channels = nullptr;
+    void* channels = nullptr;
+    bool urma_dispatch = false;
+    bool urma_combine = false;
 
-    void init_urma(const UrmaChannels::ExchangePorts& exchange_ports) {
-        DJ_HOST_ASSERT(combine_channels == nullptr && layers.empty());
-        // Each AIV1 owns one send queue. All ranks also expose a registered peer buffer.
-        handle.registration->init_urma(kNumAICores, exchange_ports);
-        combine_channels = handle.registration->urma->device_channels;
-        DJ_HOST_ASSERT(combine_channels != nullptr);
+    void init_urma(const UrmaChannels::ExchangePorts& exchange_ports, bool dispatch, bool combine) {
+        DJ_HOST_ASSERT(channels == nullptr && layers.empty() && (dispatch || combine));
+        // The channel table starts with one mapping per peer. Use independent
+        // SQ/CQ pairs for each active direction, with one writer per AIV1.
+        handle.registration->init_urma(kNumAICores * (dispatch + combine), exchange_ports);
+        channels = handle.registration->urma->device_channels;
+        DJ_HOST_ASSERT(channels != nullptr);
+        urma_dispatch = dispatch;
+        urma_combine = combine;
     }
 
     void set_merge_limit(uint32_t limit) {

@@ -197,12 +197,16 @@ def one(ranks, cp, n, previous):
 def report(path, out, prior):
     runs, head, _ = read(path)
     variants = {
-        (r.get("source_order", "contiguous"), r.get("combine_transport", "mte"))
+        (
+            r.get("source_order", "contiguous"),
+            r.get("dispatch_transport", "mte"),
+            r.get("combine_transport", "mte"),
+        )
         for ranks in runs.values()
         for r in ranks.values()
     }
-    check(len(variants) == 1, "mixed DG source orders or Combine transports")
-    source_order, combine_transport = variants.pop()
+    check(len(variants) == 1, "mixed DG source orders or Dispatch/Combine transports")
+    source_order, dispatch_transport, combine_transport = variants.pop()
     previous = load(prior) if prior else None
     out.mkdir(exist_ok=True, parents=True)
     comparisons = []
@@ -240,6 +244,7 @@ def report(path, out, prior):
     ]:
         for item in items:
             item["dg_source_order"] = source_order
+            item["dg_dispatch_transport"] = dispatch_transport
             item["dg_combine_transport"] = combine_transport
         save(out / f"{name}.csv", items)
     print(
