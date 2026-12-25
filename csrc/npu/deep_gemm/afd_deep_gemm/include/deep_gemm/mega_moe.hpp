@@ -807,8 +807,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     urma::Jetty<kConfig.num_ranks, 1, wqes_per_stage, kCommDone> jetty(
         queue, reinterpret_cast<__ubuf__ uint64_t*>(wqe_addr), combine_channels, rank_idx, core_idx);
     if (queue->sq_depth <= kNumCompletionMBlocks * rows_per_core + 4) {
-        __asc_aicore::printf("Native URMA Combine SQ too small rank=%u depth=%u
-", rank_idx, queue->sq_depth);
+        __asc_aicore::printf("Native URMA Combine SQ too small rank=%u depth=%u\n", rank_idx, queue->sq_depth);
         trap();
     }
     jetty.begin_stage(queue->head);
