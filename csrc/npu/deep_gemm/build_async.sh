@@ -36,6 +36,8 @@ check(hasattr(dg._C._AsyncEndpoint, "interleaved"), "rebuild host extension with
 print("HOST_OK", dg._C.__file__, dg._C._async_dims)
 check(hasattr(dg._C._AsyncEndpoint, "init_urma"), "rebuild host extension with build_async.sh")
 check(getattr(dg._C, "_async_profile_words", 0) == 32, "rebuild host extension with build_async.sh")
+check(hasattr(dg._C._AsyncEndpoint, "detail_profile_words"), "rebuild for FFN trace support")
+print("FFN_DETAIL_OK")
 print("FFN_PROFILE_OK", os.environ.get("AFD_DG_FFN_PROFILE", "0"))
 print("FFN_SOURCE_ORDER_OK")
 check(hasattr(dg._C._AsyncEndpoint, "set_comm_rows"), "rebuild for FFN row limits")

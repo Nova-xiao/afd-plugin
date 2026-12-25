@@ -15,6 +15,7 @@ static void register_apis(py::module_& m) {
         .def("inputs", &Endpoint::inputs)
         .def("bind", &Endpoint::bind)
         .def("send", &async_attn_send::send)
+        .def("detail_profile_words", &Endpoint::detail_profile_words)
         .def("set_comm_rows", &Endpoint::set_comm_rows)
         .def("set_combine_inflight_groups", &Endpoint::set_combine_inflight_groups)
         .def("set_merge_limit", &Endpoint::set_merge_limit)
@@ -30,7 +31,7 @@ static void register_apis(py::module_& m) {
     m.attr("_async_workspace_bytes") = py::make_tuple(kABytes, kFBytes<1>, kFBytes<2>, kFBytes<4>);
     m.def("_async_ticket", &ticket);
     m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width,
-                                   bool dispatch, bool combine, bool profile, uint32_t dispatch_rows,
+                                   bool dispatch, bool combine, uint32_t profile, uint32_t dispatch_rows,
                                    uint32_t combine_rows, uint32_t combine_groups) {
         DJ_HOST_ASSERT(arch > 0 && valid_width(width));
         auto compiler = make_jit(version, root, arch);

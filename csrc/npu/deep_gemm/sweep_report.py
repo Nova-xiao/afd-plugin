@@ -333,6 +333,8 @@ def report(paths, out):
                                 pipeline.add(
                                     record,
                                     mode=mode,
+                                    run=run,
+                                    ffn_profile=profile,
                                     rows_per_A=n,
                                     f_rank=f_rank,
                                     source_order=order,

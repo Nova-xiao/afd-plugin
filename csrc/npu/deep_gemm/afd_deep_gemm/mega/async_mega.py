@@ -30,11 +30,17 @@ Pair = tuple[torch.Tensor, torch.Tensor]
 Layer = tuple[Pair, Pair]
 
 
-def profile_enabled() -> bool:
+def profile_level(*, collective: bool = False) -> int:
     value = os.environ.get("AFD_DG_FFN_PROFILE", "0")
-    if value not in ("0", "1"):
-        raise ValueError("AFD_DG_FFN_PROFILE must be 0 or 1")
-    return value == "1"
+    if value in ("0", "1", "2"):
+        return int(value)
+    if collective:
+        return -1  # Encoded as zero for the joint configuration check.
+    raise ValueError("AFD_DG_FFN_PROFILE must be 0, 1 or 2")
+
+
+def profile_enabled() -> bool:
+    return profile_level() != 0
 
 
 def comm_rows_per_step(
@@ -153,7 +159,7 @@ class AsyncMegaBuffer:
             source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "contiguous")
         dispatch = selected_dispatch(dispatch_transport)
         transport = selected_transport(combine_transport)
-        self.ffn_profile = profile_enabled()
+        self.ffn_profile = profile_level(collective=True)
         self.dispatch_rows_per_step, self.combine_rows_per_step = comm_rows_per_step(
             dispatch_rows_per_step, combine_rows_per_step, collective=True
         )
@@ -161,7 +167,7 @@ class AsyncMegaBuffer:
             transport, combine_inflight_groups, collective=True
         )
         config = [
-            1 + int(self.ffn_profile),
+            1 + self.ffn_profile,
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
             if source_order in SOURCE_ORDERS
@@ -196,7 +202,8 @@ class AsyncMegaBuffer:
             self._barrier("comm")
         if 0 in config or any(item != config for item in agreed):
             raise ValueError(
-                "Ranks must agree on AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
+                "Ranks must agree on AFD_DG_FFN_PROFILE (0/1/2), "
+                "attn_ranks_per_dp (1/2/4), "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
                 f"AFD_DG_DISPATCH_TRANSPORT {DISPATCH_TRANSPORTS}, "
                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
@@ -267,6 +274,13 @@ class AsyncMegaBuffer:
         self.endpoint.bind(list(layers))
         torch.npu.synchronize()
         self.layers = len(layers)
+
+    @property
+    def profile_words(self) -> int:
+        """Size after set_merge_limit, including worst-case expert skew."""
+        if self.ffn_profile == 2:
+            return self.endpoint.detail_profile_words()
+        return _C._async_profile_words
 
     def check_active(self) -> None:
         if self.closed or not self.layers or self.device != torch.npu.current_device():

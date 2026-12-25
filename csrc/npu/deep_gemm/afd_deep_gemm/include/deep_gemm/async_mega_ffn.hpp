@@ -587,6 +587,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         return mask;
     };
     const auto initial_sources = pending_sources();
+    FfnDetail detail{.enabled = kDetail && core_idx == 0};
     const auto loop_start = cycle();
     uint64_t half_sources = 0, first_pull = 0, last_pull = 0, first_push = 0, last_push = 0;
     uint64_t pull_issue = 0, push_issue = 0, pull_busy = 0, output_missing = 0, cq_missing = 0, loops = 0;
@@ -598,9 +599,15 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         // completion covers both payloads for one nonempty block on this core.
         if (reads->completed != reads->completions) {
             const uint32_t previous = reads->completed;
-            if (reader.poll() != previous) {
+            auto poll_mark = detail.now();
+            const bool read_done = reader.poll() != previous;
+            detail.lap(poll_mark, FfnDetail::PullPoll);
+            if (read_done) {
+                if constexpr (kDetail)
+                    detail.pulled = true;
                 asc_sync_data_barrier(DSB_DDR);
                 publish_block_progress(layout::kDispatched, read_blocks[previous % kReadWindow]);
+                detail.lap(poll_mark, FfnDetail::PullPublish);
             } else if constexpr (kProfile) {
                 ++read_cq_missing;
             }
@@ -610,15 +617,18 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 #endif
         if (pull.m_idx_in_block == core_idx) {
             // Reuse input rows after all Linear1 N-blocks finish
+            auto check_mark = detail.now();
             if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
                     not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear1Ready,
                                                         num_shared_m_blocks + pull.pool_block_idx - kConfig.get_num_ring_blocks(),
                                                         kConfig.get_num_linear1_n_blocks())) {
+                detail.lap(check_mark, FfnDetail::PullCheck);
                 if constexpr (kProfile)
                     ++pull_busy;
                 return;
             }
 
+            detail.lap(check_mark, FfnDetail::PullCheck);
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &pull.expert_m_begin);
             if constexpr (width > 1) {
                 const auto ends = kWorkspace.expert_src_m_end.get_ptr(
@@ -636,9 +646,13 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                     pull.src_m_idx = static_cast<uint64_t>(pull.expert_m_begin + core_idx) * pull.src_m_stride % rows;
                 }
             }
+            detail.lap(check_mark, FfnDetail::PullPrefix);
         }
 
         const auto pull_begin = cycle();
+        auto pull_mark = pull_begin;
+        if constexpr (kDetail)
+            detail.pulled = true;
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumDispatchRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = pull.m_idx_in_block;
             pull.m_idx_in_block += kNumAICores;
@@ -668,6 +682,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 &inputs[member]->record[pull.expert.local_expert_idx][merged_row - begin]);
             const uint32_t token_topk_idx = static_cast<uint32_t>(token_metadata);
             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
+            detail.lap(pull_mark, FfnDetail::PullRoute);
 
 #if AFD_DG_URMA_DISPATCH
             const uint32_t lane = member_lane<Group>(selection, member);
@@ -678,11 +693,13 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden), kConfig.hidden);
             reads->head = reader.read_at(reads->head, lane / kSlots, base + kA.input.acts.sf.offset + row * sf_bytes,
                 kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs), sf_bytes);
+            detail.lap(pull_mark, FfnDetail::PullRead);
 #else
             const auto remote_base = sources[member];
             const uint32_t stage_idx = pull.stage_idx;
             pull.stage_idx = (pull.stage_idx + 1) % kNumPullStages;
             wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+            detail.lap(pull_mark, FfnDetail::PullReuse);
             // Pull token data and scales
             copy_gm_to_ub(ub_pull_token[stage_idx], kA.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
                           kConfig.hidden, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
@@ -691,9 +708,11 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                           1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
                           kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+            detail.lap(pull_mark, FfnDetail::PullLoad);
 
             // Stage routed inputs
             wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+            detail.lap(pull_mark, FfnDetail::PullFull);
             copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden),
                           ub_pull_token[stage_idx].ptr(), 1, kConfig.hidden,
                           kConfig.hidden, kWriteThroughShare);
@@ -701,6 +720,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                           ub_pull_sf[stage_idx].ptr(), 1, kConfig.num_input_sf_pairs,
                           kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
             notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+            detail.lap(pull_mark, FfnDetail::PullStore);
 #endif
 
             const uint64_t combine_m_idx = kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
@@ -708,6 +728,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             // Copy route weights as FP32 bits while DMA runs
             asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, pool_m_idx), static_cast<uint32_t>(token_metadata >> 32));
             asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (member << 24));
+            detail.lap(pull_mark, FfnDetail::PullMetadata);
         }
 
 #if AFD_DG_URMA_DISPATCH
@@ -718,9 +739,13 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 reader.append_checkpoint(reads->head);
                 reader.advance_checkpoint();
                 reader.flush_stage();
+                detail.lap(pull_mark, FfnDetail::PullFlush);
                 reader.begin_stage(reads->head);
+                detail.lap(pull_mark, FfnDetail::PullCredit);
                 reader.commit();
+                detail.lap(pull_mark, FfnDetail::PullCommit);
                 asc_sync_data_barrier(DSB_DDR);
+                detail.lap(pull_mark, FfnDetail::PullBarrier);
             } else {
                 // A short expert block may assign no rows to this core.
                 publish_block_progress(layout::kDispatched, block);
@@ -736,7 +761,9 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         }
         if (pull.m_idx_in_block >= pull.valid_m) {
 #if !AFD_DG_URMA_DISPATCH
+            auto publish_mark = detail.now();
             publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
+            detail.lap(publish_mark, FfnDetail::PullPublish);
 #endif
             ++ pull.pool_block_idx;
             if constexpr (kProfile) {
@@ -776,8 +803,12 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         const uint32_t pool_block_idx = epi.task_idx / num_n_blocks;
 
         if (not is_linear1) {
+            if constexpr (kDetail)
+                detail.epilogue = 2;
             // Wait for Linear2 stores and return FIX credit
+            auto fix_mark = detail.now();
             wait_intra_block<PIPE_S, 1>(kLinear2Full, epi.num_completed_gemms % kNumEpilogueStages);
+            detail.lap(fix_mark, FfnDetail::Linear2Fix);
             notify_intra_block<PIPE_S, 1>(kLinear2Empty, epi.num_completed_gemms % kNumEpilogueStages);
         } else {
             // Reuse Linear2 inputs after all output N-blocks finish
@@ -793,6 +824,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             const uint32_t stage_idx = epi.m_idx_in_block / STORE_BLOCK_M;
             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
+            auto input_mark = detail.now();
             // Load route weights and wait for FIX
             if (not is_shared) {
                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
@@ -806,6 +838,9 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             if (not is_shared)
                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
 
+            detail.lap(input_mark, FfnDetail::ActivationInput);
+            if constexpr (kDetail)
+                detail.epilogue = 1;
             // Apply SwiGLU and quantize one epilogue stage in place
             const auto ub_input = ub_accum[stage_idx].ptr();
             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
@@ -878,10 +913,36 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         // tail to that NOP, even if later groups have already been submitted.
         const uint32_t completed = queue->completed;
         if (completed != queue->completions) {
-            if (jetty.poll() != completed) {
+            auto poll_mark = detail.now();
+            const bool write_done = jetty.poll() != completed;
+            detail.lap(poll_mark, FfnDetail::PushPoll);
+            if constexpr (kDetail) {
+                if (detail.enabled) {
+                    if (!detail.first_probe)
+                        detail.first_probe = poll_mark - loop_start;
+                    if (!write_done)
+                        detail.last_miss = poll_mark - loop_start;
+                }
+            }
+            if (write_done) {
+                const auto observed = poll_mark;
                 asc_sync_data_barrier(DSB_DDR);
                 push.retired_blocks = min(push.retired_blocks + kNumCompletionMBlocks, num_routed_m_blocks);
                 publish_block_progress(layout::kCombineSent, push.retired_blocks - 1);
+                detail.lap(poll_mark, FfnDetail::PushPublish);
+                if constexpr (kDetail) {
+                    detail.pushed = true;
+                    if (detail.enabled) {
+                        const auto group = (push.retired_blocks - 1) / kNumCompletionMBlocks;
+                        const auto dst = profile + kDetailHeader + group * kGroupWords;
+                        asc_store_dev(dst + 2, observed - loop_start);
+                        asc_store_dev(dst + 3, poll_mark - loop_start);
+                        detail.snapshot(dst + 4 + FfnDetail::kSnapshotWords, push_issue, cq_missing, write_window_full);
+                        asc_store_dev(dst + kGroupWords - 2, detail.first_probe);
+                        asc_store_dev(dst + kGroupWords - 1, detail.last_miss);
+                        detail.first_probe = detail.last_miss = 0;
+                    }
+                }
             } else {
                 const bool full = queue->completions - completed >= kWriteWindow;
                 if constexpr (kProfile) {
@@ -893,16 +954,21 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             }
         }
 #endif
+        auto check_mark = detail.now();
         if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
                 not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
                                                     num_shared_m_blocks + push.pool_block_idx,
                                                     kConfig.get_num_linear2_n_blocks()))) {
+            detail.lap(check_mark, FfnDetail::PushCheck);
             if constexpr (kProfile)
                 output_missing += push.pool_block_idx < num_routed_m_blocks;
             return;
         }
 
+        detail.lap(check_mark, FfnDetail::PushCheck);
         const auto push_begin = cycle();
+        auto push_mark = push_begin;
+        bool sealed = false, expect_ack = false;
         const uint32_t pool_block_idx = push.pool_block_idx;
         if (push.m_idx_in_block == core_idx)
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
@@ -915,6 +981,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
+            detail.lap(push_mark, FfnDetail::PushRoute);
 
 #if AFD_DG_URMA_COMBINE
             // URMA needs a registered peer-relative offset, not a UBMEM VA.
@@ -923,23 +990,28 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             const uint64_t dst_offset = slot_offset(lane % kSlots) + kA.combine_input.offset +
                                         static_cast<uint64_t>(combine_m_idx) * row_bytes;
             queue->head = jetty.write_at(queue->head, lane / kSlots, dst_offset, src, row_bytes);
+            detail.lap(push_mark, FfnDetail::PushWrite);
 #else
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages)
                 push.stage_idx = 0;
             // Load a BF16 output row
             asc_lock(PIPE_MTE2, stage_idx);
+            detail.lap(push_mark, FfnDetail::PushLoadLock);
             copy_gm_to_ub(ub_push_token[stage_idx], src,
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
+            detail.lap(push_mark, FfnDetail::PushLoad);
 
             const auto dst = kA.combine_input.get_ptr(width == 1 ? sources[0] : sources[combine_metadata >> 24], static_cast<uint64_t>(combine_m_idx) * kHidden);
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
             asc_lock(PIPE_MTE3, stage_idx);
+            detail.lap(push_mark, FfnDetail::PushStoreLock);
             copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
                           kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
+            detail.lap(push_mark, FfnDetail::PushStore);
 #endif
         }
 
@@ -967,14 +1039,24 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 publish_block_progress(layout::kCombineSent, push.retired_blocks - 1);
             }
             jetty.flush_stage();
+            detail.lap(push_mark, FfnDetail::PushFlush);
             // The single stage's MTE3 -> S credit retires all SQ stores before the doorbell.
             jetty.begin_stage(queue->head);
+            detail.lap(push_mark, FfnDetail::PushCredit);
             jetty.commit();
+            detail.lap(push_mark, FfnDetail::PushCommit);
             asc_sync_data_barrier(DSB_DDR);
+            detail.lap(push_mark, FfnDetail::PushBarrier);
+            if constexpr (kDetail)
+                expect_ack = checkpoint && push.retired_blocks < push.pool_block_idx;
 #else
-            if (checkpoint)
+            if (checkpoint) {
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
+                detail.lap(push_mark, FfnDetail::PushPublish);
+            }
 #endif
+            if constexpr (kDetail)
+                sealed = checkpoint;
         }
         if constexpr (kProfile) {
             const auto now = cycle();
@@ -982,13 +1064,45 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 first_push = push_begin - loop_start;
             last_push = now - loop_start;
             push_issue += now - push_begin;
+            if constexpr (kDetail) {
+                detail.pushed = true;
+                if (detail.enabled && push.pool_block_idx != pool_block_idx) {
+                    // The first finished block marks the first post, not the
+                    // first row staged in UB. MTE has no remote CQ event.
+                    if (pool_block_idx % kNumCompletionMBlocks == 0)
+                        detail.first_post = last_push;
+                    if (sealed) {
+                        const auto dst = profile + kDetailHeader + (pool_block_idx / kNumCompletionMBlocks) * kGroupWords;
+                        asc_store_dev(dst, detail.first_post);
+                        asc_store_dev(dst + 1, last_push);
+                        detail.snapshot(dst + 4, push_issue, cq_missing, write_window_full);
+                        if (!expect_ack) {
+                            asc_store_dev(dst + 2, uint64_t{0});
+                            asc_store_dev(dst + 3, uint64_t{0});
+                            #pragma unroll
+                            for (uint32_t i = 4 + FfnDetail::kSnapshotWords; i < kGroupWords; ++i)
+                                asc_store_dev(dst + i, uint64_t{0});
+                        }
+                    }
+                }
+            }
         }
     };
 
     comm::wait_until([&]() __aicore__ {
         if constexpr (kProfile)
             ++loops;
+        if constexpr (kDetail) {
+            detail.pulled = detail.pushed = false;
+            detail.epilogue = 0;
+        }
+        const auto turn = detail.now();
         advance_epilogue();
+        const auto after_epi = detail.now();
+        if constexpr (kDetail) {
+            if (detail.enabled && detail.epilogue)
+                detail.totals[detail.epilogue == 1 ? FfnDetail::Activation : FfnDetail::Linear2] += after_epi - turn;
+        }
 #if AFD_DG_URMA_DISPATCH
         if (pull.pool_block_idx < num_routed_m_blocks || reads->completed != reads->completions)
             advance_dispatch_pull();
@@ -996,7 +1110,33 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         if (pull.pool_block_idx < num_routed_m_blocks)
             advance_dispatch_pull();
 #endif
+        if constexpr (kDetail) {
+            if (detail.enabled && detail.pulled)
+                detail.totals[FfnDetail::Dispatch] += cycle() - after_epi;
+        }
+        const auto full_before = write_window_full;
         advance_combine_push();
+        if constexpr (kDetail) {
+            // An empty turn made no software progress on any of the three paths.
+            // It can still overlap DMA. DrainOnly excludes read CQ polling.
+            if (detail.enabled && !detail.epilogue && !detail.pulled && !detail.pushed) {
+                const auto duration = cycle() - turn;
+                detail.totals[FfnDetail::Idle] += duration;
+                ++detail.totals[FfnDetail::IdleTurns];
+                if (write_window_full != full_before)
+                    detail.totals[FfnDetail::FullIdle] += duration;
+#if AFD_DG_URMA_COMBINE
+                if (epi.phase == sched::BlockPhase::kDone && pull.pool_block_idx == num_routed_m_blocks &&
+#if AFD_DG_URMA_DISPATCH
+                    reads->completed == reads->completions &&
+#endif
+                    push.pool_block_idx == num_routed_m_blocks && queue->completed != queue->completions) {
+                    detail.totals[FfnDetail::DrainOnly] += duration;
+                    ++detail.totals[FfnDetail::DrainTurns];
+                }
+#endif
+            }
+        }
 #if AFD_DG_URMA_DISPATCH
         if (pull.pool_block_idx != num_routed_m_blocks || reads->completed != reads->completions)
             return false;
@@ -1034,6 +1174,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             asc_store_dev(profile + 29, read_cq_missing);
             asc_store_dev(profile + 30, peak_write_groups);
             asc_store_dev(profile + 31, write_window_full);
+            detail.finish(profile, num_routed_m_blocks);
         }
     }
 }
@@ -1083,8 +1224,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
                 asc_store_dev(profile + 26, static_cast<uint64_t>(count));
                 asc_store_dev(profile + 27, static_cast<uint64_t>(layer(tag)));
                 asc_store_dev(profile + 28, static_cast<uint64_t>(member_count<CP>(selection)));
-                for (uint32_t i = 30; i < kProfileWords; ++i)
-                    asc_store_dev(profile + i, uint64_t{0});
+                // AIV1 owns words 29 onward, including zero counters on MTE.
             }
         }
     } else {

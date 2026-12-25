@@ -17,6 +17,79 @@ __aicore__ inline uint64_t cycle() {
     return 0;
 }
 
+// Level 2 samples AIV1 paired with AIC0. All stamps are local scalar
+// observations, without additional pipeline waits or completion polls.
+constexpr bool kDetail = AFD_DG_FFN_PROFILE == 2;
+struct FfnDetail {
+    // Offsets 32..69 in ffn_profile.py. The first 32 words keep the original ABI.
+    enum Metric : uint32_t {
+        PullRoute, PullReuse, PullLoad, PullFull, PullStore, PullRead, PullMetadata,
+        PullFlush, PullCredit, PullCommit, PullBarrier, PullPoll, PullPublish,
+        PushRoute, PushLoad, PushStore, PushWrite, PushFlush, PushCredit,
+        PushCommit, PushBarrier, PushPoll, PushPublish,
+        Activation, Linear2, Dispatch, Idle, IdleTurns, DrainOnly, DrainTurns,
+        PullCheck, PullPrefix, PushCheck, PushLoadLock, PushStoreLock,
+        ActivationInput, Linear2Fix, FullIdle, Count
+    };
+    static_assert(kProfileWords + Count + 2 == kDetailHeader);
+    static constexpr uint32_t kSnapshotWords = 13;
+    static_assert(kGroupWords == 6 + 2 * kSnapshotWords && layout::kNumCompletionMBlocks == 16);
+    bool enabled;
+    uint64_t totals[Count]{};
+    uint64_t first_post = 0;
+    uint64_t first_probe = 0, last_miss = 0;  // Only the oldest write group is polled.
+    bool pulled = false, pushed = false;
+    uint32_t epilogue = 0;
+
+    __aicore__ inline uint64_t now() const {
+        if constexpr (kDetail)
+            if (enabled)
+                return cycle();
+        return 0;
+    }
+
+    __aicore__ inline void lap(uint64_t& start, Metric metric) {
+        if constexpr (kDetail) {
+            if (enabled) {
+                const auto end = cycle();
+                totals[metric] += end - start;
+                start = end;
+            }
+        }
+    }
+
+    // Prefix snapshots allow overlapping groups without adding an inner
+    // per-pending-group loop. At ACK, index by retired blocks, never SQ head.
+    __aicore__ inline void snapshot(__gm__ uint64_t* dst, uint64_t push_issue,
+                                    uint64_t misses, uint64_t full) const {
+        asc_store_dev(dst, totals[Activation]);
+        asc_store_dev(dst + 1, totals[Linear2]);
+        asc_store_dev(dst + 2, totals[Dispatch]);
+        asc_store_dev(dst + 3, push_issue);
+        asc_store_dev(dst + 4, totals[Idle]);
+        asc_store_dev(dst + 5, totals[IdleTurns]);
+        asc_store_dev(dst + 6, misses);
+        asc_store_dev(dst + 7, totals[PushPoll]);
+        asc_store_dev(dst + 8, full);
+        asc_store_dev(dst + 9, totals[DrainOnly]);
+        asc_store_dev(dst + 10, totals[ActivationInput]);
+        asc_store_dev(dst + 11, totals[Linear2Fix]);
+        asc_store_dev(dst + 12, totals[FullIdle]);
+    }
+
+    __aicore__ inline void finish(__gm__ uint64_t* profile, uint32_t blocks) const {
+        if constexpr (kDetail) {
+            if (enabled) {
+                #pragma unroll
+                for (uint32_t i = 0; i < Count; ++i)
+                    asc_store_dev(profile + kProfileWords + i, totals[i]);
+                asc_store_dev(profile + kDetailHeader - 2, uint64_t{ceil_div(blocks, layout::kNumCompletionMBlocks)});
+                asc_store_dev(profile + kDetailHeader - 1, uint64_t{2});
+            }
+        }
+    }
+};
+
 // CP1 packs up to eight physical (rank, slot) lanes in bits 0..23 and
 // their count in bits 24..31. Static CP groups retain their logical queue.
 constexpr uint32_t kLaneBits = 3;

@@ -31,6 +31,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     check_dg_receipts,
     unpack_dg_claims,
 )
+from csrc.npu.deep_gemm.ffn_profile import read_device_records
 
 RUN = Path(os.environ["AFD_RUN"])
 ROOT = Path(os.environ["MODEL_PATH"])
@@ -138,14 +139,21 @@ def standalone(
         if connector.ffn_profiles:
             # Keep launch order through idle/close returns, then strip those
             # records exactly as unpack_dg_claims does for claim_sizes.
-            raw = torch.stack(connector.ffn_profiles).cpu().tolist()
-            if len(raw) != len(claims) or any(
-                row[0] != i for i, row in enumerate(raw, 1)
-            ):
-                raise RuntimeError("FFN profile serial mismatch")
-            active = [
-                row for row, claim in zip(raw, claims, strict=True) if claim[0][0]
-            ]
+            if len(connector.ffn_profiles) != len(claims):
+                raise RuntimeError("FFN profile count mismatch")
+            active = []
+            # Bound temporary NPU space even at the largest merge limit.
+            batch = 256
+            for start in range(0, len(claims), batch):
+                end = start + batch
+                packed = torch.stack(connector.ffn_profiles[start:end])
+                rows = read_device_records(packed, claims[start:end])
+                for i, row in enumerate(rows, start):
+                    if row[0] != i + 1:
+                        raise RuntimeError("FFN profile serial mismatch")
+                    if claims[i][0][0]:
+                        active.append(row)
+                del packed
             if len(active) != len(sizes):
                 raise RuntimeError("FFN profile count mismatch")
             (RUN / f"pipeline-F{RANK}.json").write_text(

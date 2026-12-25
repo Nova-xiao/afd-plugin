@@ -27,7 +27,7 @@ from compare_equal import (
     report_error,
     sync,
 )
-from ffn_profile import PipelineReport
+from ffn_profile import PipelineReport, read_device_records
 
 WORLD = DP * 2
 TICKS = (2_000_000, 6_000_000)
@@ -120,7 +120,7 @@ class Ready:
         self.first_serial = self.serial + 1
         if not self.a and self.case.buf.ffn_profile:
             self.pipeline = torch.empty(
-                (calls, self.case.dg._C._async_profile_words),
+                (calls, self.case.buf.profile_words),
                 device="npu",
                 dtype=torch.int64,
             )
@@ -135,7 +135,7 @@ class Ready:
         self.ep.ffn(self.serial, receipt, row)
 
     def read_pipeline(self) -> list:
-        records = self.pipeline.cpu().tolist()
+        records = list(read_device_records(self.pipeline))
         check(
             [record[0] for record in records]
             == list(range(self.first_serial, self.serial + 1)),
@@ -389,6 +389,7 @@ def summary(args: argparse.Namespace) -> None:
                                 pipeline.add(
                                     record,
                                     mode=kind,
+                                    ffn_profile=result["ffn_profile"],
                                     rows_per_A=rows,
                                     slots=width,
                                     f_rank=rank,
@@ -457,6 +458,9 @@ def summary(args: argparse.Namespace) -> None:
             path = args.run / "ffn_pipeline.csv"
             pipeline.save(path)
             out.write(path, path.name)
+            if pipeline.level == 2:
+                for name in ("ffn_groups.csv.gz", "ffn_group_summary.csv"):
+                    out.write(args.run / name, name)
         for path in sorted(args.run.glob("rank*.json")):
             out.write(path, path.name)
     print("PASS DP1 CP4 EP4", args.run)

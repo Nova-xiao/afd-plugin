@@ -11,7 +11,7 @@ def async_mega_ffn(
     *,
     profile: torch.Tensor | None = None,
 ) -> None:
-    """Post one claim. Optional int64[32] profile output selects the instrumented JIT.
+    """Post one claim. Use an int64[buffer.profile_words] output to profile.
 
     The int32 receipt holds one or more (generation, lane, layer, rows, routes)
     records. Idle and close returns only initialize the first three profile words.

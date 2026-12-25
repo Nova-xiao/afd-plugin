@@ -190,7 +190,11 @@ def preflight(native):
             "Missing Combine window support. Rerun bash afd_va035_offline.sh build",
         )
         dispatch_rows, combine_rows = spec.comm_rows_per_step()
-        profiling = spec.profile_enabled()
+        check(
+            hasattr(dg._C._AsyncEndpoint, "detail_profile_words"),
+            "Rebuild for FFN traces with bash afd_va035_offline.sh build",
+        )
+        profiling = spec.profile_level()
         dispatch = os.environ.get("AFD_DG_DISPATCH_TRANSPORT", "mte")
         check(
             dispatch in spec.DISPATCH_TRANSPORTS,
@@ -680,6 +684,7 @@ def summary(mode, native, signature):
                     f,
                     records,
                     intervals or {"all": (0, sum(f["claim_sizes"]))},
+                    ffn_profile=results["dg_build"]["ffn_profile"],
                     mbt=shape["mbt"],
                     merge_limit=results["merge_limit"],
                     source_order=results["source_order"],
@@ -691,6 +696,9 @@ def summary(mode, native, signature):
                 )
             results["ffn_pipeline"] = "ffn_pipeline.csv"
             pipeline.save(RUN / results["ffn_pipeline"])
+            if pipeline.level == 2:
+                results["ffn_groups"] = "ffn_groups.csv.gz"
+                results["ffn_group_summary"] = "ffn_group_summary.csv"
     if mode.endswith("accuracy"):
         validate_accuracy(reports, results, native, identity)
     if mode == "full":

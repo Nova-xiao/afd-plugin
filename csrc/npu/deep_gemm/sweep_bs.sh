@@ -11,6 +11,7 @@ test -d "$BS_BUILD"
 root=$(realpath "$BS_BUILD")
 cache=$(sed -n 's/^OFFLINE_CACHE=//p' "$root/offline.log")
 test -d "$cache"
+mkdir -p build
 run=$(mktemp -d "$PWD/build/sweep.XXXXXXXX")
 echo "RUN_DIR=$run"
 echo "BS_BUILD=$root"
@@ -42,11 +43,11 @@ if [[ " ${BS_MODES:-} " == *" fanout "* ]]; then
 fi
 export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
 case "$AFD_DG_FFN_PROFILE" in
-    0|1) ;;
-    *) echo 'AFD_DG_FFN_PROFILE must be 0 or 1' >&2; exit 2 ;;
+    0|1|2) ;;
+    *) echo 'AFD_DG_FFN_PROFILE must be 0, 1 or 2' >&2; exit 2 ;;
 esac
-grep -q '^FFN_PROFILE_OK ' "$root/offline.log" || {
-    echo 'Rebuild BS_BUILD with build_sweep.sh for FFN pipeline support' >&2
+grep -q '^FFN_DETAIL_OK' "$root/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for detailed FFN profiling' >&2
     exit 1
 }
 echo "AFD_DG_FFN_PROFILE=$AFD_DG_FFN_PROFILE AFD_DG_SOURCE_ORDER=$AFD_DG_SOURCE_ORDER AFD_DG_DISPATCH_TRANSPORT=$AFD_DG_DISPATCH_TRANSPORT AFD_DG_COMBINE_TRANSPORT=$AFD_DG_COMBINE_TRANSPORT"
@@ -95,4 +96,7 @@ for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
     fi
     echo "DONE $mode"
 done
+if [[ "$AFD_DG_FFN_PROFILE" == 2 && -f "$run/ep4-0.json" ]] && compgen -G "$run/cp[124]-0.json" >/dev/null; then
+    python3 sweep_report.py "$run/raw.zip" --out "$run/stats" | tee "$run/report.log"
+fi
 echo "SWEEP_DONE $run"

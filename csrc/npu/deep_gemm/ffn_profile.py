@@ -1,6 +1,8 @@
 """Decode DG pipeline records after the run, without an NPU or torch."""
 
 import csv
+import gzip
+from array import array
 from collections import defaultdict
 from math import ceil
 
@@ -20,10 +22,82 @@ TIMES = (  # noqa: SIM905 - keep related elapsed times together.
 ).split()
 
 
+# Keep in device order (FfnDetail::Metric and FfnDetail::snapshot).
+DETAIL_FIELDS = (  # noqa: SIM905
+    "pull_route pull_reuse pull_load pull_full pull_store pull_read pull_metadata "
+    "pull_flush pull_credit pull_commit pull_barrier pull_poll pull_publish "
+    "push_route push_load push_store push_write push_flush push_credit push_commit "
+    "push_barrier push_poll push_publish activation linear2 dispatch_progress "
+    "idle idle_turns drain_only drain_turns pull_check pull_prefix push_check "
+    "push_load_lock push_store_lock activation_input linear2_fix full_idle"
+).split()
+PREFIX = (  # noqa: SIM905
+    "activation linear2 dispatch_progress push_issue idle idle_turns "
+    "cq_misses push_poll write_window_full drain_only "
+    "activation_input linear2_fix full_idle"
+).split()
+COUNTS = {"idle_turns", "drain_turns", "cq_misses", "write_window_full"}
+HEADER = len(FIELDS) + len(DETAIL_FIELDS) + 2
+STRIDE = 6 + 2 * len(PREFIX)
+BLOCKS_PER_GROUP = 16
+ACTIVITIES = PREFIX[:5]  # Disjoint portions of the sampled AIV1 loop.
+SUBSETS = ("drain_only", "full_idle", "activation_input", "linear2_fix")
+
+
+def valid_subsets(d):
+    return (
+        d["drain_only"] + d["full_idle"] <= d["idle"]
+        and d["activation_input"] <= d["activation"]
+        and d["linear2_fix"] <= d["linear2"]
+    )
+
+
+def read_device_records(tensor, claims=None):
+    """Copy only after timing. Never serialize uninitialized capacity or idle slots."""
+    for i, row in enumerate(tensor.cpu()):
+        if claims is not None and not claims[i][0][0]:
+            yield [int(row[0])]
+            continue
+        words = row.numel()
+        if words != len(FIELDS):
+            if words < HEADER:
+                raise ValueError("Truncated detailed FFN device record")
+            used = HEADER + STRIDE * int(row[HEADER - 2])
+            if int(row[HEADER - 1]) != 2 or not HEADER <= used <= words:
+                raise ValueError("Invalid detailed FFN device record")
+            row = row[:used]
+        yield row.tolist()
+
+
 def decode(record):
-    if len(record) != len(FIELDS) or min(record) < 0:
+    if len(record) < len(FIELDS) or min(record) < 0:
         raise ValueError("Invalid FFN profile record")
-    d = dict(zip(FIELDS, record, strict=True))
+    d = dict(zip(FIELDS, record[: len(FIELDS)], strict=True))
+    if len(record) != len(FIELDS):
+        groups = ceil(d["blocks"] / BLOCKS_PER_GROUP)
+        tag = tuple(record[HEADER - 2 : HEADER])
+        if len(record) != HEADER + STRIDE * groups or tag != (groups, 2):
+            raise ValueError("Invalid detailed FFN header or group count")
+        d.update(zip(DETAIL_FIELDS, record[len(FIELDS) : HEADER - 2], strict=True))
+        occupied = sum(d[k] for k in ACTIVITIES)
+        if (
+            occupied > d["aiv"]
+            or not valid_subsets(d)
+            or not d["drain_turns"] <= d["idle_turns"] <= d["polls"]
+        ):
+            raise ValueError(f"Inconsistent AIV1 activity at step {d['step']}")
+        d["other"] = d["aiv"] - occupied
+        # Completions are observed in posting order. Charge overlapping
+        # post-to-observation intervals only once in the per-claim report.
+        d["cq_pending"] = 0
+        previous = 0
+        for offset in range(HEADER, len(record), STRIDE):
+            post, ack = record[offset + 1 : offset + 3]
+            if ack:
+                if not max(post, previous) <= ack <= d["aiv"]:
+                    raise ValueError("Out-of-order Combine CQ observation")
+                d["cq_pending"] += ack - max(post, previous)
+                previous = ack
     if not (
         d["step"]
         and d["aic"]
@@ -55,16 +129,141 @@ def decode(record):
     return d
 
 
+def group_samples(d, data, transport):
+    """Only use distances on the same scalar clock. CQ intervals can overlap."""
+    previous_post = previous_ack = 0
+    for index in range(0, len(data), STRIDE):
+        first, post, ack, release = data[index : index + 4]
+        end = index + STRIDE
+        probe, miss = data[end - 2 : end]
+        number = index // STRIDE + 1
+        last = index + STRIDE == len(data)
+        if number == 1:
+            position = "only" if last else "first"
+        else:
+            position = "last" if last else "middle"
+        if not (
+            previous_post <= first <= post <= d["push_end"]
+            and (not last or post == d["push_end"])
+            and (transport is None or bool(ack) == (transport == "urma"))
+        ):
+            raise ValueError(f"Invalid Combine post at step {d['step']} group {number}")
+        previous_post = post
+        row = {
+            "group": number,
+            "position": position,
+            "group_blocks": min(
+                BLOCKS_PER_GROUP, d["blocks"] - (number - 1) * BLOCKS_PER_GROUP
+            ),
+            "first_post_cycles": first,
+            "post_cycles": post,
+            "post_span_cycles": post - first,
+            "first_probe_cycles": probe or None,
+            "last_miss_cycles": miss or None,
+            "observed_cycles": ack or None,
+            "published_cycles": release or None,
+        }
+        if ack:
+            mid = index + 4 + len(PREFIX)
+            before = data[index + 4 : mid]
+            after = data[mid : end - 2]
+            delta = {
+                k: end - start
+                for k, start, end in zip(PREFIX, before, after, strict=True)
+            }
+            other = ack - post - sum(delta[k] for k in ACTIVITIES)
+            if not (
+                max(post, previous_ack) <= probe <= ack <= release <= d["aiv"]
+                and (probe <= miss <= ack if miss else probe == ack)
+                and all(
+                    lo <= hi <= d[k]
+                    for k, lo, hi in zip(PREFIX, before, after, strict=True)
+                )
+                and other >= 0
+                and valid_subsets(delta)
+            ):
+                raise ValueError(
+                    f"Invalid Combine CQ at step {d['step']} group {number}"
+                )
+            row.update(
+                wait_cycles=ack - post,
+                to_first_probe_cycles=probe - post,
+                observation_gap_cycles=ack - (miss or post),
+                publish_cycles=release - ack,
+                other_cycles=other,
+            )
+            for k, value in delta.items():
+                row[k if k in COUNTS else k + "_cycles"] = value
+            previous_ack = ack
+        yield row
+
+
+def save_groups(folder, records):
+    """Stream per-group rows, and reduce by position for tail comparisons."""
+    totals = defaultdict(lambda: defaultdict(int))
+    skip = {"position", "group", "first_probe_cycles", "last_miss_cycles"}
+    with gzip.open(
+        folder / "ffn_groups.csv.gz", "wt", newline="", compresslevel=3
+    ) as f:
+        writer = None
+        for key, run, claim, data in records:
+            labels = dict(key)
+            for row in group_samples(claim, data, labels.get("combine_transport")):
+                sample = dict(
+                    labels,
+                    run=run,
+                    step=claim["step"],
+                    layer=claim["layer"],
+                    source_mask=claim["source_mask"],
+                    **row,
+                )
+                if writer is None:
+                    writer = csv.DictWriter(f, fieldnames=list(sample))
+                    writer.writeheader()
+                writer.writerow(sample)
+                sums = totals[key, row["position"]]
+                sums["groups"] += 1
+                for name, value in row.items():
+                    if name not in skip and value is not None:
+                        sums[name] += value
+    with (folder / "ffn_group_summary.csv").open("w", newline="") as f:
+        writer = None
+        for (key, position), sums in sorted(totals.items()):
+            count = sums.pop("groups")
+            summary = dict(key, position=position, groups=count)
+            for k, value in sums.items():
+                summary["mean_" + k] = round(value / count, 2)
+            if "wait_cycles" in sums:
+                # Ratio of totals within this population of group intervals.
+                for k in (*ACTIVITIES, "other", *SUBSETS):
+                    summary[k + "_pct"] = round(
+                        100 * sums[k + "_cycles"] / max(1, sums["wait_cycles"]), 3
+                    )
+            if writer is None:
+                writer = csv.DictWriter(f, fieldnames=list(summary))
+                writer.writeheader()
+            writer.writerow(summary)
+
+
 class PipelineReport:
     """One sample per F claim. Never add times from different engines."""
 
     def __init__(self):
         self.groups = defaultdict(list)
+        self.details = []
+        self.level = None
 
-    def add(self, record, **labels):
+    def add(self, record, *, run=1, **labels):
         d = decode(record)
+        level = 2 if "idle" in d else 1
+        if self.level not in (None, level) or labels.get("ffn_profile", level) != level:
+            raise ValueError("Inconsistent FFN profile levels")
+        self.level = level
         labels.update(width=d["width"], sources=d["source_mask"].bit_count())
-        self.groups[tuple(labels.items())].append(d)
+        key = tuple(labels.items())
+        self.groups[key].append(d)
+        if level == 2:
+            self.details.append((key, run, d, array("Q", record[HEADER:])))
 
     def save(self, path):
         rows = []
@@ -72,6 +271,10 @@ class PipelineReport:
             n = len(samples)
             row = dict(key, claims=n)
             totals = {k: sum(s[k] for s in samples) for k in samples[0]}
+            if self.level == 2:
+                for k in (*DETAIL_FIELDS, "other", "cq_pending"):
+                    name = "mean_" + k if k in COUNTS else k + "_cycles"
+                    row[name] = round(totals[k] / n, 2)
             for k in TIMES:
                 row[k + "_cycles"] = round(totals[k] / n, 2)
             for k in ("dispatch_wait", "linear1_wait", "ring_wait"):
@@ -101,6 +304,8 @@ class PipelineReport:
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
+        if self.level == 2:
+            save_groups(path.parent, self.details)
         print("FFN_PIPELINE", path, "claims", sum(r["claims"] for r in rows))
 
 

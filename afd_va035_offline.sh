@@ -10,6 +10,11 @@ case "$mode" in
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
 if [[ $mode != native-* ]]; then
+    export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE-0}"
+    if [[ ! $AFD_DG_FFN_PROFILE =~ ^[012]$ ]]; then
+        echo 'AFD_DG_FFN_PROFILE must be 0, 1 or 2' >&2
+        exit 2
+    fi
     export AFD_DG_COMBINE_INFLIGHT_GROUPS="${AFD_DG_COMBINE_INFLIGHT_GROUPS-1}"
     if [[ ! $AFD_DG_COMBINE_INFLIGHT_GROUPS =~ ^[1-3]$ || ( ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma && $AFD_DG_COMBINE_INFLIGHT_GROUPS != 1 ) ]]; then
         echo 'AFD_DG_COMBINE_INFLIGHT_GROUPS must be 1 for MTE or 1..3 for URMA' >&2

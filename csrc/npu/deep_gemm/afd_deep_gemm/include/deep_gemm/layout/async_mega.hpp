@@ -14,6 +14,14 @@ constexpr uint32_t kTopK = 6, kHidden = 5120, kIntermediate = 2304;
 constexpr uint32_t kRoutes = kCapacity * kTopK;
 constexpr uint32_t kTicketWords = 5;
 constexpr uint32_t kProfileWords = 32;  // Separate int64 record, never part of the peer window.
+constexpr uint32_t kDetailHeader = 72, kGroupWords = 32;
+// Reserve for every route landing on this F, plus one partial block per expert.
+// The device writes only the observed groups. No peer window or ticket changes.
+constexpr uint32_t detail_words(uint32_t sources) {
+    const uint32_t blocks = (sources * kRoutes + layout::BLOCK_M - 1) / layout::BLOCK_M + kLocal;
+    const uint32_t groups = (blocks + layout::kNumCompletionMBlocks - 1) / layout::kNumCompletionMBlocks;
+    return kDetailHeader + groups * kGroupWords;
+}
 // VA035 CP1 reserves all eight sources even when a launch claims fewer.
 constexpr uint32_t kMergeCapacity = kMaxMbt ? kLanes : 1;
 template <uint32_t CP>

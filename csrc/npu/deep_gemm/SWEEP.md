@@ -182,7 +182,72 @@ FFN 内核新增启动参数，先用上面的 `build_sweep.sh` 重新生成一�
 
 ## FFN 流水打点
 
-`AFD_DG_FFN_PROFILE` 支持 `0`（默认关闭）和 `1`。更新本版本后重新执行一次 `build_sweep.sh`，后续开关共用同一个 BS_BUILD。FFN 通过 JIT 选择独立内核，关闭时编译消除打点，开启时每次 F 提交另存 32 个 int64，原通信窗口及回执不变。支持两种方向的全部传输组合。正式吞吐用关闭打点的结果。
+`AFD_DG_FFN_PROFILE` 控制拆分 FFN 的 JIT 内核。`0` 关闭，`1` 记录每次领取的汇总，`2` 追加代码段耗时和逐组回写记录。普通测试默认 `0`，`fanout` 默认 `1`。每个 rank 取相同值。更新后重新执行一次 `build_sweep.sh`，三个档位共用新的 `BS_BUILD`。四种传输组合均可使用。打点不改变通信窗口、回执和在途上限，正式吞吐用 `0`。
+
+### 查看每组回写
+
+下面固定 A0 作为唯一来源，在相同负载下对照一组和两组在途。每轮自动生成 `RUN_DIR/stats/` 下的报告。
+
+```bash
+(
+    set -e
+    export BS_BUILD=/path/from/build_sweep BS_MODES=fanout
+    export AFD_DG_FFN_PROFILE=2 AFD_DG_SOURCE_ORDER=interleaved
+    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_DISPATCH_ROWS_PER_STEP=2 AFD_DG_COMBINE_ROWS_PER_STEP=2
+    for groups in 1 2; do
+        export AFD_DG_COMBINE_INFLIGHT_GROUPS="$groups"
+        bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384 --active-f 1 2 4
+    done
+)
+```
+
+- 先看 `ffn_group_summary.csv`。同一张 F、同一 `active_f` 下，比较首组 `first`、中间组 `middle`、末组 `last`。只有一组的任务单列 `only`。`groups` 是组数，`mean_wait_cycles` 是每组从末块投递到看到回执的平均周期。尾组可不足 16 块，先核对 `mean_group_blocks`。
+- 再看 `ffn_groups.csv.gz`。每行对应这张 F 上与 AIC0 配对的 AIV1 的一个 Combine 组。用运行编号 `run`、形状、F、领取序号 `step` 和组号 `group` 对齐。保留 `layer`、`source_mask` 和末组实际块数。`ffn_pipeline.csv` 同时给出各代码段耗时。
+- 普通 sweep 同时包含 `ep4` 和 `cp1/2/4` 中任一模式时，`2` 档也会自动出报告。分次运行可按下文用 `sweep_report.py` 传入一份 ep4 参考和同档位的拆分归档。`measure_ready.sh` 的两份附加表随 `ready_metrics.zip` 打包。
+
+#### 投递到回执期间 AIV1 在做什么
+
+同一核、同一次领取，以 AIV1 主循环开始为零点。每 16 个 M 块或最后不足 16 块形成一组。记录原有投递和轮询路径，无额外 CQ 查询或同步指令。
+
+| 逐组字段（单位为周期） | 采样点 |
+| --- | --- |
+| `first_post_cycles`、`post_cycles` | 本组首块、末块回写代码段结束。URMA 含提交和原有 DSB。`post_span_cycles` 包括中间穿插的其他工作 |
+| `first_probe_cycles`、`last_miss_cycles` | 本组成为队首后第一次查写 CQ、最后一次查空。一次命中时后者为空 |
+| `observed_cycles`、`published_cycles` | 查到本组完成、本核发布 Combine 进度。其他核的收尾另见 `drain_cycles` |
+| `wait_cycles` | `observed - post`。含排在早先组后面的时间、其他工作和检查。MTE 没有写 CQ，保留投递点，省略 CQ 统计 |
+| `to_first_probe_cycles`、`observation_gap_cycles` | 投递到第一次查、最后查空到查到回执。首次即命中时第二项从投递算起。间隔大时，回执可能早已到达，实际到达时刻不可见 |
+
+对每组在投递和看到回执时取累计计数之差。以下六项相加为 `wait_cycles`。汇总表中各项 `_pct` 用同一分组内该项总周期除以总 `wait_cycles`。
+
+| 字段（省略 `_cycles`） | 归类 |
+| --- | --- |
+| `activation` / `linear2` | 执行 SwiGLU、量化和写回的分支（含等输入和 FIX） / 确认 Linear2 写完、归还 FIX 资源的分支 |
+| `dispatch_progress` / `push_issue` | 推进 Dispatch 的调用（含处理读回执） / 为后续组准备或投递回写 |
+| `idle` / `other` | 三条路径均未推进的轮次 / 剩余时间，包括其他检查、进度发布、循环和打点开销 |
+
+下面几项已包含在上述六项中，不能重复相加。
+
+- `idle` 期间硬件仍可搬运。`drain_only` 是其中本核已完成后处理、拉取和全部回写投递，仅剩写 CQ 的部分。`full_idle` 是仍有块要发、写窗口已满且整轮都没有进展的部分。窗口满时下一块也可能尚未就绪。
+- `activation_input` 统计激活分支读取路由权重和等输入的代码段，`linear2_fix` 统计等待 Linear2 写完的代码段。两者分别包含在 `activation` 和 `linear2` 中。
+- `push_poll` 是调用写 CQ 轮询的累计开销，可与 `idle` 重叠。
+
+`cq_misses` 和 `write_window_full` 统计区间内队首查询，可能涉及更早投递的组。多组在途时，同一段工作可落入多个组的区间。按任务看 `ffn_pipeline.csv` 的 `cq_pending_cycles`，该列对同一次领取的区间求并集后再取均值。
+
+#### Dispatch 和 Combine 内部
+
+以下是 `ffn_pipeline.csv` 中每次有效领取的平均累计周期，字段带 `_cycles` 后缀。只测 Scalar 执行这些代码段的跨度，包括发指令和局部等待。异步引擎可继续运行，不能直接据此换算物理带宽。
+
+| 路径 | 代码段 |
+| --- | --- |
+| 就绪检查 | `pull_check` 检查输入环能否复用，`pull_prefix` 定位专家和来源前缀，`push_check` 检查是否还有块且结果就绪 |
+| 通用 | `pull_route`、`push_route` 计算行地址和路由，`pull_metadata` 保存路由权重和回写位置 |
+| MTE Dispatch | `pull_reuse` 等 UB 槽复用，`pull_load` 发起数据和 scale 拉取，`pull_full` 等 MTE2，`pull_store` 发起本地写入 |
+| MTE Combine | `push_load` 读本地结果，`push_store` 写回 A，`push_load_lock` 和 `push_store_lock` 单列获取流水锁前后的准备与加锁耗时 |
+| URMA | `pull_read` / `push_write` 构造读写请求。`pull_` / `push_` 后接 `flush`、`credit`、`commit`、`barrier`、`poll` 依次记录冲刷提交队列、取回可用槽、敲门铃、原有 DSB 和查 CQ |
+| 就绪发布 | `pull_publish` / `push_publish` 发布本核进度，URMA 包括命中后的 DSB |
+
+### 对照不同来源数
 
 固定每张 F 每次处理 24576 条路由，比较 CP1 的 16384 行、CP2 的 8192 行和 CP4 的 4096 行。另测每 A 512 行，对应端到端 MBT 32768、每请求 4096 行、两等分微批时后 20 层的单槽大小。
 

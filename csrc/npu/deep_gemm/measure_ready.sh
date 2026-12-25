@@ -9,6 +9,10 @@ unset HCCL_OP_EXPANSION_MODE ASCEND_LAUNCH_BLOCKING
 # Keep NPU event records ordered with direct ACL launches in the same stream.
 export TASK_QUEUE_ENABLE=0
 export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
+case "$AFD_DG_FFN_PROFILE" in
+    0|1|2) ;;
+    *) echo 'AFD_DG_FFN_PROFILE must be 0, 1 or 2' >&2; exit 2 ;;
+esac
 mkdir -p build
 run=$(mktemp -d "$PWD/build/ready.XXXXXXXX")
 echo "RUN_DIR=$run"

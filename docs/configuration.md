@@ -164,7 +164,7 @@ tokens for this mode. Run `benchmark` separately with the same settings.
 | `AFD_MAX_MBT` | 8192 | Build only. Maximum tokens per AFD Attention DP, up to 131072. Use at least 8192 for smoke and accuracy |
 | `AFD_DG_LAYER_TIMING` | 0 | Set to `1` for steady-state NPU events in both benchmark modes. See [layer timing and Native URMA](../recipe/npu/va035/README.md#前后-20-层耗时与-native-urma-基线). |
 | `NATIVE_DG_COMBINE_TRANSPORT` | mte | Native EP8 only. `mte` keeps image DG. `urma` requires the rebuilt extension and UBC_CTP links for remote Combine rows. |
-| `AFD_DG_FFN_PROFILE` | 0 | Set to `1` for device pipeline counters on each F rank. Recalibrate after switching. See [sampling and interpretation](../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点). |
+| `AFD_DG_FFN_PROFILE` | 0 | Use `1` for F pipeline counters or `2` for code sections and per-group Combine timing. Rebuild once and recalibrate after switching. See [sampling and interpretation](../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点). |
 | `AFD_DG_DISPATCH_ROWS_PER_STEP` | 2 | Maximum routed rows each AIV1 pulls per split FFN scheduler turn (1–8). Use the same value on all ranks and recalibrate after changes. |
 | `AFD_DG_COMBINE_INFLIGHT_GROUPS` | 1 | Maximum outstanding groups of 16 output blocks per split DG URMA Combine queue (1–3). MTE accepts 1 only. Use the same value on all ranks and recalibrate after changing it. See [VA035 experiments](../recipe/npu/va035/README.md#调整-urma-combine-在途组数). |
 | `AFD_DG_COMBINE_ROWS_PER_STEP` | 2 | Independent row limit for each AIV1 writing results (1–8). Both limits apply to MTE and URMA. See [VA035 experiments](../recipe/npu/va035/README.md#调整-ffn-每轮通信行数). |

@@ -88,7 +88,7 @@ AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数�
 
 ## FFN 流水打点
 
-更新本版本后先重建一次扩展。运行时 `AFD_DG_FFN_PROFILE=1` 开启，`0` 关闭（默认）。支持四种拉取与回写组合。首次切换会在预检阶段准备对应 JIT 内核。开关写入校准签名，切换后需重新校准。直接使用 `benchmark` 即可采集，不依赖 msprof，也无需改动 DP、TP 或 DBO。
+更新本版本后先重建一次扩展。运行时 `AFD_DG_FFN_PROFILE=0` 关闭（默认），`1` 记录每次领取的流水汇总，`2` 增加逐组回写和代码段打点。支持四种拉取与回写组合。首次切换会在预检阶段准备对应 JIT 内核。开关写入校准签名，切换后需重新校准。直接使用 `benchmark` 即可采集，不依赖 msprof，也无需改动 DP、TP 或 DBO。
 
 ```bash
 (
@@ -96,18 +96,25 @@ AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数�
     unset DP_INPUT_LENS DP_BATCH_SIZES
     export AFD_MAX_MBT=32768 AFD_MBT=32768 INPUT_LEN=4096
     export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_MERGE_LIMIT=4
-    export AFD_DG_COMBINE_TRANSPORT=mte AFD_DG_FFN_PROFILE=1
-    bash afd_va035_offline.sh build
-    bash afd_va035_offline.sh full
+    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_DISPATCH_ROWS_PER_STEP=2 AFD_DG_COMBINE_ROWS_PER_STEP=2
+    export AFD_DG_COMBINE_INFLIGHT_GROUPS=1 AFD_DG_FFN_PROFILE=2
+    bash afd_va035_offline.sh build  # 更新后只需一次
+    bash afd_va035_offline.sh calibrate
     bash afd_va035_offline.sh benchmark
 )
 ```
 
-先看 benchmark 输出目录的 `ffn_pipeline.csv`，选 `phase=steady`。按 F、层段、物理槽数和独立 A 卡数分别统计。每条记录沿用 `steady_merge` 的原始票据边界，排除空轮询、关闭和预热。校准或其他有独立区间的运行按 probe、profile 等区间统计，未划分区间的运行标为 all。原始 `pipeline-F*.json` 按每张 F 的有效领取顺序保存，可和同一目录的 `F*.json` 中的 `claim_sizes`、有效回执对应。队列排空后统一读回，每次提交额外保留 256 字节设备数据，另有分配器开销。
+先看 benchmark 输出目录的 `ffn_pipeline.csv`，选 `phase=steady`。按 F、层段、物理槽数和独立 A 卡数分别统计。每条记录沿用 `steady_merge` 的原始票据边界，排除空轮询、关闭和预热。校准或其他有独立区间的运行按 probe、profile 等区间统计，未划分区间的运行标为 all。原始 `pipeline-F*.json` 按每张 F 的有效领取顺序保存，可和同一目录的 `F*.json` 中的 `claim_sizes`、有效回执对应。队列排空后分批读回。`1` 档每次提交保留 256 字节设备数据。`2` 档按单槽容量、归并上限和最偏的专家分布预留。上例每次 F 提交（含空轮询）保留 26,688 字节，另有分配器开销。主机只保存有效领取和实际组数。
+
+`2` 档还会生成两张表。复测两组在途时，将 `AFD_DG_COMBINE_INFLIGHT_GROUPS` 改为 `2` 后重跑 `calibrate` 和 `benchmark`。
+
+- 先看 `ffn_group_summary.csv`，筛选 `phase=steady`，固定 `f_rank`、`layers`、`sources` 和 `width`。比较 `middle` 和 `last` 的 `mean_wait_cycles`、`dispatch_progress_pct`、`activation_pct`、`idle_pct`，以及其中仅剩回执的 `drain_only_pct`、窗口满且该轮无进展的 `full_idle_pct`。单组任务单看 `only`。
+- `ffn_groups.csv.gz` 给出每次领取内每组首末投递、首次查询、末次查空、看到写回执和本核发布的周期。采样范围为每张 F 上与 AIC0 配对的 AIV1。看到回执的时间受轮询间隔影响。按任务统计在途时间用 `ffn_pipeline.csv` 的 `cq_pending_cycles`，多组重叠已去重。详细口径见[逐组回写](../../../csrc/npu/deep_gemm/SWEEP.md#查看每组回写)。
 
 - 先比较前 20 层单来源和多来源的 `dispatch_wait_pct`，再看 `other_half_pct` 和中途新增来源比例 `new_other_half_pct`。前者高、后者也高，说明输入等待明显且拉取中途已有其他 A 的任务可供预取。是否有空余带宽仍需单独验证。
 - 如果 `ring_wait_pct` 高，优先检查回写对输出环复用的阻塞。结合 `push_tail_cycles` 和 `drain_cycles` 判断是否集中在末尾。后 20 层单独分析，避免小任务固定成本混入。
-- 参见[单算子对照与指标定义](../../../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点)。打点会扰动时序，正式吞吐应关掉打点重新校准后测量。回传分析至少保留 `summary.json` 和 `ffn_pipeline.csv`。
+- 参见[单算子对照与指标定义](../../../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点)。打点会扰动时序，正式吞吐应关掉打点重新校准后测量。回传分析保留 `summary.json` 和 `ffn_pipeline.csv`，`2` 档同时保留上述两张表。
 
 ## 调整 MBT 和 DP 负载
 
@@ -206,7 +213,7 @@ Native 各 rank 仍受每卡 MBT 约束。
 )
 ```
 
-对照 `summary.json` 的 `combine_inflight_groups` 与 `input_tps`。诊断时单独打开 `AFD_DG_FFN_PROFILE=1`，重新校准和测试。按相同来源数、归并宽度和层段比较 `ffn_pipeline.csv` 的 `mean_peak_write_groups`、`mean_write_window_full`、`push_tail_cycles` 与 `dispatch_wait_pct`，检查是否真的用到多组以及回写和拉取的等待变化。
+对照 `summary.json` 的 `combine_inflight_groups` 与 `input_tps`。诊断时单独打开 `AFD_DG_FFN_PROFILE=2`，重新校准和测试。按相同来源数、归并宽度和层段比较 `ffn_pipeline.csv` 的 `mean_peak_write_groups`、`mean_write_window_full`、`push_tail_cycles` 与 `dispatch_wait_pct`，检查是否真的用到多组以及回写和拉取的等待变化。
 
 ## 调整 FFN 每轮通信行数
 

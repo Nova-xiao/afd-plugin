@@ -285,15 +285,15 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         buffer = self.buffer
         assert buffer is not None
 
+        profile_words = buffer.profile_words if buffer.ffn_profile else 0
+
         def post_ffn() -> None:
             receipt = torch.empty(
                 (self.merge_capacity, RECEIPT_WORDS), dtype=torch.int32, device="npu"
             )
             profile = None
             if buffer.ffn_profile:
-                profile = torch.empty(
-                    self.ops._C._async_profile_words, dtype=torch.int64, device="npu"
-                )
+                profile = torch.empty(profile_words, dtype=torch.int64, device="npu")
                 self.ffn_profiles.append(profile)
             self.ops.async_mega_ffn(buffer, receipt, profile=profile)
             self.receipts.append(receipt)

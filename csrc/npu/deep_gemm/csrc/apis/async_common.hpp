@@ -39,6 +39,10 @@ struct Endpoint {
         combine_rows = combine;
     }
 
+    uint32_t detail_profile_words() const {
+        return detail_words(width == 1 ? merge_limit : width);
+    }
+
     void set_combine_inflight_groups(uint32_t groups) {
         DJ_HOST_ASSERT(layers.empty() && groups >= 1 && groups <= 3);
         combine_groups = groups;
