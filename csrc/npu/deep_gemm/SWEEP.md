@@ -33,6 +33,25 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 汇总只需要标准库。可依次传入初测与复测的多个归档，须恰好包含一套完整的 EP4 参考。重复模式按有效样本数加权合并，per_run.csv 记录各作业独立统计。summary.csv 的稳定性标志按所有轮次的极差计算，另列两次作业均值的差异及末次作业自身是否稳定。
 
+## 单 A 来源的 F 卡并发对照
+
+固定 4A4F、EP4、单槽和相同的随机输入，只让 A0 发布。`--active-f 1 2 4` 控制同时执行的 F 卡数。每次发布后四张 F 各执行一次，分四轮、两轮或一轮完成。双卡轮换三种配对，A0 在全部回写完成后统一接收。每轮计时只覆盖同组的 FFN。保持八卡可用，测试期间避免其他进程使用这些卡。
+
+`--rows` 默认为 16384，对应 MBT 32K 前 20 层单个满载 ubatch 的行数。每张 F 固定处理 24576 条路由，96 个专家各 256 行。沿用已支持独立 Dispatch 和 Combine 开关的 `BS_BUILD`，无需重新编译。以下先复现已有 profiling 的传输配置。
+
+```bash
+BS_BUILD=/path/from/build_sweep BS_MODES=fanout \
+AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma \
+AFD_DG_SOURCE_ORDER=interleaved AFD_DG_FFN_PROFILE=1 \
+bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384 --active-f 1 2 4
+```
+
+各档交替运行。每次检查四张 F 的回执，最后一次检查 A0 完整输出与预热结果的哈希一致。用主机时间和设备 Event 估算 FFN 的公共执行区间下界。若下发晚于预置延时，或并发组的公共区间不足最短 FFN 时长的 80%，丢弃整次发布。此规则只检查 FFN 并发，不能保证每次拉取指令同时发出。
+
+结果自动写入 `RUN_DIR/stats/fanout.csv`。`valid` 和 `rejected` 按 A0 发布次数统计。`mean_f_ms` 是各 F 的平均耗时，`mean_wave_ms` 是每组最慢 F 的耗时取平均。`input_equiv_GB_s` 以并发组总路由数乘每行 5280 字节再除以 `mean_wave_ms` 换算，包含计算与回写的影响。`fanout` 默认打开 FFN 打点，另存分卡 `ffn_pipeline.csv`。关闭打点可复核吞吐。
+
+若增大并发后 `input_equiv_GB_s` 趋平，且 `dispatch_wait_pct` 和每块拉取耗时上升，说明多个 F 访问同一个 A 时出现争用。对照回写耗时和写 CQ 未就绪次数判断反向影响。物理出口利用率需另采 A0 发送方向链路计数。原始归档可用 `python3 csrc/npu/deep_gemm/fanout_report.py "$RUN_DIR/fanout.zip" --out stats` 重新汇总。
+
 ## 对比 Dispatch 和 Combine 的四种传输组合
 
 先用本版本的 `build_sweep.sh` 完整重建一次。把下方命令中的路径替换为它输出的 `BS_BUILD`。固定来源读取顺序和输入规模，四组各自运行 EP4 精度参考。第一次启动新传输模式会在计时前预编译对应的 FFN。

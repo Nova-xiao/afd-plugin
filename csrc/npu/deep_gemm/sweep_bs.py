@@ -143,6 +143,88 @@ class SplitSweep(Ready):
         return result
 
 
+class FanoutSweep(SplitSweep):
+    """Publish A0 once, then let all four owners consume it in disjoint waves."""
+
+    def one(self, width, index):
+        self.advance(1)
+        if self.rank == 0:
+            self.issue("send", 0)
+            torch.npu.synchronize()
+        self.host.wait()
+        # Every F still runs once. Rotate partners across all three pairings.
+        order = [0, 1 + index % 3, 1 + (index + 1) % 3, 1 + (index + 2) % 3]
+        wave = -1 if self.a else order.index(self.rank - DP) // width
+        sample = dict(active_f=width, wave=wave, generation=self.gens[0])
+        for group in range(DP // width):
+            if group == wave:
+                before = time.monotonic_ns()
+                self.start.record()
+                self.sleep(TICKS[index % 2])
+                self.marks[0].record()
+                self.post(self.receipts[0])
+                self.marks[1].record()
+                submitted = time.monotonic_ns()
+                self.marks[1].synchronize()
+                done = time.monotonic_ns()
+                sample.update(
+                    before=before,
+                    submitted=submitted,
+                    done=done,
+                    sleep_ms=self.start.elapsed_time(self.marks[0]),
+                    ms=self.marks[0].elapsed_time(self.marks[1]),
+                )
+            self.host.wait()
+        if self.rank == 0:
+            self.issue("recv", 0)
+            torch.npu.synchronize()
+        if not self.a:
+            sample["receipt"] = self.receipts[0].cpu().tolist()
+            expected = [self.gens[0], 0, 0, self.rows, self.rows * TOPK // DP]
+            check(sample["receipt"] == expected, f"wrong A0 claim: {sample}")
+        self.host.wait()
+        return sample
+
+    def run_shape(self, args, n):
+        self.rows = n
+        result = {}
+        if self.rank == 0:
+            result["input"] = fill(tuple(t[:n] for t in self.ep.inputs(0)), 0, n, 0)
+            self.outputs = [
+                torch.empty((n, HIDDEN), device="npu", dtype=torch.bfloat16)
+            ]
+        widths = args.active_f
+        self.reserve_pipeline(len(widths) * (args.warmup + args.rounds * args.pairs))
+        sync()
+        for i in range(args.warmup):
+            for width in widths:
+                self.one(width, i)
+        if self.rank == 0:
+            result["reference"] = digest(tuple(self.outputs))
+            snapshot(self.outputs[0])
+        samples = []
+        for i in range(args.rounds * args.pairs):
+            # Interleave widths to limit clock and temperature drift.
+            start = i % len(widths)
+            for width in widths[start:] + widths[:start]:
+                if self.rank == 0 and i == args.rounds * args.pairs - 1:
+                    self.outputs[0].fill_(float("nan"))
+                sample = self.one(width, i)
+                sample["round"] = i // args.pairs
+                samples.append(sample)
+                if self.rank == 0 and i == args.rounds * args.pairs - 1:
+                    check(
+                        digest(tuple(self.outputs)) == result["reference"],
+                        "A0 output changed",
+                    )
+        if self.pipeline is not None:
+            records = self.read_pipeline()[args.warmup * len(widths) :]
+            for sample, record in zip(samples, records, strict=True):
+                sample["profile"] = record
+        result["samples"] = samples
+        return result
+
+
 class ImageSweep:
     def __init__(self, dg, rank, world):
         self.dg = dg
@@ -303,11 +385,12 @@ def run(args):
     try:
         dist.all_reduce(torch.ones(1, device="npu"))
         sync()
-        bench = (
-            ImageSweep(dg, rank, nproc)
-            if native
-            else SplitSweep(dg, rank, int(args.mode[2:]))
-        )
+        if native:
+            bench = ImageSweep(dg, rank, nproc)
+        elif args.mode == "fanout":
+            bench = FanoutSweep(dg, rank, 1)
+        else:
+            bench = SplitSweep(dg, rank, int(args.mode[2:]))
         report = dict(
             mode=args.mode,
             ffn_profile=not native and bench.case.buf.ffn_profile,
@@ -345,16 +428,22 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("ep4", "ep8", "cp1", "cp2", "cp4"))
+    parser.add_argument("mode", choices=("ep4", "ep8", "cp1", "cp2", "cp4", "fanout"))
     parser.add_argument("run", type=Path)
     parser.add_argument("build", type=Path)
-    parser.add_argument(
-        "--rows", nargs="+", type=int, default=[128 << i for i in range(10)]
-    )
+    parser.add_argument("--rows", nargs="+", type=int)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--pairs", type=int, default=12)
     parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--active-f", nargs="+", type=int, choices=(1, 2, 4))
     opts = parser.parse_args()
+    if opts.rows is None:
+        opts.rows = [16384] if opts.mode == "fanout" else [128 << i for i in range(10)]
+    if opts.mode == "fanout":
+        opts.active_f = opts.active_f or [1, 2, 4]
+        check(len(set(opts.active_f)) == len(opts.active_f), "duplicate F count")
+    elif opts.active_f:
+        parser.error("--active-f requires BS_MODES=fanout")
     check(
         opts.rounds >= 3
         and opts.pairs >= 4

@@ -23,6 +23,10 @@ echo "Native EP8 Combine=$NATIVE_DG_COMBINE_TRANSPORT"
 export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
 export AFD_DG_DISPATCH_TRANSPORT="${AFD_DG_DISPATCH_TRANSPORT:-mte}"
 export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
+if [[ " ${BS_MODES:-} " == *" fanout "* ]]; then
+    [[ "$BS_MODES" == fanout ]] || { echo 'Run BS_MODES=fanout separately' >&2; exit 2; }
+    export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-1}"
+fi
 export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
 case "$AFD_DG_FFN_PROFILE" in
     0|1) ;;
@@ -63,12 +67,19 @@ for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
         export DG_JIT_CACHE_DIR="$run/image:/opt/deep-build-cache/dg_jit"
     else
         export DG_JIT_CACHE_DIR="$cache"
+        cp_width="${mode#cp}"
+        if [[ "$mode" == fanout ]]; then cp_width=1; fi
         # Resolve the selected JIT variant before starting any timed workers.
-        (cd "$root" && python3 -c 'import sys, afd_deep_gemm as dg; print("JIT", dg.precompile_async(arch=3510, attn_ranks_per_dp=int(sys.argv[1])))' "${mode#cp}")
+        (cd "$root" && python3 -c 'import sys, afd_deep_gemm as dg; print("JIT", dg.precompile_async(arch=3510, attn_ranks_per_dp=int(sys.argv[1])))' "$cp_width")
     fi
     echo "START $mode"
     python3 -m torch.distributed.run --standalone --nproc-per-node="$procs" sweep_bs.py "$mode" "$run" "$root" "$@" 2>&1 | tee "$run/$mode.log"
-    python3 -m zipfile -c "$run/raw.zip" "$run"/??[1248]-*.json
+    if [[ "$mode" == fanout ]]; then
+        python3 -m zipfile -c "$run/fanout.zip" "$run"/fanout-*.json
+        python3 fanout_report.py "$run/fanout.zip" --out "$run/stats" | tee "$run/report.log"
+    else
+        python3 -m zipfile -c "$run/raw.zip" "$run"/??[1248]-*.json
+    fi
     echo "DONE $mode"
 done
 echo "SWEEP_DONE $run"
