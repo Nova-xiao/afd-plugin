@@ -9,6 +9,14 @@ case "$mode" in
   build|check|full|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
+if [[ $mode != native-* ]]; then
+    export AFD_DG_DISPATCH_ROWS_PER_STEP="${AFD_DG_DISPATCH_ROWS_PER_STEP:-2}"
+    export AFD_DG_COMBINE_ROWS_PER_STEP="${AFD_DG_COMBINE_ROWS_PER_STEP:-2}"
+    if [[ ! $AFD_DG_DISPATCH_ROWS_PER_STEP =~ ^[1-8]$ || ! $AFD_DG_COMBINE_ROWS_PER_STEP =~ ^[1-8]$ ]]; then
+        echo 'AFD_DG_DISPATCH_ROWS_PER_STEP and AFD_DG_COMBINE_ROWS_PER_STEP must be integers in 1..8' >&2
+        exit 2
+    fi
+fi
 if [[ ${2:-} != inside ]]; then
     container=${CONTAINER:-vllm035_dsv41}
     docker inspect --format '{{.Config.Image}} {{.State.Status}}' "$container"
@@ -22,6 +30,8 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_DG_LAYER_TIMING="${AFD_DG_LAYER_TIMING:-0}" \
         -e NATIVE_DG_COMBINE_TRANSPORT="${NATIVE_DG_COMBINE_TRANSPORT:-mte}" \
         -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
+        -e AFD_DG_DISPATCH_ROWS_PER_STEP="${AFD_DG_DISPATCH_ROWS_PER_STEP:-2}" \
+        -e AFD_DG_COMBINE_ROWS_PER_STEP="${AFD_DG_COMBINE_ROWS_PER_STEP:-2}" \
         -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}" \
         -e AFD_DG_DISPATCH_TRANSPORT="${AFD_DG_DISPATCH_TRANSPORT:-mte}" \
         -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}" \

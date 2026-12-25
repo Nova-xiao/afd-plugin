@@ -37,6 +37,31 @@ def profile_enabled() -> bool:
     return value == "1"
 
 
+def comm_rows_per_step(
+    dispatch: int | None = None,
+    combine: int | None = None,
+    *,
+    collective: bool = False,
+) -> tuple[int, int]:
+    """Encode invalid settings as zero until every rank has joined the check."""
+
+    def read(name: str, override: int | None) -> int:
+        if override is None:
+            raw = os.environ.get(name, "2")
+            if len(raw) == 1 and "1" <= raw <= "8":
+                return int(raw)
+        elif type(override) is int and 1 <= override <= 8:
+            return override
+        if collective:
+            return 0
+        raise ValueError(f"{name} must be an integer in 1..8")
+
+    return (
+        read("AFD_DG_DISPATCH_ROWS_PER_STEP", dispatch),
+        read("AFD_DG_COMBINE_ROWS_PER_STEP", combine),
+    )
+
+
 def selected_dispatch(override: str | None) -> str:
     if override is not None:
         return override
@@ -96,6 +121,8 @@ class AsyncMegaBuffer:
         source_order: str | None = None,
         dispatch_transport: str | None = None,
         combine_transport: str | None = None,
+        dispatch_rows_per_step: int | None = None,
+        combine_rows_per_step: int | None = None,
     ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
             raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
@@ -110,6 +137,9 @@ class AsyncMegaBuffer:
         dispatch = selected_dispatch(dispatch_transport)
         transport = selected_transport(combine_transport)
         self.ffn_profile = profile_enabled()
+        self.dispatch_rows_per_step, self.combine_rows_per_step = comm_rows_per_step(
+            dispatch_rows_per_step, combine_rows_per_step, collective=True
+        )
         config = [
             1 + int(self.ffn_profile),
             width if type(width) is int and width in (1, 2, 4) else 0,
@@ -122,6 +152,8 @@ class AsyncMegaBuffer:
             COMBINE_TRANSPORTS.index(transport) + 1
             if transport in COMBINE_TRANSPORTS
             else 0,
+            self.dispatch_rows_per_step,
+            self.combine_rows_per_step,
         ]
         self.union_store = union_store
         backend = group._get_backend(torch.device("npu"))
@@ -147,7 +179,8 @@ class AsyncMegaBuffer:
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
                 f"AFD_DG_DISPATCH_TRANSPORT {DISPATCH_TRANSPORTS}, "
                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
-                f"got {width}/{source_order}/{dispatch}/{transport}: {agreed}"
+                "AFD_DG_DISPATCH_ROWS_PER_STEP and AFD_DG_COMBINE_ROWS_PER_STEP "
+                f"(integers in 1..8), got {config}: {agreed}"
             )
         self.source_order = source_order
         self.dispatch_transport = dispatch
@@ -157,6 +190,9 @@ class AsyncMegaBuffer:
         self.dp_id = self.rank // width if self.rank < ATTENTION else None
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
         self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
+        self.endpoint.set_comm_rows(
+            self.dispatch_rows_per_step, self.combine_rows_per_step
+        )
         self.endpoint.interleaved = source_order == "interleaved"
         if dispatch == "urma" or transport == "urma":
             self.endpoint.init_urma(

@@ -182,6 +182,32 @@ Native 各 rank 仍受每卡 MBT 约束。
 - 仅在各自负载均匀、输入长度一致且公共环境匹配时自动关联最近一次 Native 结果。`native_workload` 给出关联的配置。负载偏斜时分别读取两份 `summary.json` 比较，注意各 DP 的排空时间。
 - 若公共稳态窗口不足每个 DP 各 100 批，增大 `AFD_STEPS` 后重新校准并测试。一次只保存最新的校准记录。
 
+## 调整 FFN 每轮通信行数
+
+`AFD_DG_DISPATCH_ROWS_PER_STEP` 和 `AFD_DG_COMBINE_ROWS_PER_STEP` 分别控制每个 AIV1 每轮最多拉取、回写多少行。两者默认均为 2，分别接受 1 到 8 的整数，适用于 MTE 和 URMA。它们只作用于拆分版 FFN，保持 MBT、归并上限和 Native 基线不变。详见[单算子对照](../../../csrc/npu/deep_gemm/SWEEP.md#调整每轮-dispatch-和-combine-行数)。
+
+升级后重建一次 VA035 扩展。参数在启动时读取，每个新组合在预检时生成对应的 FFN 内核。切换任一行数后执行 `full` 或 `calibrate`，再用相同配置单独执行 `benchmark`。以下固定 Combine 为 2，对照 Dispatch 的三档设置。
+
+```bash
+(
+    set -e
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export AFD_MAX_MBT=32768 AFD_MBT=32768 INPUT_LEN=4096
+    export AFD_DG_MERGE_LIMIT=4 AFD_DG_SOURCE_ORDER=interleaved
+    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_FFN_PROFILE=0 AFD_DG_LAYER_TIMING=0
+    export AFD_DG_COMBINE_ROWS_PER_STEP=2
+    bash afd_va035_offline.sh build
+    for rows in 2 4 8; do
+        export AFD_DG_DISPATCH_ROWS_PER_STEP="$rows"
+        bash afd_va035_offline.sh full
+        bash afd_va035_offline.sh benchmark
+    done
+)
+```
+
+检查 `summary.json` 中的 `dispatch_rows_per_step`、`combine_rows_per_step` 和 `input_tps`。诊断时可打开 `AFD_DG_FFN_PROFILE=1` 再校准和测试，按相同来源数、归并宽度和层段比较 `ffn_pipeline.csv`。
+
 ## URMA Dispatch 与 Combine 对照
 
 `AFD_DG_DISPATCH_TRANSPORT` 控制 F 从 A 拉取 FP8 输入和 scale，`AFD_DG_COMBINE_TRANSPORT` 控制 F 向 A 回写 BF16 结果。两者默认 `mte`，可独立切换为 `urma`。双向 URMA 时每个端点使用 64 条队列，单方向使用 32 条。需要八卡具备 UBC_CTP 链路及可用的 HCOMM 队列。八卡通过已有的 TCPStore 在启动时交换端口，运行中不增加主机集合通信。Native 对照由独立的 `NATIVE_DG_COMBINE_TRANSPORT` 控制。

@@ -78,7 +78,11 @@ constexpr IntraBlockEvent<1> kLinear2Full{kNumEpilogueStages}, kLinear2Empty{kNu
 
 // AIV1: pull events 0–2; push is limited by UB capacity and 32 BufferIDs, or 3 with early reduction
 constexpr uint32_t kNumPullStages = 3;
-constexpr uint32_t kNumCommRowsPerStep = 2;
+// Per AIV1 and scheduler turn. A turn never crosses an expert M-block.
+constexpr uint32_t kNumDispatchRowsPerStep = AFD_DG_DISPATCH_ROWS_PER_STEP;
+constexpr uint32_t kNumCombineRowsPerStep = AFD_DG_COMBINE_ROWS_PER_STEP;
+static_assert(kNumDispatchRowsPerStep >= 1 && kNumDispatchRowsPerStep <= ceil_div(BLOCK_M, kNumAICores));
+static_assert(kNumCombineRowsPerStep >= 1 && kNumCombineRowsPerStep <= ceil_div(BLOCK_M, kNumAICores));
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPullFull{0};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPullEmpty{0};
@@ -629,7 +633,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         }
 
         const auto pull_begin = cycle();
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
+        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumDispatchRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = pull.m_idx_in_block;
             pull.m_idx_in_block += kNumAICores;
             const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
@@ -894,7 +898,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCombineRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);

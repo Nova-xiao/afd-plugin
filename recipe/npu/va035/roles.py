@@ -160,6 +160,8 @@ def standalone(
             claim_sizes=sizes,
             merge_limit=limit,
             source_order=connector.source_order,
+            dispatch_rows_per_step=connector.dispatch_rows_per_step,
+            combine_rows_per_step=connector.combine_rows_per_step,
             dispatch_transport=connector.dispatch_transport,
             combine_transport=connector.combine_transport,
             idle_polls=idle,

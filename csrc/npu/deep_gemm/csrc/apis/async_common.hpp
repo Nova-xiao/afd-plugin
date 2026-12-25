@@ -16,6 +16,7 @@ struct Endpoint {
     torch::Tensor pointers;
     const float clamp;
     uint32_t merge_limit = 1;
+    uint32_t dispatch_rows = 2, combine_rows = 2;
     bool interleaved = false;
     void* channels = nullptr;
     bool urma_dispatch = false;
@@ -30,6 +31,12 @@ struct Endpoint {
         DJ_HOST_ASSERT(channels != nullptr);
         urma_dispatch = dispatch;
         urma_combine = combine;
+    }
+
+    void set_comm_rows(uint32_t dispatch, uint32_t combine) {
+        DJ_HOST_ASSERT(layers.empty() && dispatch >= 1 && dispatch <= 8 && combine >= 1 && combine <= 8);
+        dispatch_rows = dispatch;
+        combine_rows = combine;
     }
 
     void set_merge_limit(uint32_t limit) {

@@ -181,6 +181,11 @@ def preflight(native):
             hasattr(dg._C._AsyncEndpoint, "urma_dispatch"),
             "Missing Dispatch transport support. Rerun bash afd_va035_offline.sh build",
         )
+        check(
+            hasattr(dg._C._AsyncEndpoint, "set_comm_rows"),
+            "Missing FFN row controls. Rerun bash afd_va035_offline.sh build",
+        )
+        dispatch_rows, combine_rows = spec.comm_rows_per_step()
         profiling = spec.profile_enabled()
         dispatch = os.environ.get("AFD_DG_DISPATCH_TRANSPORT", "mte")
         check(
@@ -215,6 +220,10 @@ def preflight(native):
             limit,
             "source_order",
             order,
+            "dispatch_rows_per_step",
+            dispatch_rows,
+            "combine_rows_per_step",
+            combine_rows,
             "dispatch_transport",
             dispatch,
             "combine_transport",
@@ -308,6 +317,8 @@ def preflight(native):
             rows_per_slot=spec.CAPACITY,
             merge_capacity=dg._C._async_merge_capacity,
             bytes_per_rank=spec.NBYTES,
+            dispatch_rows_per_step=dispatch_rows,
+            combine_rows_per_step=combine_rows,
             dispatch_transport=dispatch,
             combine_transport=transport,
             ffn_profile=profiling,
@@ -538,6 +549,8 @@ def record_benchmark(results, native, reports):
                 dict(
                     run=data["run"],
                     baseline=label,
+                    dispatch_rows_per_step=data.get("dispatch_rows_per_step"),
+                    combine_rows_per_step=data.get("combine_rows_per_step"),
                     dispatch_transport=data.get("dispatch_transport", "mte"),
                     transport=data["combine_transport"],
                     segment=segment,
@@ -594,6 +607,9 @@ def summary(mode, native, signature):
     if not native:
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check_dg_drain(reports, ffn)
+        for key in ("dispatch_rows_per_step", "combine_rows_per_step"):
+            results[key] = results["dg_build"][key]
+            check(all(f[key] == results[key] for f in ffn), f"FFN {key} mismatch")
         check(
             all(f["dispatch_transport"] == results["dispatch_transport"] for f in ffn),
             "FFN Dispatch transport mismatch",
@@ -654,6 +670,8 @@ def summary(mode, native, signature):
                     mbt=shape["mbt"],
                     merge_limit=results["merge_limit"],
                     source_order=results["source_order"],
+                    dispatch_rows_per_step=results["dispatch_rows_per_step"],
+                    combine_rows_per_step=results["combine_rows_per_step"],
                     dispatch_transport=results["dispatch_transport"],
                     combine_transport=results["combine_transport"],
                 )

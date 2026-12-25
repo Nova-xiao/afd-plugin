@@ -165,6 +165,8 @@ tokens for this mode. Run `benchmark` separately with the same settings.
 | `AFD_DG_LAYER_TIMING` | 0 | Set to `1` for steady-state NPU events in both benchmark modes. See [layer timing and Native URMA](../recipe/npu/va035/README.md#前后-20-层耗时与-native-urma-基线). |
 | `NATIVE_DG_COMBINE_TRANSPORT` | mte | Native EP8 only. `mte` keeps image DG. `urma` requires the rebuilt extension and UBC_CTP links for remote Combine rows. |
 | `AFD_DG_FFN_PROFILE` | 0 | Set to `1` for device pipeline counters on each F rank. Recalibrate after switching. See [sampling and interpretation](../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点). |
+| `AFD_DG_DISPATCH_ROWS_PER_STEP` | 2 | Maximum routed rows each AIV1 pulls per split FFN scheduler turn (1–8). Use the same value on all ranks and recalibrate after changes. |
+| `AFD_DG_COMBINE_ROWS_PER_STEP` | 2 | Independent row limit for each AIV1 writing results (1–8). Both limits apply to MTE and URMA. See [VA035 experiments](../recipe/npu/va035/README.md#调整-ffn-每轮通信行数). |
 | `AFD_DG_DISPATCH_TRANSPORT` | mte | DG FFN input path. `urma` reads activations and scales via UBC_CTP. Independent of Combine. Use the same setting on all ranks and recalibrate after switching. |
 | `AFD_DG_COMBINE_TRANSPORT` | mte | DG FFN return path. `mte` uses mapped UBMEM stores. `urma` requires UBC_CTP links and uses HCOMM queues. Set the same value on all ranks. Recalibrate after switching. |
 | `AFD_DG_SOURCE_ORDER` | contiguous | FFN input reads within each expert. `contiguous` follows the merged source list. `interleaved` uses the Native DG coprime stride across nonempty attention ranks. Set the same value on all ranks before startup. |

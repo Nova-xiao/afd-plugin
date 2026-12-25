@@ -115,7 +115,18 @@ def summarize(group, rows, settings, pipeline):
 def report(path, out):
     with zipfile.ZipFile(path) as z:
         ranks = [json.loads(z.read(f"fanout-{i}.json")) for i in range(2 * ATTN)]
-    keys = ("dispatch_transport", "combine_transport", "source_order", "ffn_profile")
+    for rank in ranks:
+        # Archives before the row controls always used two rows per turn.
+        rank.setdefault("dispatch_rows_per_step", 2)
+        rank.setdefault("combine_rows_per_step", 2)
+    keys = (
+        "dispatch_rows_per_step",
+        "combine_rows_per_step",
+        "dispatch_transport",
+        "combine_transport",
+        "source_order",
+        "ffn_profile",
+    )
     settings = {k: ranks[0][k] for k in keys}
     for i, r in enumerate(ranks):
         check(

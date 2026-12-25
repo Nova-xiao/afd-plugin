@@ -20,6 +20,13 @@ case "$NATIVE_DG_COMBINE_TRANSPORT" in
     *) echo 'NATIVE_DG_COMBINE_TRANSPORT must be mte or urma' >&2; exit 2 ;;
 esac
 echo "Native EP8 Combine=$NATIVE_DG_COMBINE_TRANSPORT"
+export AFD_DG_DISPATCH_ROWS_PER_STEP="${AFD_DG_DISPATCH_ROWS_PER_STEP:-2}"
+export AFD_DG_COMBINE_ROWS_PER_STEP="${AFD_DG_COMBINE_ROWS_PER_STEP:-2}"
+if [[ ! $AFD_DG_DISPATCH_ROWS_PER_STEP =~ ^[1-8]$ || ! $AFD_DG_COMBINE_ROWS_PER_STEP =~ ^[1-8]$ ]]; then
+    echo 'AFD_DG_DISPATCH_ROWS_PER_STEP and AFD_DG_COMBINE_ROWS_PER_STEP must be integers in 1..8' >&2
+    exit 2
+fi
+echo "Rows per step: Dispatch=$AFD_DG_DISPATCH_ROWS_PER_STEP Combine=$AFD_DG_COMBINE_ROWS_PER_STEP"
 export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
 export AFD_DG_DISPATCH_TRANSPORT="${AFD_DG_DISPATCH_TRANSPORT:-mte}"
 export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
@@ -49,8 +56,8 @@ case "$AFD_DG_SOURCE_ORDER" in
     contiguous|interleaved) ;;
     *) echo "Expected contiguous or interleaved" >&2; exit 2 ;;
 esac
-grep -q '^FFN_DISPATCH_TRANSPORT_OK ' "$root/offline.log" || {
-    echo 'Rebuild BS_BUILD with build_sweep.sh for separate Dispatch and Combine transports' >&2
+grep -q '^FFN_COMM_ROWS_OK' "$root/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for adjustable FFN rows per step' >&2
     exit 1
 }
 for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do

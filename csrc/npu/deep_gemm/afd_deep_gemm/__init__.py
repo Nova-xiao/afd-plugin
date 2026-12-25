@@ -23,6 +23,7 @@ from .mega.async_mega import (
     DISPATCH_TRANSPORTS,
     AsyncMegaBuffer,
     Ticket,
+    comm_rows_per_step,
     profile_enabled,
     selected_dispatch,
     selected_transport,
@@ -95,8 +96,11 @@ def precompile_async(
     attn_ranks_per_dp: int = 1,
     dispatch_transport: str | None = None,
     combine_transport: str | None = None,
+    dispatch_rows_per_step: int | None = None,
+    combine_rows_per_step: int | None = None,
 ) -> dict[str, Path]:
     """Build the 4A4F kernels without creating a process group or loading an ELF."""
+    rows = comm_rows_per_step(dispatch_rows_per_step, combine_rows_per_step)
     dispatch = selected_dispatch(dispatch_transport)
     if dispatch not in DISPATCH_TRANSPORTS:
         raise ValueError(
@@ -117,5 +121,6 @@ def precompile_async(
             dispatch == "urma",
             transport == "urma",
             profile_enabled(),
+            *rows,
         ).items()
     }

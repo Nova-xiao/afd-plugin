@@ -305,6 +305,8 @@ def worker(args: argparse.Namespace) -> None:
             weights=case.record["weights"],
             ffn_profile=case.buf.ffn_profile,
             source_order=case.buf.source_order,
+            dispatch_rows_per_step=case.buf.dispatch_rows_per_step,
+            combine_rows_per_step=case.buf.combine_rows_per_step,
             dispatch_transport=case.buf.dispatch_transport,
             combine_transport=case.buf.combine_transport,
             extension=dg._C.__file__,
@@ -337,6 +339,8 @@ def summary(args: argparse.Namespace) -> None:
         "warmup": args.warmup,
         "ticks": TICKS,
         "source_order": reports[0].get("source_order", "contiguous"),
+        "dispatch_rows_per_step": reports[0].get("dispatch_rows_per_step", 2),
+        "combine_rows_per_step": reports[0].get("combine_rows_per_step", 2),
         "dispatch_transport": reports[0].get("dispatch_transport", "mte"),
         "combine_transport": reports[0].get("combine_transport", "mte"),
         "cases": {},
@@ -387,6 +391,12 @@ def summary(args: argparse.Namespace) -> None:
                                     slots=width,
                                     f_rank=rank,
                                     source_order=result["source_order"],
+                                    dispatch_rows_per_step=result[
+                                        "dispatch_rows_per_step"
+                                    ],
+                                    combine_rows_per_step=result[
+                                        "combine_rows_per_step"
+                                    ],
                                     dispatch_transport=result["dispatch_transport"],
                                     combine_transport=result["combine_transport"],
                                 )

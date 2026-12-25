@@ -261,6 +261,8 @@ def report(paths, out):
             rank.get("dispatch_transport", "mte"),
             rank.get("combine_transport", "mte"),
             rank.get("ffn_profile", False),
+            rank.get("dispatch_rows_per_step", 2),
+            rank.get("combine_rows_per_step", 2),
         )
         for src in sources
         for mode, ranks in src.items()
@@ -269,10 +271,10 @@ def report(paths, out):
     }
     check(
         len(variants) <= 1,
-        "mixed DG source orders, Dispatch/Combine transports or FFN profile modes",
+        "mixed DG source orders, transports, FFN profile modes or rows per step",
     )
-    order, dispatch, transport, profile = next(
-        iter(variants), ("native", "mte", "native", False)
+    order, dispatch, transport, profile, dispatch_rows, combine_rows = next(
+        iter(variants), ("native", "mte", "native", False, 2, 2)
     )
     ep8 = {
         rank.get("combine_transport", "native")
@@ -333,6 +335,8 @@ def report(paths, out):
                                     rows_per_A=n,
                                     f_rank=f_rank,
                                     source_order=order,
+                                    dispatch_rows_per_step=dispatch_rows,
+                                    combine_rows_per_step=combine_rows,
                                     dispatch_transport=dispatch,
                                     combine_transport=transport,
                                 )
@@ -367,6 +371,8 @@ def report(paths, out):
                 transport if split else native_paths[record["mode"]]
             )
             record["ffn_profile"] = split and profile
+            record["dispatch_rows_per_step"] = dispatch_rows if split else None
+            record["combine_rows_per_step"] = combine_rows if split else None
     if profile:
         pipeline.save(out / "ffn_pipeline.csv")
     save(out / "per_run.csv", separate)
@@ -386,6 +392,8 @@ def report(paths, out):
                         mode=rec["mode"],
                         source_order=order,
                         ffn_profile=profile,
+                        dispatch_rows_per_step=dispatch_rows,
+                        combine_rows_per_step=combine_rows,
                         dispatch_transport=dispatch,
                         combine_transport=transport,
                         rows=n,
@@ -415,6 +423,8 @@ def report(paths, out):
                 dict(
                     source_order=order,
                     ffn_profile=profile,
+                    dispatch_rows_per_step=dispatch_rows,
+                    combine_rows_per_step=combine_rows,
                     dispatch_transport=dispatch,
                     combine_transport=transport,
                     input_rows_per_claim=cp * rec["rows"],

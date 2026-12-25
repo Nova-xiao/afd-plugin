@@ -33,6 +33,29 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 汇总只需要标准库。可依次传入初测与复测的多个归档，须恰好包含一套完整的 EP4 参考。重复模式按有效样本数加权合并，per_run.csv 记录各作业独立统计。summary.csv 的稳定性标志按所有轮次的极差计算，另列两次作业均值的差异及末次作业自身是否稳定。
 
+## 调整每轮 Dispatch 和 Combine 行数
+
+`AFD_DG_DISPATCH_ROWS_PER_STEP` 和 `AFD_DG_COMBINE_ROWS_PER_STEP` 分别限制每个 AIV1 每轮调度最多拉取和回写的路由行数。两者独立，取 1 到 8 的整数，默认均为 2。每个满块 256 行，32 个 AIV1 各处理 8 行。取 2、4、8 时，每核分别需 4、2、1 次有效推进。尾块以当前核剩余行数为准。MTE 和 URMA 都生效，URMA 的在途块数和完成确认间隔保持不变。
+
+Python 直接调用 `AsyncMegaBuffer` 和 `precompile_async` 时，可传 `dispatch_rows_per_step` 和 `combine_rows_per_step`，显式参数优先于对应环境变量。预编译和执行传入相同的值即可复用内核。
+
+升级后先执行一次 `build_sweep.sh`，设置新的 `BS_BUILD`。运行时在八卡上使用相同的值。首次使用一组新参数时，计时前自动 JIT 编译 FFN，后续复用缓存。以下用单 A 来源实验固定 Combine 为 2，单独改变 Dispatch。
+
+```bash
+(
+    set -e
+    export BS_BUILD=/path/from/build_sweep BS_MODES=fanout
+    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_FFN_PROFILE=1 AFD_DG_COMBINE_ROWS_PER_STEP=2
+    for rows in 2 4 8; do
+        export AFD_DG_DISPATCH_ROWS_PER_STEP="$rows"
+        bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384 --active-f 1 2 4
+    done
+)
+```
+
+对照 `stats/fanout.csv` 的 `dispatch_wait_pct`、`mean_f_ms` 和 `stats/ffn_pipeline.csv` 的 `push_tail_cycles`。测回写时固定 Dispatch，改动 Combine。常规 `cp1`、`cp2`、`cp4` 扫描也使用这两个参数。结果记录 `dispatch_rows_per_step` 和 `combine_rows_per_step`。旧版拆分归档按 2/2 读取，不同配置分别汇总。Native 基线保持原调度。
+
 ## 单 A 来源的 F 卡并发对照
 
 固定 4A4F、EP4、单槽和相同的随机输入，只让 A0 发布。`--active-f 1 2 4` 控制同时执行的 F 卡数。每次发布后四张 F 各执行一次，分四轮、两轮或一轮完成。双卡轮换三种配对，A0 在全部回写完成后统一接收。每轮计时只覆盖同组的 FFN。保持八卡可用，测试期间避免其他进程使用这些卡。

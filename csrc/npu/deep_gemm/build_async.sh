@@ -38,6 +38,8 @@ check(hasattr(dg._C._AsyncEndpoint, "init_urma"), "rebuild host extension with b
 check(getattr(dg._C, "_async_profile_words", 0) == 32, "rebuild host extension with build_async.sh")
 print("FFN_PROFILE_OK", os.environ.get("AFD_DG_FFN_PROFILE", "0"))
 print("FFN_SOURCE_ORDER_OK")
+check(hasattr(dg._C._AsyncEndpoint, "set_comm_rows"), "rebuild for FFN row limits")
+print("FFN_COMM_ROWS_OK")
 check(hasattr(dg._C._AsyncEndpoint, "urma_dispatch"), "rebuild for URMA Dispatch")
 print("FFN_DISPATCH_TRANSPORT_OK", os.environ.get("AFD_DG_DISPATCH_TRANSPORT", "mte"))
 check(hasattr(dg._C.SymmBuffer, "urma_launches"), "rebuild for Native URMA")
