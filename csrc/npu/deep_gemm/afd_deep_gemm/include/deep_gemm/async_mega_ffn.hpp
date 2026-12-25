@@ -507,9 +507,15 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     const auto queue = reinterpret_cast<__ubuf__ QueueState*>(state_addr);
     urma::Jetty<kWorld, 1, wqes_per_stage, kCommDone> jetty(
         queue, reinterpret_cast<__ubuf__ uint64_t*>(wqe_addr), channels, rank_idx, core_idx);
-    // At most one completion group can be outstanding, even for a 64K sweep.
-    if (queue->sq_depth <= kNumCompletionMBlocks * rows_per_core + 4) {
-        __asc_aicore::printf("URMA Combine SQ too small rank=%u depth=%u\n", rank_idx, queue->sq_depth);
+    // The window includes the group being filled. Reserve one fenced NOP per
+    // group, plus the SQ guard used by Jetty::transfer_at.
+    constexpr uint32_t kWriteWindow = AFD_DG_COMBINE_INFLIGHT_GROUPS;
+    constexpr uint32_t kGroupWqes = kNumCompletionMBlocks * rows_per_core + 1;
+    static_assert(kWriteWindow >= 1 && kWriteWindow * kNumCompletionMBlocks <= kConfig.get_num_ring_blocks());
+    if (queue->sq_depth <= kWriteWindow * kGroupWqes + 4 || queue->cq_depth < kWriteWindow ||
+        queue->completed != queue->completions) {
+        __asc_aicore::printf("URMA Combine invalid queue rank=%u sq=%u cq=%u groups=%u\n",
+                             rank_idx, queue->sq_depth, queue->cq_depth, kWriteWindow);
         trap();
     }
     jetty.begin_stage(queue->head);
@@ -585,7 +591,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     uint64_t half_sources = 0, first_pull = 0, last_pull = 0, first_push = 0, last_push = 0;
     uint64_t pull_issue = 0, push_issue = 0, pull_busy = 0, output_missing = 0, cq_missing = 0, loops = 0;
 
-    uint64_t read_cq_missing = 0;
+    uint64_t read_cq_missing = 0, peak_write_groups = 0, write_window_full = 0;
     const auto advance_dispatch_pull = [&]() __aicore__ {
 #if AFD_DG_URMA_DISPATCH
         // Poll without blocking epilogue or Combine. Each ordered, fenced
@@ -861,25 +867,30 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         uint32_t pool_block_idx = 0;
         uint32_t m_idx_in_block;
         uint32_t valid_m;
-        bool pending = false;
+        uint32_t retired_blocks = 0;
     };
     CombinePushState push{.m_idx_in_block = core_idx};
 
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
 #if AFD_DG_URMA_COMBINE
-        // Keep dispatch and the epilogue running while the NIC drains this
-        // group. kCombineSent also grants AIC permission to reuse the ring.
-        if (push.pending) {
-            if (jetty.poll() != queue->completions) {
-                if constexpr (kProfile)
+        // Each CQE frees only the oldest group. Jetty::poll advances the SQ
+        // tail to that NOP, even if later groups have already been submitted.
+        const uint32_t completed = queue->completed;
+        if (completed != queue->completions) {
+            if (jetty.poll() != completed) {
+                asc_sync_data_barrier(DSB_DDR);
+                push.retired_blocks = min(push.retired_blocks + kNumCompletionMBlocks, num_routed_m_blocks);
+                publish_block_progress(layout::kCombineSent, push.retired_blocks - 1);
+            } else {
+                const bool full = queue->completions - completed >= kWriteWindow;
+                if constexpr (kProfile) {
                     ++cq_missing;
-                return;
+                    write_window_full += full && push.pool_block_idx < num_routed_m_blocks;
+                }
+                if (full)
+                    return;
             }
-            asc_sync_data_barrier(DSB_DDR);
-            queue->start_head = queue->head;
-            push.pending = false;
-            publish_block_progress(layout::kCombineSent, push.pool_block_idx - 1);
         }
 #endif
         if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
@@ -941,21 +952,29 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                                      (!kLowLatency && push.pool_block_idx == num_routed_m_blocks));
 #if AFD_DG_URMA_COMBINE
             static_assert(!kLowLatency && !kHasSharedExperts);
-            // An empty last block may still have earlier WRITEs to retire.
-            push.pending = checkpoint && queue->head != queue->start_head;
-            if (push.pending) {
+            // An empty group behind an outstanding write still needs an
+            // ordered checkpoint. Only an idle SQ may retire it immediately.
+            if (checkpoint && queue->head != queue->start_head) {
                 jetty.append_checkpoint(queue->head);
                 jetty.advance_checkpoint();
+                if constexpr (kProfile) {
+                    const uint32_t pending = queue->completions - queue->completed;
+                    if (pending > peak_write_groups)
+                        peak_write_groups = pending;
+                }
+            } else if (checkpoint) {
+                push.retired_blocks = push.pool_block_idx;
+                publish_block_progress(layout::kCombineSent, push.retired_blocks - 1);
             }
             jetty.flush_stage();
             // The single stage's MTE3 -> S credit retires all SQ stores before the doorbell.
             jetty.begin_stage(queue->head);
             jetty.commit();
             asc_sync_data_barrier(DSB_DDR);
-#endif
-            // Cores without any writes must contribute to the same progress counter.
-            if (checkpoint && !push.pending)
+#else
+            if (checkpoint)
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
+#endif
         }
         if constexpr (kProfile) {
             const auto now = cycle();
@@ -982,7 +1001,11 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         if (pull.pool_block_idx != num_routed_m_blocks || reads->completed != reads->completions)
             return false;
 #endif
-        return epi.phase == sched::BlockPhase::kDone && push.pool_block_idx == num_routed_m_blocks && !push.pending;
+#if AFD_DG_URMA_COMBINE
+        if (push.retired_blocks != num_routed_m_blocks)
+            return false;
+#endif
+        return epi.phase == sched::BlockPhase::kDone && push.pool_block_idx == num_routed_m_blocks;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
     const auto loop_end = cycle();
     // All AIV1s retire MTE stores or URMA completions before core zero publishes done.
@@ -1009,6 +1032,8 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             asc_store_dev(profile + 22, cq_missing);
             asc_store_dev(profile + 23, loops);
             asc_store_dev(profile + 29, read_cq_missing);
+            asc_store_dev(profile + 30, peak_write_groups);
+            asc_store_dev(profile + 31, write_window_full);
         }
     }
 }

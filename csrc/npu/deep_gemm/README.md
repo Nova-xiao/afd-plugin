@@ -13,7 +13,8 @@
 `AFD_DG_COMBINE_TRANSPORT=mte` 保留原有 F 到 A 的 BF16 行回写。设置为 `urma` 后，F 卡的 AIV1 把本地输出环中每行的 GM 地址和目标偏移写成 URMA WRITE 描述符，交给 HCOMM 的 UBC_CTP 通道传输。目标偏移由 A 的槽号、Combine 缓冲区偏移和原始 token/TopK 行号计算。共享专家、归约和完成标志继续走原路径。两种模式都可以独立搭配 `AFD_DG_SOURCE_ORDER`。
 
 - 任一方向开启 URMA 时，八个端点在原有对称区上额外注册 URMA 内存。无需再分配一份专家输出，通信队列本身会占用额外资源。
-- 回写时每个 M 块提交一次描述符。每 16 个 M 块以及最后一组，用带 fence 的 NOP 确认先前的 WRITE 已完成。等完成记录期间，AIV1 仍可推进输入读取和激活计算。该组无数据的核直接报告完成。
+- 回写时每个 M 块提交一次描述符。每 16 个 M 块以及最后一组，用带 fence 的 NOP 确认先前的 WRITE 已完成。等完成记录期间，AIV1 仍可推进输入读取和激活计算。本核在该组无数据且此前的回写已全部确认时可直接报告完成。
+- `AFD_DG_COMBINE_INFLIGHT_GROUPS` 控制每条回写队列的在途组数。默认 1，设为 2 或 3 时可以在等待前一组回执期间继续发下一组。每次按序确认一组，只释放这一组的输出地址。详见[在途组数实验](SWEEP.md#调整-urma-combine-在途组数)。
 - 确认后发布 `kCombineSent`，允许 AIC 复用本地输出环。全部核完成最后一组后再向对应的 A 槽写 `done`。通道建立失败、完成记录报错或超时均按失败处理，不自动切回 MTE。
 
 队列实现来自 [DeepGEMM-Ascend fd5d22d 的 comm/urma.hpp](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7/deep_gemm/include/deep_gemm/comm/urma.hpp)，沿用目录内 MIT 许可。本分支新增异步 FFN 接入和完成错误检查。见[单算子对照](SWEEP.md)和[端到端对照](../../../recipe/npu/va035/README.md#urma-dispatch-与-combine-对照)。

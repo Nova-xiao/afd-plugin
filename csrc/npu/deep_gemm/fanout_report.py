@@ -97,6 +97,9 @@ def summarize(group, rows, settings, pipeline):
                 / total("blocks"),
                 pull_issue_per_block=total("pull_issue") / total("blocks"),
                 push_issue_per_block=total("push_issue") / total("blocks"),
+                mean_peak_write_groups=total("peak_write_groups") / len(profiles),
+                write_window_full_per_block=total("write_window_full")
+                / total("blocks"),
                 write_cq_misses_per_block=total("cq_misses") / total("blocks"),
                 read_cq_misses_per_block=total("read_cq_misses") / total("blocks"),
             )
@@ -119,9 +122,11 @@ def report(path, out):
         # Archives before the row controls always used two rows per turn.
         rank.setdefault("dispatch_rows_per_step", 2)
         rank.setdefault("combine_rows_per_step", 2)
+        rank.setdefault("combine_inflight_groups", 1)
     keys = (
         "dispatch_rows_per_step",
         "combine_rows_per_step",
+        "combine_inflight_groups",
         "dispatch_transport",
         "combine_transport",
         "source_order",

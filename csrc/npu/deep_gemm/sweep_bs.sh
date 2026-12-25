@@ -30,6 +30,12 @@ echo "Rows per step: Dispatch=$AFD_DG_DISPATCH_ROWS_PER_STEP Combine=$AFD_DG_COM
 export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
 export AFD_DG_DISPATCH_TRANSPORT="${AFD_DG_DISPATCH_TRANSPORT:-mte}"
 export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
+export AFD_DG_COMBINE_INFLIGHT_GROUPS="${AFD_DG_COMBINE_INFLIGHT_GROUPS-1}"
+if [[ ! $AFD_DG_COMBINE_INFLIGHT_GROUPS =~ ^[1-3]$ || ( ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma && $AFD_DG_COMBINE_INFLIGHT_GROUPS != 1 ) ]]; then
+    echo 'AFD_DG_COMBINE_INFLIGHT_GROUPS must be 1 for MTE or 1..3 for URMA' >&2
+    exit 2
+fi
+echo "Combine in-flight groups: $AFD_DG_COMBINE_INFLIGHT_GROUPS"
 if [[ " ${BS_MODES:-} " == *" fanout "* ]]; then
     [[ "$BS_MODES" == fanout ]] || { echo 'Run BS_MODES=fanout separately' >&2; exit 2; }
     export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-1}"
@@ -56,8 +62,8 @@ case "$AFD_DG_SOURCE_ORDER" in
     contiguous|interleaved) ;;
     *) echo "Expected contiguous or interleaved" >&2; exit 2 ;;
 esac
-grep -q '^FFN_COMM_ROWS_OK' "$root/offline.log" || {
-    echo 'Rebuild BS_BUILD with build_sweep.sh for adjustable FFN rows per step' >&2
+grep -q '^FFN_COMBINE_WINDOW_OK' "$root/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for adjustable URMA Combine windows' >&2
     exit 1
 }
 for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do

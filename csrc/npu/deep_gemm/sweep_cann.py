@@ -303,6 +303,7 @@ def run(args):
             source_order=bench.case.buf.source_order,
             dispatch_rows_per_step=bench.case.buf.dispatch_rows_per_step,
             combine_rows_per_step=bench.case.buf.combine_rows_per_step,
+            combine_inflight_groups=bench.case.buf.combine_inflight_groups,
             dispatch_transport=bench.case.buf.dispatch_transport,
             combine_transport=bench.case.buf.combine_transport,
             weights=bench.weights,

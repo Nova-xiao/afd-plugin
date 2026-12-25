@@ -263,6 +263,7 @@ def report(paths, out):
             rank.get("ffn_profile", False),
             rank.get("dispatch_rows_per_step", 2),
             rank.get("combine_rows_per_step", 2),
+            rank.get("combine_inflight_groups", 1),
         )
         for src in sources
         for mode, ranks in src.items()
@@ -271,10 +272,10 @@ def report(paths, out):
     }
     check(
         len(variants) <= 1,
-        "mixed DG source orders, transports, FFN profile modes or rows per step",
+        "mixed DG source orders, transports, profile modes, rows or Combine windows",
     )
-    order, dispatch, transport, profile, dispatch_rows, combine_rows = next(
-        iter(variants), ("native", "mte", "native", False, 2, 2)
+    order, dispatch, transport, profile, dispatch_rows, combine_rows, combine_groups = (
+        next(iter(variants), ("native", "mte", "native", False, 2, 2, 1))
     )
     ep8 = {
         rank.get("combine_transport", "native")
@@ -337,6 +338,7 @@ def report(paths, out):
                                     source_order=order,
                                     dispatch_rows_per_step=dispatch_rows,
                                     combine_rows_per_step=combine_rows,
+                                    combine_inflight_groups=combine_groups,
                                     dispatch_transport=dispatch,
                                     combine_transport=transport,
                                 )
@@ -373,6 +375,7 @@ def report(paths, out):
             record["ffn_profile"] = split and profile
             record["dispatch_rows_per_step"] = dispatch_rows if split else None
             record["combine_rows_per_step"] = combine_rows if split else None
+            record["combine_inflight_groups"] = combine_groups if split else None
     if profile:
         pipeline.save(out / "ffn_pipeline.csv")
     save(out / "per_run.csv", separate)
@@ -394,6 +397,7 @@ def report(paths, out):
                         ffn_profile=profile,
                         dispatch_rows_per_step=dispatch_rows,
                         combine_rows_per_step=combine_rows,
+                        combine_inflight_groups=combine_groups,
                         dispatch_transport=dispatch,
                         combine_transport=transport,
                         rows=n,
@@ -425,6 +429,7 @@ def report(paths, out):
                     ffn_profile=profile,
                     dispatch_rows_per_step=dispatch_rows,
                     combine_rows_per_step=combine_rows,
+                    combine_inflight_groups=combine_groups,
                     dispatch_transport=dispatch,
                     combine_transport=transport,
                     input_rows_per_claim=cp * rec["rows"],

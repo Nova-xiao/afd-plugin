@@ -120,6 +120,7 @@ class Case:
             self.record["source_order"] = self.buf.source_order
             self.record["dispatch_rows_per_step"] = self.buf.dispatch_rows_per_step
             self.record["combine_rows_per_step"] = self.buf.combine_rows_per_step
+            self.record["combine_inflight_groups"] = self.buf.combine_inflight_groups
             self.record["dispatch_transport"] = self.buf.dispatch_transport
             self.record["combine_transport"] = self.buf.combine_transport
             check(self.buf.dp_size == self.groups, "wrong logical DP count")
@@ -492,6 +493,9 @@ def summary(args: argparse.Namespace) -> None:
         "source_order": reports["split"][0].get("source_order", "contiguous"),
         "dispatch_rows_per_step": reports["split"][0].get("dispatch_rows_per_step", 2),
         "combine_rows_per_step": reports["split"][0].get("combine_rows_per_step", 2),
+        "combine_inflight_groups": reports["split"][0].get(
+            "combine_inflight_groups", 1
+        ),
         "dispatch_transport": reports["split"][0].get("dispatch_transport", "mte"),
         "combine_transport": reports["split"][0].get("combine_transport", "mte"),
         "cp": args.cp,

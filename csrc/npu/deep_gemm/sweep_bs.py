@@ -401,6 +401,9 @@ def run(args):
             combine_rows_per_step=None
             if native
             else bench.case.buf.combine_rows_per_step,
+            combine_inflight_groups=None
+            if native
+            else bench.case.buf.combine_inflight_groups,
             dispatch_transport="mte" if native else bench.case.buf.dispatch_transport,
             combine_transport=("urma" if urma else "mte")
             if native

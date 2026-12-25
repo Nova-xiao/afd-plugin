@@ -10,7 +10,8 @@ FIELDS = (  # noqa: SIM905 - mirror the four 64-byte regions in device order.
     "blocks pull_begin pull_end push_begin push_end aiv drain "
     "pending_start pending_half pending_end pull_issue push_issue "
     "pull_ring_misses output_misses cq_misses polls "
-    "weights source_mask rows layer width read_cq_misses reserved1 reserved2"
+    "weights source_mask rows layer width read_cq_misses "
+    "peak_write_groups write_window_full"
 ).split()
 TIMES = (  # noqa: SIM905 - keep related elapsed times together.
     "claim_wait setup aic dispatch_wait linear1_wait ring_wait join "
@@ -35,7 +36,8 @@ def decode(record):
         and d["dispatch_wait"] + d["linear1_wait"] + d["ring_wait"] <= d["aic"]
         and d["pull_issue"] + d["push_issue"] <= d["aiv"]
         and d["read_cq_misses"] <= d["polls"]
-        and not any(record[30:])
+        and d["peak_write_groups"] <= 3
+        and d["write_window_full"] <= d["cq_misses"] <= d["polls"]
     ):
         raise ValueError(f"Inconsistent FFN counters at step {d['step']}")
     d["overlap_window"] = max(
@@ -79,6 +81,8 @@ class PipelineReport:
                 "output_misses",
                 "cq_misses",
                 "read_cq_misses",
+                "peak_write_groups",
+                "write_window_full",
                 "polls",
                 "blocks",
                 "rows",

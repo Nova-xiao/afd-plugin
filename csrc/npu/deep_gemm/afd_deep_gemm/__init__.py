@@ -25,6 +25,7 @@ from .mega.async_mega import (
     Ticket,
     comm_rows_per_step,
     profile_enabled,
+    selected_combine_groups,
     selected_dispatch,
     selected_transport,
 )
@@ -98,6 +99,7 @@ def precompile_async(
     combine_transport: str | None = None,
     dispatch_rows_per_step: int | None = None,
     combine_rows_per_step: int | None = None,
+    combine_inflight_groups: int | None = None,
 ) -> dict[str, Path]:
     """Build the 4A4F kernels without creating a process group or loading an ELF."""
     rows = comm_rows_per_step(dispatch_rows_per_step, combine_rows_per_step)
@@ -122,5 +124,6 @@ def precompile_async(
             transport == "urma",
             profile_enabled(),
             *rows,
+            selected_combine_groups(transport, combine_inflight_groups),
         ).items()
     }

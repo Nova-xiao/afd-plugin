@@ -56,11 +56,41 @@ Python 直接调用 `AsyncMegaBuffer` 和 `precompile_async` 时，可传 `dispa
 
 对照 `stats/fanout.csv` 的 `dispatch_wait_pct`、`mean_f_ms` 和 `stats/ffn_pipeline.csv` 的 `push_tail_cycles`。测回写时固定 Dispatch，改动 Combine。常规 `cp1`、`cp2`、`cp4` 扫描也使用这两个参数。结果记录 `dispatch_rows_per_step` 和 `combine_rows_per_step`。旧版拆分归档按 2/2 读取，不同配置分别汇总。Native 基线保持原调度。
 
+## 调整 URMA Combine 在途组数
+
+`AFD_DG_COMBINE_INFLIGHT_GROUPS` 控制每张 F 卡上每个 AIV1 的回写队列。每处理 16 个输出 M 块请求一次完成确认，尾组按实际块数确认。默认 1 时，上一组确认后才能发下一组。设为 2 时，等第一组回执期间可以继续发第二组。输出环形缓冲区共 48 块，最多允许 3 组。每个回执只释放对应组，FFN 返回前等待所有组完成。
+
+这个参数保持每轮行数、分组大小和队列数不变。额外的组可利用等待回执时的发送空档，也会占用更多队列项。链路繁忙时，排队可能拉长回写尾部或影响 Dispatch。MTE Combine 只接受 1。Native 保持原调度。
+
+Python 调用可向 `AsyncMegaBuffer` 和 `precompile_async` 传入 `combine_inflight_groups` 覆盖环境变量。独立精度测试先按[精度验证步骤](ASYNC.md#验证-urma-dispatch-与-combine)执行一次 `build_async.sh`，然后运行以下命令，核对 `equal_summary.json` 的 `combine_inflight_groups` 和逐元素比对结果。
+
+```bash
+AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_COMBINE_INFLIGHT_GROUPS=2 bash csrc/npu/deep_gemm/compare_cp.sh
+```
+
+性能测试升级后先运行一次 `build_sweep.sh`。八个 rank 取相同值，切换组数时按需 JIT 编译 FFN。以下固定每轮行数为 2/2，分别测试 1、2、4 张 F 同时访问 A0。
+
+```bash
+(
+    set -e
+    export BS_BUILD=/path/from/build_sweep BS_MODES=fanout
+    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_DISPATCH_ROWS_PER_STEP=2 AFD_DG_COMBINE_ROWS_PER_STEP=2
+    export AFD_DG_FFN_PROFILE=1 AFD_DG_SOURCE_ORDER=interleaved
+    for groups in 1 2 3; do
+        export AFD_DG_COMBINE_INFLIGHT_GROUPS="$groups"
+        bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384 --active-f 1 2 4
+    done
+)
+```
+
+按 `active_f` 对齐各次 `stats/fanout.csv`，查看 `combine_inflight_groups`、`mean_wave_ms` 和 `mean_f_ms`。`mean_peak_write_groups` 是每次 F 领取任务时采样核的未确认组数峰值的均值，`write_window_full_per_block` 是窗口满且还有块要发时的写 CQ 轮询未命中总次数除以总块数。用 `stats/ffn_pipeline.csv` 的 `push_tail_cycles`、`ring_wait_pct` 和 `dispatch_wait_pct` 核对尾部和等待变化。旧版拆分归档按 1 组读取，两个新计数器的零值表示当时未采集。常规 `cp1`、`cp2`、`cp4` 扫描也支持此参数。
+
 ## 单 A 来源的 F 卡并发对照
 
 固定 4A4F、EP4、单槽和相同的随机输入，只让 A0 发布。`--active-f 1 2 4` 控制同时执行的 F 卡数。每次发布后四张 F 各执行一次，分四轮、两轮或一轮完成。双卡轮换三种配对，A0 在全部回写完成后统一接收。每轮计时只覆盖同组的 FFN。保持八卡可用，测试期间避免其他进程使用这些卡。
 
-`--rows` 默认为 16384，对应 MBT 32K 前 20 层单个满载 ubatch 的行数。每张 F 固定处理 24576 条路由，96 个专家各 256 行。沿用已支持独立 Dispatch 和 Combine 开关的 `BS_BUILD`，无需重新编译。以下先复现已有 profiling 的传输配置。
+`--rows` 默认为 16384，对应 MBT 32K 前 20 层单个满载 ubatch 的行数。每张 F 固定处理 24576 条路由，96 个专家各 256 行。使用本版 `build_sweep.sh` 生成的 `BS_BUILD`。以下先复现已有 profiling 的传输配置。
 
 ```bash
 BS_BUILD=/path/from/build_sweep BS_MODES=fanout \
@@ -188,6 +218,8 @@ FFN 内核新增启动参数，先用上面的 `build_sweep.sh` 重新生成一�
 | `aiv_cycles` / `drain_cycles` / `push_tail_cycles` | AIV1 循环跨度、循环后等全部核回写完成、最后一次本核回写代码段结束至全核确认的总尾部 |
 | `mean_read_cq_misses` | URMA 拉取完成记录未到的轮询次数。用 `dispatch_wait_pct` 与 F 执行时间判断收益，次数仅作辅助 |
 | `mean_pull_ring_misses` / `mean_output_misses` / `mean_cq_misses` | 输入环未释放、Linear2 输出未到、URMA 写 CQ 未到的检查次数，结合 `mean_polls` 看。检查失败时仍可推进其他工作 |
+| `mean_peak_write_groups` | 每次 F 领取任务期间，采样核已提交完成标记且尚未收到回执的最大组数，按领取次数取均值 |
+| `mean_write_window_full` | 写 CQ 轮询未命中且在途组数已满、还有块要发的次数，按领取次数取均值。排除最终排空，次数不代表等待时长 |
 | `other_start_pct` / `other_half_pct` / `other_end_pct` | 当前领取组之外的 A 卡有未领取槽的样本占比。分别在 AIV1 循环前、本核拉取过半 M 块、回写确认后采样，允许不同层。无 M 块时中点记零 |
 
 `new_other_half_pct` 是拉取过半时已有其他 A 卡就绪、且该卡在本次循环开始时没有待取任务的样本占比。单算子分阶段测试在 FFN 前已经提交全部输入。跨任务预取的机会要看端到端数据。计数器不直接测量链路带宽或 MTE 空闲率。

@@ -201,16 +201,25 @@ def report(path, out, prior):
             r.get("source_order", "contiguous"),
             r.get("dispatch_rows_per_step", 2),
             r.get("combine_rows_per_step", 2),
+            r.get("combine_inflight_groups", 1),
             r.get("dispatch_transport", "mte"),
             r.get("combine_transport", "mte"),
         )
         for ranks in runs.values()
         for r in ranks.values()
     }
-    check(len(variants) == 1, "mixed DG source orders, rows per step or transports")
-    source_order, dispatch_rows, combine_rows, dispatch_transport, combine_transport = (
-        variants.pop()
+    check(
+        len(variants) == 1,
+        "mixed DG source orders, rows per step, Combine windows or transports",
     )
+    (
+        source_order,
+        dispatch_rows,
+        combine_rows,
+        combine_groups,
+        dispatch_transport,
+        combine_transport,
+    ) = variants.pop()
     previous = load(prior) if prior else None
     out.mkdir(exist_ok=True, parents=True)
     comparisons = []
@@ -250,6 +259,7 @@ def report(path, out, prior):
             item["dg_source_order"] = source_order
             item["dg_dispatch_rows_per_step"] = dispatch_rows
             item["dg_combine_rows_per_step"] = combine_rows
+            item["dg_combine_inflight_groups"] = combine_groups
             item["dg_dispatch_transport"] = dispatch_transport
             item["dg_combine_transport"] = combine_transport
         save(out / f"{name}.csv", items)

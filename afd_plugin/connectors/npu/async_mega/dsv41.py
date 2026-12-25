@@ -163,6 +163,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
                 self.source_order = self.buffer.source_order
                 self.dispatch_rows_per_step = self.buffer.dispatch_rows_per_step
                 self.combine_rows_per_step = self.buffer.combine_rows_per_step
+                self.combine_inflight_groups = self.buffer.combine_inflight_groups
                 self.dispatch_transport = self.buffer.dispatch_transport
                 self.combine_transport = self.buffer.combine_transport
                 if not self.attention:

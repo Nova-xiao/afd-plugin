@@ -20,7 +20,8 @@ static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch
     launch_async_mega_ffn(ep.width, ep.address(), ep.pointers.data_ptr<int64_t>(), ep.layers.size(),
                           serial, ep.clamp, receipt ? receipt->data_ptr<int32_t>() : nullptr,
                           ep.merge_limit, ep.interleaved, ep.channels, ep.urma_dispatch, ep.urma_combine,
-                          ep.dispatch_rows, ep.combine_rows, profile ? profile->data_ptr<int64_t>() : nullptr);
+                          ep.dispatch_rows, ep.combine_rows, ep.combine_groups,
+                          profile ? profile->data_ptr<int64_t>() : nullptr);
 }
 
 } // namespace deep_gemm::mega_moe::async_mega_ffn

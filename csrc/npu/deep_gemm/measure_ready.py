@@ -307,6 +307,7 @@ def worker(args: argparse.Namespace) -> None:
             source_order=case.buf.source_order,
             dispatch_rows_per_step=case.buf.dispatch_rows_per_step,
             combine_rows_per_step=case.buf.combine_rows_per_step,
+            combine_inflight_groups=case.buf.combine_inflight_groups,
             dispatch_transport=case.buf.dispatch_transport,
             combine_transport=case.buf.combine_transport,
             extension=dg._C.__file__,
@@ -341,6 +342,7 @@ def summary(args: argparse.Namespace) -> None:
         "source_order": reports[0].get("source_order", "contiguous"),
         "dispatch_rows_per_step": reports[0].get("dispatch_rows_per_step", 2),
         "combine_rows_per_step": reports[0].get("combine_rows_per_step", 2),
+        "combine_inflight_groups": reports[0].get("combine_inflight_groups", 1),
         "dispatch_transport": reports[0].get("dispatch_transport", "mte"),
         "combine_transport": reports[0].get("combine_transport", "mte"),
         "cases": {},
@@ -398,6 +400,9 @@ def summary(args: argparse.Namespace) -> None:
                                         "combine_rows_per_step"
                                     ],
                                     dispatch_transport=result["dispatch_transport"],
+                                    combine_inflight_groups=result[
+                                        "combine_inflight_groups"
+                                    ],
                                     combine_transport=result["combine_transport"],
                                 )
                 for k in STAGES:

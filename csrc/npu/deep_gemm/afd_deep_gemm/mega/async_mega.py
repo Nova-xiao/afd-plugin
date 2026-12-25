@@ -62,6 +62,22 @@ def comm_rows_per_step(
     )
 
 
+def selected_combine_groups(
+    transport: str, override: int | None = None, *, collective: bool = False
+) -> int:
+    """Defer invalid per-rank settings to the joint check during startup."""
+    if override is None:
+        raw = os.environ.get("AFD_DG_COMBINE_INFLIGHT_GROUPS", "1")
+        override = int(raw) if raw in ("1", "2", "3") else 0
+    if type(override) is int and 1 <= override <= (3 if transport == "urma" else 1):
+        return override
+    if collective:
+        return 0
+    raise ValueError(
+        "AFD_DG_COMBINE_INFLIGHT_GROUPS must be 1 for MTE or 1..3 for URMA"
+    )
+
+
 def selected_dispatch(override: str | None) -> str:
     if override is not None:
         return override
@@ -123,6 +139,7 @@ class AsyncMegaBuffer:
         combine_transport: str | None = None,
         dispatch_rows_per_step: int | None = None,
         combine_rows_per_step: int | None = None,
+        combine_inflight_groups: int | None = None,
     ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
             raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
@@ -140,6 +157,9 @@ class AsyncMegaBuffer:
         self.dispatch_rows_per_step, self.combine_rows_per_step = comm_rows_per_step(
             dispatch_rows_per_step, combine_rows_per_step, collective=True
         )
+        self.combine_inflight_groups = selected_combine_groups(
+            transport, combine_inflight_groups, collective=True
+        )
         config = [
             1 + int(self.ffn_profile),
             width if type(width) is int and width in (1, 2, 4) else 0,
@@ -154,6 +174,7 @@ class AsyncMegaBuffer:
             else 0,
             self.dispatch_rows_per_step,
             self.combine_rows_per_step,
+            self.combine_inflight_groups,
         ]
         self.union_store = union_store
         backend = group._get_backend(torch.device("npu"))
@@ -180,7 +201,8 @@ class AsyncMegaBuffer:
                 f"AFD_DG_DISPATCH_TRANSPORT {DISPATCH_TRANSPORTS}, "
                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
                 "AFD_DG_DISPATCH_ROWS_PER_STEP and AFD_DG_COMBINE_ROWS_PER_STEP "
-                f"(integers in 1..8), got {config}: {agreed}"
+                "(integers in 1..8), AFD_DG_COMBINE_INFLIGHT_GROUPS "
+                f"(1 for MTE or 1..3 for URMA), got {config}: {agreed}"
             )
         self.source_order = source_order
         self.dispatch_transport = dispatch
@@ -193,6 +215,7 @@ class AsyncMegaBuffer:
         self.endpoint.set_comm_rows(
             self.dispatch_rows_per_step, self.combine_rows_per_step
         )
+        self.endpoint.set_combine_inflight_groups(self.combine_inflight_groups)
         self.endpoint.interleaved = source_order == "interleaved"
         if dispatch == "urma" or transport == "urma":
             self.endpoint.init_urma(

@@ -185,6 +185,10 @@ def preflight(native):
             hasattr(dg._C._AsyncEndpoint, "set_comm_rows"),
             "Missing FFN row controls. Rerun bash afd_va035_offline.sh build",
         )
+        check(
+            hasattr(dg._C._AsyncEndpoint, "set_combine_inflight_groups"),
+            "Missing Combine window support. Rerun bash afd_va035_offline.sh build",
+        )
         dispatch_rows, combine_rows = spec.comm_rows_per_step()
         profiling = spec.profile_enabled()
         dispatch = os.environ.get("AFD_DG_DISPATCH_TRANSPORT", "mte")
@@ -197,6 +201,7 @@ def preflight(native):
             transport in spec.COMBINE_TRANSPORTS,
             f"AFD_DG_COMBINE_TRANSPORT must be one of {spec.COMBINE_TRANSPORTS}",
         )
+        combine_groups = spec.selected_combine_groups(transport)
         order = os.environ["AFD_DG_SOURCE_ORDER"]
         check(
             order in spec.SOURCE_ORDERS,
@@ -224,6 +229,8 @@ def preflight(native):
             dispatch_rows,
             "combine_rows_per_step",
             combine_rows,
+            "combine_inflight_groups",
+            combine_groups,
             "dispatch_transport",
             dispatch,
             "combine_transport",
@@ -319,6 +326,7 @@ def preflight(native):
             bytes_per_rank=spec.NBYTES,
             dispatch_rows_per_step=dispatch_rows,
             combine_rows_per_step=combine_rows,
+            combine_inflight_groups=combine_groups,
             dispatch_transport=dispatch,
             combine_transport=transport,
             ffn_profile=profiling,
@@ -551,6 +559,7 @@ def record_benchmark(results, native, reports):
                     baseline=label,
                     dispatch_rows_per_step=data.get("dispatch_rows_per_step"),
                     combine_rows_per_step=data.get("combine_rows_per_step"),
+                    combine_inflight_groups=data.get("combine_inflight_groups"),
                     dispatch_transport=data.get("dispatch_transport", "mte"),
                     transport=data["combine_transport"],
                     segment=segment,
@@ -607,7 +616,11 @@ def summary(mode, native, signature):
     if not native:
         ffn = [read(RUN / f"F{i}.json") for i in range(A_RANKS)]
         check_dg_drain(reports, ffn)
-        for key in ("dispatch_rows_per_step", "combine_rows_per_step"):
+        for key in (
+            "dispatch_rows_per_step",
+            "combine_rows_per_step",
+            "combine_inflight_groups",
+        ):
             results[key] = results["dg_build"][key]
             check(all(f[key] == results[key] for f in ffn), f"FFN {key} mismatch")
         check(
@@ -672,6 +685,7 @@ def summary(mode, native, signature):
                     source_order=results["source_order"],
                     dispatch_rows_per_step=results["dispatch_rows_per_step"],
                     combine_rows_per_step=results["combine_rows_per_step"],
+                    combine_inflight_groups=results["combine_inflight_groups"],
                     dispatch_transport=results["dispatch_transport"],
                     combine_transport=results["combine_transport"],
                 )
