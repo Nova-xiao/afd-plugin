@@ -125,12 +125,12 @@ def main(build: Path, mode: str, value: int) -> None:
             header = home / "include/hccl/hccl_rank_graph.h"
             names = {}
             if header.is_file():
-                for key, value in re.findall(
+                for topo_name, enum_text in re.findall(
                     r"^\s*COMM_TOPO_(\w+)\s*=\s*(-?\d+)",
                     header.read_text(errors="replace"),
                     re.MULTILINE,
                 ):
-                    names[int(value)] = key
+                    names[int(enum_text)] = topo_name
             for layer in data["layers"]:
                 code = layer["type"]
                 layer["topology"] = (
