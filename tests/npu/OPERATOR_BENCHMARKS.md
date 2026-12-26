@@ -4,6 +4,27 @@ Standalone performance harnesses for Ascend NPU operators under `tests/npu/`.
 See [NPU validation](README.md) for environment setup, runtime contract checks,
 and numerical precision suites.
 
+## A5 communication bandwidth
+
+Run `python3 -m tests.npu.mega_comm_bandwidth` from the repository root in
+the CANN environment on an idle eight-device 950DT host. The
+[AIV and CCU sweep](../../csrc/npu/deep_gemm/SWEEP.md#aiv-与-ccu-纯通信带宽)
+measures each direction separately with one to four peers, verifies received
+bytes and compares payload rates with sampled UB traffic. The benchmark uses
+logical devices 0–7 in their original order. On a shared host, reserve the
+whole domain and monitor it with the existing guard.
+
+```bash
+python3 -m tests.npu.mega_device_guard \
+  --devices 0,1,2,3,4,5,6,7 --reserve 0,1,2,3,4,5,6,7 \
+  --reservation "$RESERVATION" --output build/comm-guard \
+  -- python3 -m tests.npu.mega_comm_bandwidth --output build/comm-run
+```
+
+Set `RESERVATION` to the agreed window ID and choose fresh output directories.
+Keep the guard report with the results. Discard measurements when the guard
+detects overlapping jobs or loses telemetry.
+
 ## Async CAM communication benchmark
 
 ```bash

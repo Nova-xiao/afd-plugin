@@ -113,6 +113,41 @@ AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_COMBINE_INFLIGHT_GROUPS=2 bash csrc/npu/dee
 
 按 `active_f` 对齐各次 `stats/fanout.csv`，查看 `combine_inflight_groups`、`mean_wave_ms` 和 `mean_f_ms`。`mean_peak_write_groups` 是每次 F 领取任务时采样核的未确认组数峰值的均值，`write_window_full_per_block` 是窗口满且还有块要发时的写 CQ 轮询未命中总次数除以总块数。用 `stats/ffn_pipeline.csv` 的 `push_tail_cycles`、`ring_wait_pct` 和 `dispatch_wait_pct` 核对尾部和等待变化。旧版拆分归档按 1 组读取，两个新计数器的零值表示当时未采集。常规 `cp1`、`cp2`、`cp4` 扫描也支持此参数。
 
+## AIV 与 CCU 纯通信带宽
+
+固定 A0，逐档增加通信对端，观察单对端带宽和 A0 的总带宽。使用同一个八卡通信域，每档只让指定卡对传输有效数据。两个方向分开测，不加载模型，不执行专家计算。脚本独立编译，无需 `BS_BUILD`。
+
+在独占的单机八卡 950DT 上加载 CANN 环境，在仓库根目录执行以下命令。需要 Python 3.10+、g++、HCCL 开发头文件及 msprof。
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+python3 -m tests.npu.mega_comm_bandwidth
+```
+
+默认对 AIV 和 CCU_SCHED 分进程运行相同的稀疏 `HcclAlltoAllV`。从 F4 开始依次加入 F5、F6、F7。每个对端的数据量取下节 `fanout` 的单个满载微批，每张 F 固定处理 24,576 条路由。
+
+| 方向 | 每张 F 的有效数据量 | A0 侧观察指标 |
+|---|---:|---|
+| Dispatch，A0 发给各 F | 24,576 × 5,280 B = 123.75 MiB | UB TX |
+| Combine，各 F 写回 A0 | 24,576 × 10,240 B = 240 MiB | UB RX |
+
+每档预热 5 次，测 3 轮。每轮先清空接收区，按源卡、目标卡和轮次填充发送数据，计时后逐字节校验最后一份接收结果。普通轮连续通信 64 次，采样轮按传输量自动增加次数。需要比较不同卡对或固定双向数据量时可用以下选项。
+
+```bash
+# 轮换所有 15 种 F 卡组合，检查是否只有特定卡对慢
+python3 -m tests.npu.mega_comm_bandwidth --all-subsets
+
+# 两个方向都用 64 MiB，固定 1:1 和 1:4
+python3 -m tests.npu.mega_comm_bandwidth --active-f 1 4 --bytes-per-peer 67108864
+```
+
+输出目录由 `RUN_DIR` 指出。实机回传 `report.zip` 即可。原始 msprof 目录保留在本机，可用 `python3 -m tests.npu.mega_comm_bandwidth --report "$RUN_DIR"` 重新汇总。
+
+- **先看 `summary.csv` 的 `observed`。** 默认先跑无采集的 `plain`，再跑 `profile`。后者按各活跃 rank 在计时窗口内的设备任务核对执行引擎。出现 AICPU、混合执行、缺少引擎或端口证据时，保留数据、写出 `issues.txt` 并返回非零。无采集轮只标记请求的模式，`observed` 为 `unverified`。用 `--profile only` 或 `--profile off` 可单独运行其中一项。
+- **再看有效带宽。** `payload_GB_s` 按各轮有效字节总和除以各轮最慢活跃卡的设备 Event 时长之和计算。每条数据只计一次。`per_peer_GB_s` 为总带宽除以活跃 F 数。`rounds.csv` 保留逐轮结果。小包时 HCCL 启动和同步开销也计入耗时。
+- **用端口采样对照。** `ports.csv` 保存各卡各端口的 TX 和 RX。每轮取活跃卡公共时间段，首尾各去掉 25 ms，每个端口每轮至少保留 3 个采样点。`a0_ub_GB_s` 汇总 A0 对应方向各端口平均带宽，`f_ub_GB_s` 汇总各 F 另一端的带宽。msprof 的 MB/s 按 1,000 换算为 GB/s。已知 A0 单向总带宽时传入 `--peak-gb-s` 计算占用率，未知时百分比留空。
+- **区分网络拓扑与实际路径。** 每个 `run.log` 打印 A0 的 HCCL RankGraph 拓扑层。通信算法由 HCCL 选择。该测试给出连续数据的通信基线，DG 的逐行 MTE 读取、URMA 队列投递及其与计算重叠的效果仍用下节实验观察。
+
 ## 单 A 来源的 F 卡并发对照
 
 固定 4A4F、EP4、单槽和相同的随机输入，只让 A0 发布。`--active-f 1 2 4` 控制同时执行的 F 卡数。每次发布后四张 F 各执行一次，分四轮、两轮或一轮完成。双卡轮换三种配对，A0 在全部回写完成后统一接收。每轮计时只覆盖同组的 FFN。保持八卡可用，测试期间避免其他进程使用这些卡。

@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Benchmark one-to-many and many-to-one HCCL traffic on eight local 950DTs."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import itertools
+import json
+import math
+import os
+import shutil
+import statistics
+import subprocess
+import tempfile
+import zipfile
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from tests.npu.mega_comm_profile import Profile
+
+WORLD = 8
+F_RANKS = (4, 5, 6, 7)
+MODES = {"aiv": "AIV", "ccu": "CCU_SCHED"}
+ROUTES_PER_F = 24576
+ROW_BYTES = {"dispatch": 5120 + 160, "combine": 5120 * 2}
+MAX_BYTES = 256 << 20
+PROFILE_TARGET_BYTES = 80_000_000_000
+MAX_REPEATS = 4096
+PLAIN_REPEATS = 64
+Row = dict[str, str | int | float]
+
+
+@dataclass(frozen=True)
+class Case:
+    direction: str
+    peers: tuple[int, ...]
+    size: int
+
+    def repeat_count(self, iterations: int, profiled: bool) -> int:
+        repeats = iterations or PLAIN_REPEATS
+        if profiled and not iterations:
+            # Leave enough steady samples for the 50/100 Hz port counters.
+            target = math.ceil(PROFILE_TARGET_BYTES / (self.size * len(self.peers)))
+            repeats = min(MAX_REPEATS, max(repeats, target))
+        return repeats
+
+    def command(self, repeats: int) -> str:
+        mask = sum(1 << peer for peer in self.peers)
+        return f"{mask} {int(self.direction == 'combine')} {self.size} {repeats}"
+
+
+def plan(args: argparse.Namespace) -> list[Case]:
+    cases: list[Case] = []
+    for width in args.active_f:
+        peers = F_RANKS[:width]
+        groups = itertools.combinations(F_RANKS, width) if args.all_subsets else [peers]
+        for group in groups:
+            for direction in args.directions:
+                sizes = args.bytes_per_peer or [ROW_BYTES[direction] * ROUTES_PER_F]
+                cases.extend(Case(direction, group, size) for size in sizes)
+    return cases
+
+
+def build(root: Path) -> Path:
+    home = os.environ.get("ASCEND_HOME_PATH")
+    if not home:
+        raise RuntimeError("Source the CANN set_env.sh before running this benchmark")
+    binary = root / "comm"
+    subprocess.run(
+        [
+            os.environ.get("CXX", "g++"),
+            "-std=c++17",
+            "-O2",
+            "-pthread",
+            f"-I{home}/include",
+            str(Path(__file__).with_suffix(".cpp")),
+            f"-L{home}/lib64",
+            "-lhccl",
+            "-lhccl_fwk",
+            "-lascendcl",
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    return binary
+
+
+def execute(binary: Path, folder: Path, mode: str, profile: bool) -> None:
+    cmd = [str(binary), str(folder / "plan.txt"), str(folder / "events.csv")]
+    trace = folder / "trace"
+    if profile:
+        cmd = [
+            "msprof",
+            f"--output={trace}",
+            "--task-time=on",
+            "--ai-core=off",
+            "--hccl=on",
+            "--sys-io-profiling=on",
+            "--sys-io-sampling-freq=100",
+            "--sys-interconnection-profiling=on",
+            "--sys-interconnection-freq=50",
+            *cmd,
+        ]
+    env = dict(os.environ, HCCL_OP_EXPANSION_MODE=mode)
+    env.setdefault("HCCL_BUFFSIZE", "1600")
+    env.pop("ASCEND_LAUNCH_BLOCKING", None)
+    with (folder / "run.log").open("w") as log:
+        # Record the actual enum values from the headers used for this build.
+        header = Path(env["ASCEND_HOME_PATH"]) / "include/hccl/hccl_rank_graph.h"
+        if header.is_file():
+            for line in header.read_text(errors="replace").splitlines():
+                if line.strip().startswith("COMM_TOPO_") and "=" in line:
+                    print(line.split("//", 1)[0].strip(), file=log)
+        print(" ".join(cmd), file=log, flush=True)
+        subprocess.run(
+            cmd,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=1800,
+        )
+        if profile and not any(trace.rglob("ub_*.csv")):
+            for session in trace.glob("PROF_*"):
+                if session.is_dir():
+                    subprocess.run(
+                        ["msprof", "--export=on", f"--output={session}"],
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        timeout=900,
+                        check=False,
+                    )
+
+
+def write_csv(path: Path, rows: list[Row]) -> None:
+    if not rows:
+        path.write_text("")
+        return
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row]]:
+    spec = json.loads((folder / "meta.json").read_text())
+    profile = Profile(folder / "trace")
+    timings: dict[tuple[int, int], dict[int, dict[str, str]]] = defaultdict(dict)
+    with (folder / "events.csv").open() as f:
+        for event in csv.DictReader(f):
+            key = (int(event["case"]), int(event["round"]))
+            rank = int(event["rank"])
+            if rank in timings[key]:
+                raise ValueError(f"Repeated rank {rank} at {key}")
+            timings[key][rank] = event
+    if len(timings) != len(spec["cases"]) * spec["rounds"]:
+        raise ValueError("Incomplete or extra timing windows")
+    results: list[Row] = []
+    ports: list[Row] = []
+    samples: list[Row] = []
+    for index, entry in enumerate(spec["cases"]):
+        case = Case(**entry)
+        width = len(case.peers)
+        repeats = spec["repeats"][index]
+        total = repeats * width * case.size
+        ident: Row = dict(
+            requested=spec["mode"],
+            run=folder.name,
+            case=index,
+            direction=case.direction,
+            active_f=width,
+            peers="+".join(map(str, case.peers)),
+            bytes_per_peer=case.size,
+            repeats=repeats,
+        )
+        times = []
+        windows = []
+        for step in range(1, spec["rounds"] + 1):
+            ranks = timings[index, step]
+            if set(ranks) != set(range(WORLD)):
+                raise ValueError(f"Missing ranks for case {index}, round {step}")
+            durations = [float(ranks[r]["ms"]) for r in range(WORLD)]
+            if not all(math.isfinite(ms) and ms > 0 for ms in durations):
+                raise ValueError("Bad device timing")
+            active = (0, *case.peers)
+            start = max(int(ranks[r]["start_us"]) for r in active)
+            end = min(int(ranks[r]["end_us"]) for r in active)
+            if end <= start:
+                raise ValueError("Non-overlapping collective windows")
+            windows.append((start, end))
+            times.append(max(durations[r] for r in active))
+            samples.append(
+                dict(
+                    **ident,
+                    round=step,
+                    max_ms=times[-1],
+                    slow_rank=max(active, key=durations.__getitem__),
+                    payload_GB_s=round(total / (times[-1] * 1e6), 3),
+                )
+            )
+        bandwidth = total / (statistics.mean(times) * 1e6)
+        evidence, details = profile.measure(windows, case.direction, case.peers, peak)
+        for detail in details:
+            ports.append({**ident, **detail})
+        results.append(
+            dict(
+                **ident,
+                mean_us=round(statistics.mean(times) * 1000 / repeats, 3),
+                spread_pct=round(
+                    100 * statistics.pstdev(times) / statistics.mean(times), 2
+                ),
+                payload_GB_s=round(bandwidth, 3),
+                per_peer_GB_s=round(bandwidth / width, 3),
+                **evidence,
+            )
+        )
+    return results, ports, samples
+
+
+def report(root: Path, peak: float) -> bool:
+    results: list[Row] = []
+    ports: list[Row] = []
+    samples: list[Row] = []
+    issues = []
+    for folder in sorted(root.glob("*/meta.json")):
+        directory = folder.parent
+        if not (directory / "complete").is_file():
+            issues.append(f"{directory.name}: execution incomplete, see run.log")
+            continue
+        try:
+            rows, detail, rounds = summarize(directory, peak)
+        except (OSError, ValueError, KeyError, csv.Error) as exc:
+            issues.append(f"{directory.name}: {exc}")
+            continue
+        results.extend(rows)
+        ports.extend(detail)
+        samples.extend(rounds)
+        for row in rows:
+            print(
+                f"{row['run']} {row['direction']} F={row['peers']} "
+                f"{row['bytes_per_peer']} B/peer  {row['payload_GB_s']} GB/s  "
+                f"observed={row['observed']}  A0 UB={row['a0_ub_GB_s'] or 'n/a'} GB/s",
+                flush=True,
+            )
+            if directory.name.endswith("-profile"):
+                expected = "CCU" if row["requested"] == "CCU_SCHED" else "AIV"
+                if (
+                    row["observed"] != expected
+                    or row["a0_ub_GB_s"] == ""
+                    or row["f_ub_GB_s"] == ""
+                ):
+                    issues.append(
+                        f"{row['run']} case {row['case']}: check engine or UB sampling"
+                    )
+    if not results and not issues:
+        raise RuntimeError("No runs found. Check the path to RUN_DIR.")
+    write_csv(root / "summary.csv", results)
+    write_csv(root / "ports.csv", ports)
+    write_csv(root / "rounds.csv", samples)
+    (root / "issues.txt").write_text("".join(msg + "\n" for msg in issues))
+    with zipfile.ZipFile(root / "report.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        for pattern in (
+            "*.csv",
+            "*.txt",
+            "*/meta.json",
+            "*/plan.txt",
+            "*/events.csv",
+            "*/run.log",
+        ):
+            for path in root.glob(pattern):
+                archive.write(path, path.relative_to(root))
+    print(f"Report: {root / 'report.zip'}", flush=True)
+    if issues:
+        print(f"{len(issues)} issues, see {root / 'issues.txt'}")
+    return not issues
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, help="New run directory")
+    parser.add_argument(
+        "--report", type=Path, help="Reparse existing results without NPUs"
+    )
+    parser.add_argument("--engines", nargs="+", choices=MODES, default=list(MODES))
+    parser.add_argument(
+        "--active-f", nargs="+", type=int, choices=range(1, 5), default=[1, 2, 3, 4]
+    )
+    parser.add_argument(
+        "--directions", nargs="+", choices=ROW_BYTES, default=list(ROW_BYTES)
+    )
+    parser.add_argument(
+        "--all-subsets", action="store_true", help="Sweep all subsets of F4..F7"
+    )
+    parser.add_argument(
+        "--bytes-per-peer", type=int, nargs="+", help="Override per-direction payload"
+    )
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--iterations", type=int, help="Calls per round (default auto)")
+    parser.add_argument(
+        "--peak-gb-s",
+        type=float,
+        default=0,
+        help="Known A0 one-way port capacity in GB/s",
+    )
+    parser.add_argument("--profile", choices=["both", "only", "off"], default="both")
+    parser.add_argument(
+        "--plan-only", action="store_true", help="Show the matrix without using NPUs"
+    )
+    args = parser.parse_args()
+    if not math.isfinite(args.peak_gb_s) or args.peak_gb_s < 0:
+        parser.error("invalid peak bandwidth")
+    if args.report:
+        return int(not report(args.report.resolve(), args.peak_gb_s))
+    if not 1 <= args.warmup <= MAX_REPEATS or not 1 <= args.rounds <= 100:
+        parser.error("warmup must be in 1..4096 and rounds in 1..100")
+    if args.iterations is not None and not 1 <= args.iterations <= MAX_REPEATS:
+        parser.error("iterations must be in 1..4096")
+    for values in (
+        args.engines,
+        args.active_f,
+        args.directions,
+        args.bytes_per_peer or [],
+    ):
+        if len(values) != len(set(values)):
+            parser.error("duplicate test parameter")
+    if any(not 1 <= b <= MAX_BYTES for b in args.bytes_per_peer or []):
+        parser.error("each payload must be between 1 byte and 256 MiB")
+    cases = plan(args)
+    if args.plan_only:
+        print(
+            json.dumps(
+                dict(engines=args.engines, cases=[asdict(c) for c in cases]), indent=2
+            )
+        )
+        return 0
+    if args.output:
+        root = args.output.resolve()
+        root.mkdir(parents=True, exist_ok=False)
+    else:
+        Path("build").mkdir(exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="comm.", dir="build")).resolve()
+    print(f"RUN_DIR={root}", flush=True)
+    binary = build(root)
+    runs = {"both": [False, True], "only": [True], "off": [False]}[args.profile]
+    for profiled in runs:
+        for engine in args.engines:
+            folder = root / f"{engine}-{'profile' if profiled else 'plain'}"
+            folder.mkdir()
+            repeats = [c.repeat_count(args.iterations or 0, profiled) for c in cases]
+            lines = [c.command(n) for c, n in zip(cases, repeats, strict=True)]
+            (folder / "plan.txt").write_text(
+                f"{args.warmup} {args.rounds}\n" + "\n".join(lines) + "\n"
+            )
+            meta = dict(
+                mode=MODES[engine],
+                rounds=args.rounds,
+                cases=[asdict(c) for c in cases],
+                repeats=repeats,
+                hccl_buffsize=os.environ.get("HCCL_BUFFSIZE", "1600"),
+            )
+            (folder / "meta.json").write_text(json.dumps(meta, indent=2))
+            print(f"Starting {folder.name}", flush=True)
+            if profiled and not shutil.which("msprof"):
+                print("msprof unavailable. Use --profile off for event timings only.")
+                continue
+            try:
+                execute(binary, folder, MODES[engine], profiled)
+            except (subprocess.SubprocessError, OSError) as exc:
+                print(f"{exc}. See {folder / 'run.log'}", flush=True)
+                continue
+            (folder / "complete").touch()
+    return int(not report(root, args.peak_gb_s))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
