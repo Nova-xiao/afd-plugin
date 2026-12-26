@@ -6,19 +6,23 @@ and numerical precision suites.
 
 ## A5 communication bandwidth
 
-Run `python3 -m tests.npu.mega_comm_bandwidth` from the repository root in
-the CANN environment on an idle eight-device 950DT host. The
-[AIV and CCU sweep](../../csrc/npu/deep_gemm/SWEEP.md#aiv-与-ccu-纯通信带宽)
-measures each direction separately with one to four peers, verifies received
-bytes and compares payload rates with sampled UB traffic. The benchmark uses
-logical devices 0–7 in their original order. On a shared host, reserve the
-whole domain and monitor it with the existing guard.
+Run the [AIV and CCU sweep](../../csrc/npu/deep_gemm/SWEEP.md#aiv-与-ccu-纯通信带宽)
+from the repository root on a single eight-device 950DT host. Keep devices
+0–7 in their original order. Reserve the domain and monitor it with the guard.
+
+- `--suite dg` runs the bundled DG MTE and URMA loops and a custom CCU kernel
+  over the same routed rows. F4 through F7 independently pull from A0 or
+  write back to A0. Each direction runs with one to four active F devices.
+- `--suite collective` (default) measures contiguous sparse HCCL AlltoAllV
+  traffic using AIV or CCU scheduling. Both suites verify received bytes and
+  report payload rates alongside sampled UB traffic.
 
 ```bash
+source csrc/npu/deep_gemm/env.sh
 python3 -m tests.npu.mega_device_guard \
   --devices 0,1,2,3,4,5,6,7 --reserve 0,1,2,3,4,5,6,7 \
   --reservation "$RESERVATION" --output build/comm-guard \
-  -- python3 -m tests.npu.mega_comm_bandwidth --output build/comm-run
+  -- python3 -m tests.npu.mega_comm_bandwidth --suite dg --output build/comm-run
 ```
 
 Set `RESERVATION` to the agreed window ID and choose fresh output directories.

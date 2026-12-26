@@ -33,6 +33,8 @@ def task_engine(row: dict[str, str]) -> str:
     kind = kind.upper().replace("_", "")
     if "CCU" in kind:
         return "CCU"
+    if "dg_comm_rows" in row.get("opname", "").lower() and "MIX" in kind:
+        return "AIV"
     if "AIVEC" in kind or "KERNELAIV" in kind or kind.strip() == "AIV":
         return "AIV"
     if "AICPU" in kind:
@@ -91,12 +93,18 @@ class Profile:
             samples[when] = (tx, rx)
 
     def measure(
-        self, windows: list[Window], direction: str, peers: tuple[int, ...], peak: float
+        self,
+        windows: list[Window],
+        direction: str,
+        peers: tuple[int, ...],
+        peak: float,
+        *,
+        one_sided: bool = False,
     ) -> tuple[Row, list[Row]]:
-        # No device operations other than AlltoAllV and ACL events in these intervals.
+        # One-sided tasks run only on F. A0 still contributes port counters.
         ranks = (0, *peers)
         observed = set()
-        for rank in ranks:
+        for rank in peers if one_sided else ranks:
             for start, end in windows:
                 engines = {name for t, name in self.tasks[rank] if start <= t <= end}
                 observed.update(engines or {"unverified"})

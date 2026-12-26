@@ -445,7 +445,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     asc_sync_data_barrier(DSB_DDR);
 }
 
-template <uint32_t Group, bool kLowLatency>
+// The communication unit test supplies ready rows and no GEMM producer/consumer.
+// Production launches always instantiate the full pipeline.
+enum class CommPath { Full, DispatchOnly, CombineOnly };
+
+template <uint32_t Group, bool kLowLatency, CommPath path = CommPath::Full>
 __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          float activation_clamp, uint32_t core_idx, layout::SymBuffer sym,
                                          uint32_t selection, uint32_t interleaved, uint64_t step, __gm__ void* channels,
@@ -530,11 +534,14 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 #endif
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
 
-    notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
-    notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
-    notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+    if constexpr (path == CommPath::Full) {
+        notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
+        notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
+        notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+    }
 #if !AFD_DG_URMA_DISPATCH
-    notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+    if constexpr (path != CommPath::CombineOnly)
+        notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 #elif AFD_DG_DISPATCH_DEDUP
     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages - 1>(kPullEmpty, 1);
 #endif
@@ -760,7 +767,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         if (pull.m_idx_in_block == core_idx) {
             // Reuse input rows after all Linear1 N-blocks finish
             auto check_mark = detail.now();
-            if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
+            if (path == CommPath::Full and pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
                     not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear1Ready,
                                                         num_shared_m_blocks + pull.pool_block_idx - kConfig.get_num_ring_blocks(),
                                                         kConfig.get_num_linear1_n_blocks())) {
@@ -1091,7 +1098,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         }
 #endif
         auto check_mark = detail.now();
-        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
+        if (push.pool_block_idx == num_routed_m_blocks or (path == CommPath::Full and push.m_idx_in_block == core_idx and
                 not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
                                                     num_shared_m_blocks + push.pool_block_idx,
                                                     kConfig.get_num_linear2_n_blocks()))) {
@@ -1224,6 +1231,32 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             }
         }
     };
+
+    if constexpr (path != CommPath::Full) {
+        static_assert(!kProfile && !AFD_DG_DISPATCH_DEDUP && width == 1);
+        // Keep the same per-core progress, SQ credits, checkpoints and CQ drains.
+        // Kernel completion joins all AIV1s. No task handoff or done tag is needed.
+        comm::wait_until([&]() __aicore__ {
+            if constexpr (path == CommPath::DispatchOnly) {
+                advance_dispatch_pull();
+#if AFD_DG_URMA_DISPATCH
+                if (reads->completed != reads->completions)
+                    return false;
+#endif
+                return pull.pool_block_idx == num_routed_m_blocks;
+            } else {
+                advance_combine_push();
+#if AFD_DG_URMA_COMBINE
+                if (push.retired_blocks != num_routed_m_blocks)
+                    return false;
+#endif
+                return push.pool_block_idx == num_routed_m_blocks;
+            }
+        }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        asc_sync_pipe(PIPE_MTE3);
+        asc_sync_data_barrier(DSB_DDR);
+        return;
+    }
 
     comm::wait_until([&]() __aicore__ {
         if constexpr (kProfile)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Benchmark one-to-many and many-to-one HCCL traffic on eight local 950DTs."""
+"""Benchmark one-to-many and many-to-one DG and HCCL traffic on eight local 950DTs."""
 
 from __future__ import annotations
 
@@ -13,23 +13,27 @@ import os
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import zipfile
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from tests.npu import dg_comm
 from tests.npu.mega_comm_profile import Profile
 
 WORLD = 8
 F_RANKS = (4, 5, 6, 7)
 MODES = {"aiv": "AIV", "ccu": "CCU_SCHED"}
+DG_MODES = {"mte": "MTE", "urma": "URMA", "ccu": "CCU_ROWS"}
 ROUTES_PER_F = 24576
 ROW_BYTES = {"dispatch": 5120 + 160, "combine": 5120 * 2}
 MAX_BYTES = 256 << 20
 PROFILE_TARGET_BYTES = 80_000_000_000
 MAX_REPEATS = 4096
 PLAIN_REPEATS = 64
+MIN_OVERLAP_PCT = 80
 Row = dict[str, str | int | float]
 
 
@@ -90,7 +94,29 @@ def build(root: Path) -> Path:
 
 
 def execute(binary: Path, folder: Path, mode: str, profile: bool) -> None:
-    cmd = [str(binary), str(folder / "plan.txt"), str(folder / "events.csv")]
+    env = dict(os.environ)
+    if mode in DG_MODES.values():
+        env.pop("HCCL_OP_EXPANSION_MODE", None)
+        env.update(
+            TASK_QUEUE_ENABLE="0",
+            DG_JIT_CACHE_DIR=str(binary / "cache"),
+            HCCL_NPU_SOCKET_PORT_RANGE="auto",
+            AFD_DG_FFN_PROFILE="0",
+        )
+        env.setdefault("OMP_NUM_THREADS", "1")
+        cmd = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc-per-node=8",
+            str(dg_comm.HERE / "worker.py"),
+            str(binary),
+            str(folder),
+        ]
+    else:
+        env["HCCL_OP_EXPANSION_MODE"] = mode
+        cmd = [str(binary), str(folder / "plan.txt"), str(folder / "events.csv")]
     trace = folder / "trace"
     if profile:
         cmd = [
@@ -105,7 +131,6 @@ def execute(binary: Path, folder: Path, mode: str, profile: bool) -> None:
             "--sys-interconnection-freq=50",
             *cmd,
         ]
-    env = dict(os.environ, HCCL_OP_EXPANSION_MODE=mode)
     env.setdefault("HCCL_BUFFSIZE", "1600")
     env.pop("ASCEND_LAUNCH_BLOCKING", None)
     with (folder / "run.log").open("w") as log:
@@ -149,6 +174,7 @@ def write_csv(path: Path, rows: list[Row]) -> None:
 def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row]]:
     spec = json.loads((folder / "meta.json").read_text())
     profile = Profile(folder / "trace")
+    one_sided = spec["mode"] in DG_MODES.values()
     timings: dict[tuple[int, int], dict[int, dict[str, str]]] = defaultdict(dict)
     with (folder / "events.csv").open() as f:
         for event in csv.DictReader(f):
@@ -178,19 +204,26 @@ def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row
             repeats=repeats,
         )
         times = []
+        overlaps = []
+        spans_us = []
         windows = []
         for step in range(1, spec["rounds"] + 1):
             ranks = timings[index, step]
-            if set(ranks) != set(range(WORLD)):
+            active = tuple(case.peers) if one_sided else (0, *case.peers)
+            if set(ranks) != (set(active) if one_sided else set(range(WORLD))):
                 raise ValueError(f"Missing ranks for case {index}, round {step}")
-            durations = [float(ranks[r]["ms"]) for r in range(WORLD)]
-            if not all(math.isfinite(ms) and ms > 0 for ms in durations):
+            durations = {r: float(event["ms"]) for r, event in ranks.items()}
+            if not all(math.isfinite(ms) and ms > 0 for ms in durations.values()):
                 raise ValueError("Bad device timing")
-            active = (0, *case.peers)
             start = max(int(ranks[r]["start_us"]) for r in active)
             end = min(int(ranks[r]["end_us"]) for r in active)
             if end <= start:
-                raise ValueError("Non-overlapping collective windows")
+                raise ValueError("Non-overlapping communication windows")
+            span = max(int(ranks[r]["end_us"]) for r in active) - min(
+                int(ranks[r]["start_us"]) for r in active
+            )
+            spans_us.append(span)
+            overlaps.append(100 * (end - start) / span)
             windows.append((start, end))
             times.append(max(durations[r] for r in active))
             samples.append(
@@ -198,17 +231,23 @@ def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row
                     **ident,
                     round=step,
                     max_ms=times[-1],
+                    overlap_pct=round(overlaps[-1], 2),
+                    wall_GB_s=round(total / (span * 1000), 3),
                     slow_rank=max(active, key=durations.__getitem__),
                     payload_GB_s=round(total / (times[-1] * 1e6), 3),
                 )
             )
         bandwidth = total / (statistics.mean(times) * 1e6)
-        evidence, details = profile.measure(windows, case.direction, case.peers, peak)
+        evidence, details = profile.measure(
+            windows, case.direction, case.peers, peak, one_sided=one_sided
+        )
         for detail in details:
             ports.append({**ident, **detail})
         results.append(
             dict(
                 **ident,
+                min_overlap_pct=round(min(overlaps), 2),
+                wall_GB_s=round(total / (statistics.mean(spans_us) * 1000), 3),
                 mean_us=round(statistics.mean(times) * 1000 / repeats, 3),
                 spread_pct=round(
                     100 * statistics.pstdev(times) / statistics.mean(times), 2
@@ -246,8 +285,18 @@ def report(root: Path, peak: float) -> bool:
                 f"observed={row['observed']}  A0 UB={row['a0_ub_GB_s'] or 'n/a'} GB/s",
                 flush=True,
             )
+            if (
+                row["requested"] in DG_MODES.values()
+                and float(row["min_overlap_pct"]) < MIN_OVERLAP_PCT
+            ):
+                issues.append(
+                    f"{row['run']} case {row['case']}: low F overlap. "
+                    "Increase --iterations"
+                )
             if directory.name.endswith("-profile"):
-                expected = "CCU" if row["requested"] == "CCU_SCHED" else "AIV"
+                expected = (
+                    "CCU" if row["requested"] in ("CCU_SCHED", "CCU_ROWS") else "AIV"
+                )
                 if (
                     row["observed"] != expected
                     or row["a0_ub_GB_s"] == ""
@@ -266,6 +315,7 @@ def report(root: Path, peak: float) -> bool:
         for pattern in (
             "*.csv",
             "*.txt",
+            "build.log",
             "*/meta.json",
             "*/plan.txt",
             "*/events.csv",
@@ -285,7 +335,21 @@ def main() -> int:
     parser.add_argument(
         "--report", type=Path, help="Reparse existing results without NPUs"
     )
-    parser.add_argument("--engines", nargs="+", choices=MODES, default=list(MODES))
+    parser.add_argument(
+        "--suite",
+        choices=["collective", "dg"],
+        default="collective",
+        help="Sparse HCCL AlltoAllV or one-sided DG row transfers",
+    )
+    parser.add_argument(
+        "--engines", nargs="+", choices=sorted(MODES.keys() | DG_MODES.keys())
+    )
+    parser.add_argument(
+        "--ccu-layer-index",
+        type=int,
+        choices=[0, 1],
+        help="DG CCU network layer index (default 1)",
+    )
     parser.add_argument(
         "--active-f", nargs="+", type=int, choices=range(1, 5), default=[1, 2, 3, 4]
     )
@@ -316,6 +380,15 @@ def main() -> int:
         parser.error("invalid peak bandwidth")
     if args.report:
         return int(not report(args.report.resolve(), args.peak_gb_s))
+    dg = args.suite == "dg"
+    modes = DG_MODES if dg else MODES
+    args.engines = args.engines or list(modes)
+    if not set(args.engines).issubset(modes):
+        parser.error(f"--suite {args.suite} accepts --engines {' '.join(modes)}")
+    if args.ccu_layer_index is not None and not (dg and "ccu" in args.engines):
+        parser.error("--ccu-layer-index requires --suite dg with ccu")
+    if dg and args.bytes_per_peer:
+        parser.error("DG uses the fixed 16K routed workload. Omit --bytes-per-peer")
     if not 1 <= args.warmup <= MAX_REPEATS or not 1 <= args.rounds <= 100:
         parser.error("warmup must be in 1..4096 and rounds in 1..100")
     if args.iterations is not None and not 1 <= args.iterations <= MAX_REPEATS:
@@ -334,7 +407,12 @@ def main() -> int:
     if args.plan_only:
         print(
             json.dumps(
-                dict(engines=args.engines, cases=[asdict(c) for c in cases]), indent=2
+                dict(
+                    suite=args.suite,
+                    engines=args.engines,
+                    cases=[asdict(c) for c in cases],
+                ),
+                indent=2,
             )
         )
         return 0
@@ -345,7 +423,7 @@ def main() -> int:
         Path("build").mkdir(exist_ok=True)
         root = Path(tempfile.mkdtemp(prefix="comm.", dir="build")).resolve()
     print(f"RUN_DIR={root}", flush=True)
-    binary = build(root)
+    binary = dg_comm.build(root, args.engines, args.directions) if dg else build(root)
     runs = {"both": [False, True], "only": [True], "off": [False]}[args.profile]
     for profiled in runs:
         for engine in args.engines:
@@ -357,7 +435,11 @@ def main() -> int:
                 f"{args.warmup} {args.rounds}\n" + "\n".join(lines) + "\n"
             )
             meta = dict(
-                mode=MODES[engine],
+                mode=modes[engine],
+                warmup=args.warmup,
+                ccu_layer_index=1
+                if args.ccu_layer_index is None
+                else args.ccu_layer_index,
                 rounds=args.rounds,
                 cases=[asdict(c) for c in cases],
                 repeats=repeats,
@@ -369,7 +451,12 @@ def main() -> int:
                 print("msprof unavailable. Use --profile off for event timings only.")
                 continue
             try:
-                execute(binary, folder, MODES[engine], profiled)
+                if dg and engine == "ccu" and not (binary / "ccu.so").is_file():
+                    (folder / "run.log").write_text(
+                        "CCU build failed. See build.log.\n"
+                    )
+                    continue
+                execute(binary, folder, modes[engine], profiled)
             except (subprocess.SubprocessError, OSError) as exc:
                 print(f"{exc}. See {folder / 'run.log'}", flush=True)
                 continue

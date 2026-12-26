@@ -115,23 +115,51 @@ AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_COMBINE_INFLIGHT_GROUPS=2 bash csrc/npu/dee
 
 ## AIV 与 CCU 纯通信带宽
 
-固定 A0，逐档增加通信对端，观察单对端带宽和 A0 的总带宽。使用同一个八卡通信域，每档只让指定卡对传输有效数据。两个方向分开测，不加载模型，不执行专家计算。脚本独立编译，无需 `BS_BUILD`。
+**用 `--suite dg` 测真实的逐行通信。** 固定 A0，依次让 F4、F4–5、F4–6、F4–7 同时访问 A0。每张 F 的数据量固定，分别测 Dispatch 和 Combine。重点比较 A0 总带宽、平均每张 F 的带宽和 UB 端口采样值。
 
-在独占的单机八卡 950DT 上加载 CANN 环境，在仓库根目录执行以下命令。需要 Python 3.10+、g++、HCCL 开发头文件及 msprof。
+在仓库根目录执行。使用单机八卡 950DT，设备 0–7 保持原顺序。需要 DG 实验环境中的 torch、torch_npu、CANN 开发包、C++20 编译器及 msprof。CCU 另需 CANN 的 HCOMM CCU 开发头文件和运行库。脚本在新输出目录下独立编译测试扩展，无需 `BS_BUILD` 或模型权重。共享机器请按[八卡独占和监控示例](../../../tests/npu/OPERATOR_BENCHMARKS.md#a5-communication-bandwidth)运行。
 
 ```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-python3 -m tests.npu.mega_comm_bandwidth
+source csrc/npu/deep_gemm/env.sh
+# 快速检查三条路径的建链、提交和数据校验
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --active-f 1 4 \
+  --warmup 1 --iterations 8 --rounds 1 --profile off
+
+# 完整 1A1F 至 1A4F，先计时，再采集端口
+python3 -m tests.npu.mega_comm_bandwidth --suite dg
+
+# 只比较两种 AIV 拉取方式，轮换全部 15 种 F 组合
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines mte urma \
+  --directions dispatch --all-subsets
 ```
 
-默认对 AIV 和 CCU_SCHED 分进程运行相同的稀疏 `HcclAlltoAllV`。从 F4 开始依次加入 F5、F6、F7。每个对端的数据量取下节 `fanout` 的单个满载微批，每张 F 固定处理 24,576 条路由。
+### DG 逐行通信
+
+每张 F 处理 96 个专家，每个专家 256 行。沿用 `compare_equal.fill` 的 A0 槽 0 路由种子 35000，16,384 个 token、TopK 6、384 个专家，专家内按 token 排序。三条路径使用相同地址表对应的输入与回写位置，重复路由逐条传输，关闭去重。
+
+| 路径 | Dispatch，F 从 A0 拉取 | Combine，F 向 A0 回写 |
+|---|---|---|
+| AIV MTE | 每行分别搬 5,120 B FP8 和 160 B scale，经 UB 写入 F 的 GM | 每行从 F 的 GM 经 UB 写回 10,240 B BF16 |
+| AIV URMA | 每行两次 READ，每核最多 4 个块在途 | 每行一次 WRITE，每 16 块等一组回执，最多 1 组在途 |
+| CCU | 每行两次 UBC_CTP READ | 每行一次 UBC_CTP WRITE |
+
+- **AIV** 直接调用 [DG 的通信循环](afd_deep_gemm/include/deep_gemm/async_mega_ffn.hpp)。每张 F 启动 32 组核，只让 32 个 AIV1 工作。核 i 处理块内第 i、i+32、… 行，每轮推进 2 行。保留地址计算、MTE 多级缓冲、进度发布、URMA 描述符和回执。单向测试使用一套 32 条队列。
+- **CCU** 参考 [lqy16 的 CCU 建链和注册实现](https://github.com/lqy16/afd-plugin/blob/41e950e4/csrc/npu/deep_gemm/aicpu/ccu.cpp)，由每张 F 向 A0 投递一个逐行任务，每 32 行收齐事件后再推进。地址表预先写入 F 的注册窗口。CCU 的分组和事件开销计入耗时。默认选 DG 的网络层索引 1，可用 `--engines ccu --ccu-layer-index 0` 单独测另一层。建链、编译或执行失败时保留错误，禁止回退到集合通信。
+- **计时边界** 从选中 F 的设备 Event 开始，至最后一次搬运或回执完成。路由生成、准备数据、建链、预热、主机同步和校验在计时外。A0 只提供窗口。测试跳过任务领取、GEMM、激活量化、对计算结果和可复用输入槽的等待、A 侧归约。每个方向独立运行，可与下节带计算的 `fanout` 对照。
+- **校验** 在完整运行前先读 48 块，核对环形缓冲区的前半批。完整 96 块后核对覆盖后的后半批。Combine 检查 A0 的全部 TopK 位置，未启用的 F 对应位置必须保持为零。每轮清空目标区并逐字节检查最后一次结果。
+
+### HCCL 连续数据对照
+
+省略 `--suite` 时保留原有 HCCL 测试。可用 `python3 -m tests.npu.mega_comm_bandwidth --suite collective` 显式运行。
+
+AIV 和 CCU_SCHED 分进程运行相同的稀疏 `HcclAlltoAllV`。从 F4 开始依次加入 F5、F6、F7。每个对端的数据量取下节 `fanout` 的单个满载微批，每张 F 固定处理 24,576 条路由。
 
 | 方向 | 每张 F 的有效数据量 | A0 侧观察指标 |
 |---|---:|---|
 | Dispatch，A0 发给各 F | 24,576 × 5,280 B = 123.75 MiB | UB TX |
 | Combine，各 F 写回 A0 | 24,576 × 10,240 B = 240 MiB | UB RX |
 
-每档预热 5 次，测 3 轮。每轮先清空接收区，按源卡、目标卡和轮次填充发送数据，计时后逐字节校验最后一份接收结果。普通轮连续通信 64 次，采样轮按传输量自动增加次数。需要比较不同卡对或固定双向数据量时可用以下选项。
+HCCL 每轮按源卡、目标卡和轮次填充数据，计时后逐字节校验。只有这组连续通信支持 `--bytes-per-peer` 指定任意长度。
 
 ```bash
 # 轮换所有 15 种 F 卡组合，检查是否只有特定卡对慢
@@ -141,12 +169,14 @@ python3 -m tests.npu.mega_comm_bandwidth --all-subsets
 python3 -m tests.npu.mega_comm_bandwidth --active-f 1 4 --bytes-per-peer 67108864
 ```
 
-输出目录由 `RUN_DIR` 指出。实机回传 `report.zip` 即可。原始 msprof 目录保留在本机，可用 `python3 -m tests.npu.mega_comm_bandwidth --report "$RUN_DIR"` 重新汇总。
+### 结果与带宽口径
 
-- **先看 `summary.csv` 的 `observed`。** 默认先跑无采集的 `plain`，再跑 `profile`。后者按各活跃 rank 在计时窗口内的设备任务核对执行引擎。出现 AICPU、混合执行、缺少引擎或端口证据时，保留数据、写出 `issues.txt` 并返回非零。无采集轮只标记请求的模式，`observed` 为 `unverified`。用 `--profile only` 或 `--profile off` 可单独运行其中一项。
-- **再看有效带宽。** `payload_GB_s` 按各轮有效字节总和除以各轮最慢活跃卡的设备 Event 时长之和计算。每条数据只计一次。`per_peer_GB_s` 为总带宽除以活跃 F 数。`rounds.csv` 保留逐轮结果。小包时 HCCL 启动和同步开销也计入耗时。
+两套测试均默认预热 5 次，测 3 轮。普通轮连续通信 64 次，采样轮按传输量自动增加次数。输出目录由 `RUN_DIR` 指出。实机回传 `report.zip` 即可。原始 msprof 目录保留在本机，可用 `python3 -m tests.npu.mega_comm_bandwidth --report "$RUN_DIR"` 重新汇总。
+
+- **先看 `summary.csv` 的 `observed`。** 默认先跑无采集的 `plain`，再跑 `profile`。后者按计时窗口内的设备任务核对执行引擎。DG 只检查选中的 F，HCCL 同时检查 A0。出现 AICPU、混合执行、缺少引擎或端口证据时，保留数据、写出 `issues.txt` 并返回非零。无采集轮只标记请求的模式，`observed` 为 `unverified`。用 `--profile only` 或 `--profile off` 可单独运行其中一项。
+- **再看有效带宽。** `payload_GB_s` 按各轮有效字节总和除以各轮最慢活跃卡的设备 Event 时长之和计算。每条数据只计一次。`per_peer_GB_s` 为总带宽除以活跃 F 数。`rounds.csv` 保留逐轮结果。`wall_GB_s` 使用最早开始到最晚结束的主机时间跨度，包含启动偏差。DG 的 `min_overlap_pct` 为各轮 F 主机计时窗口交集与总跨度之比的最小值，低于 80% 会标记异常。可增大 `--iterations` 并检查 `events.csv` 中各张 F 的起止时间。
 - **用端口采样对照。** `ports.csv` 保存各卡各端口的 TX 和 RX。每轮取活跃卡公共时间段，首尾各去掉 25 ms，每个端口每轮至少保留 3 个采样点。`a0_ub_GB_s` 汇总 A0 对应方向各端口平均带宽，`f_ub_GB_s` 汇总各 F 另一端的带宽。msprof 的 MB/s 按 1,000 换算为 GB/s。已知 A0 单向总带宽时传入 `--peak-gb-s` 计算占用率，未知时百分比留空。
-- **区分网络拓扑与实际路径。** 每个 `run.log` 打印 A0 的 HCCL RankGraph 拓扑层。通信算法由 HCCL 选择。该测试给出连续数据的通信基线，DG 的逐行 MTE 读取、URMA 队列投递及其与计算重叠的效果仍用下节实验观察。
+- **比较相同方向和卡组。** 若逐行通信带宽低于连续通信，优先检查请求粒度和队列开销。若逐行通信明显快于 `fanout`，需结合 FFN 打点核对计算和通信之间的等待。判断物理链路是否饱和还需要核实端口覆盖和单向峰值。
 
 ## 单 A 来源的 F 卡并发对照
 
