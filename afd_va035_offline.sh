@@ -15,6 +15,11 @@ if [[ $mode != native-* ]]; then
         echo 'AFD_DG_FFN_PROFILE must be 0, 1 or 2' >&2
         exit 2
     fi
+    export AFD_DG_DISPATCH_DEDUP="${AFD_DG_DISPATCH_DEDUP-0}"
+    if [[ ! $AFD_DG_DISPATCH_DEDUP =~ ^[01]$ ]]; then
+        echo 'AFD_DG_DISPATCH_DEDUP must be 0 or 1' >&2
+        exit 2
+    fi
     export AFD_DG_COMBINE_INFLIGHT_GROUPS="${AFD_DG_COMBINE_INFLIGHT_GROUPS-1}"
     if [[ ! $AFD_DG_COMBINE_INFLIGHT_GROUPS =~ ^[1-3]$ || ( ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma && $AFD_DG_COMBINE_INFLIGHT_GROUPS != 1 ) ]]; then
         echo 'AFD_DG_COMBINE_INFLIGHT_GROUPS must be 1 for MTE or 1..3 for URMA' >&2
@@ -39,6 +44,7 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}" \
         -e AFD_DG_LAYER_TIMING="${AFD_DG_LAYER_TIMING:-0}" \
         -e NATIVE_DG_COMBINE_TRANSPORT="${NATIVE_DG_COMBINE_TRANSPORT:-mte}" \
+        -e AFD_DG_DISPATCH_DEDUP="${AFD_DG_DISPATCH_DEDUP:-0}" \
         -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
         -e AFD_DG_DISPATCH_ROWS_PER_STEP="${AFD_DG_DISPATCH_ROWS_PER_STEP:-2}" \
         -e AFD_DG_COMBINE_ROWS_PER_STEP="${AFD_DG_COMBINE_ROWS_PER_STEP:-2}" \

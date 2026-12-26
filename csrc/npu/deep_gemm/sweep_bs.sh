@@ -21,6 +21,12 @@ case "$NATIVE_DG_COMBINE_TRANSPORT" in
     *) echo 'NATIVE_DG_COMBINE_TRANSPORT must be mte or urma' >&2; exit 2 ;;
 esac
 echo "Native EP8 Combine=$NATIVE_DG_COMBINE_TRANSPORT"
+export AFD_DG_DISPATCH_DEDUP="${AFD_DG_DISPATCH_DEDUP-0}"
+if [[ ! $AFD_DG_DISPATCH_DEDUP =~ ^[01]$ ]]; then
+    echo 'AFD_DG_DISPATCH_DEDUP must be 0 or 1' >&2
+    exit 2
+fi
+echo "Dispatch dedup=$AFD_DG_DISPATCH_DEDUP"
 export AFD_DG_DISPATCH_ROWS_PER_STEP="${AFD_DG_DISPATCH_ROWS_PER_STEP:-2}"
 export AFD_DG_COMBINE_ROWS_PER_STEP="${AFD_DG_COMBINE_ROWS_PER_STEP:-2}"
 if [[ ! $AFD_DG_DISPATCH_ROWS_PER_STEP =~ ^[1-8]$ || ! $AFD_DG_COMBINE_ROWS_PER_STEP =~ ^[1-8]$ ]]; then
@@ -63,8 +69,8 @@ case "$AFD_DG_SOURCE_ORDER" in
     contiguous|interleaved) ;;
     *) echo "Expected contiguous or interleaved" >&2; exit 2 ;;
 esac
-grep -q '^FFN_COMBINE_WINDOW_OK' "$root/offline.log" || {
-    echo 'Rebuild BS_BUILD with build_sweep.sh for adjustable URMA Combine windows' >&2
+grep -q '^FFN_DISPATCH_DEDUP_OK' "$root/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for Dispatch dedup support' >&2
     exit 1
 }
 for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
@@ -96,7 +102,7 @@ for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
     fi
     echo "DONE $mode"
 done
-if [[ "$AFD_DG_FFN_PROFILE" == 2 && -f "$run/ep4-0.json" ]] && compgen -G "$run/cp[124]-0.json" >/dev/null; then
+if [[ -f "$run/ep4-0.json" ]] && compgen -G "$run/cp[124]-0.json" >/dev/null; then
     python3 sweep_report.py "$run/raw.zip" --out "$run/stats" | tee "$run/report.log"
 fi
 echo "SWEEP_DONE $run"

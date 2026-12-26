@@ -13,8 +13,8 @@ export BS_BUILD=${BS_BUILD:?Set BS_BUILD to the 64K build_sweep.sh directory}
 export DG_JIT_CACHE_DIR
 DG_JIT_CACHE_DIR=$(sed -n 's/^OFFLINE_CACHE=//p' "$BS_BUILD/offline.log")
 test -d "$DG_JIT_CACHE_DIR"
-grep -q '^FFN_COMBINE_WINDOW_OK' "$BS_BUILD/offline.log" || {
-    echo 'Rebuild BS_BUILD with build_sweep.sh for adjustable URMA Combine windows' >&2
+grep -q '^FFN_DISPATCH_DEDUP_OK' "$BS_BUILD/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for Dispatch dedup support' >&2
     exit 1
 }
 vendor="$CANN_AFD_ROOT/afd_plugin/_cann_ops_custom/vendors/afd-plugin"

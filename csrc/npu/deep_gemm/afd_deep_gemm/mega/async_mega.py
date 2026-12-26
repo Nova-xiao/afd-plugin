@@ -84,6 +84,20 @@ def selected_combine_groups(
     )
 
 
+def selected_dedup(
+    override: bool | None = None, *, collective: bool = False
+) -> bool | None:
+    if override is None:
+        raw = os.environ.get("AFD_DG_DISPATCH_DEDUP", "0")
+        if raw in ("0", "1"):
+            return raw == "1"
+    elif isinstance(override, bool):
+        return override
+    if collective:
+        return None
+    raise ValueError("AFD_DG_DISPATCH_DEDUP must be 0 or 1")
+
+
 def selected_dispatch(override: str | None) -> str:
     if override is not None:
         return override
@@ -142,6 +156,7 @@ class AsyncMegaBuffer:
         union_store: dist.Store | None = None,
         source_order: str | None = None,
         dispatch_transport: str | None = None,
+        dispatch_dedup: bool | None = None,
         combine_transport: str | None = None,
         dispatch_rows_per_step: int | None = None,
         combine_rows_per_step: int | None = None,
@@ -158,6 +173,7 @@ class AsyncMegaBuffer:
         if source_order is None:
             source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "contiguous")
         dispatch = selected_dispatch(dispatch_transport)
+        dedup = selected_dedup(dispatch_dedup, collective=True)
         transport = selected_transport(combine_transport)
         self.ffn_profile = profile_level(collective=True)
         self.dispatch_rows_per_step, self.combine_rows_per_step = comm_rows_per_step(
@@ -168,6 +184,7 @@ class AsyncMegaBuffer:
         )
         config = [
             1 + self.ffn_profile,
+            0 if dedup is None else 1 + int(dedup),
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
             if source_order in SOURCE_ORDERS
@@ -200,10 +217,10 @@ class AsyncMegaBuffer:
             agreed = [list(union_store.get(f"config/{i}")) for i in range(group.size())]
             name = backend.get_hccl_comm_name(self.rank, init_comm=True)
             self._barrier("comm")
-        if 0 in config or any(item != config for item in agreed):
+        if dedup is None or 0 in config or any(item != config for item in agreed):
             raise ValueError(
                 "Ranks must agree on AFD_DG_FFN_PROFILE (0/1/2), "
-                "attn_ranks_per_dp (1/2/4), "
+                "AFD_DG_DISPATCH_DEDUP (0/1), attn_ranks_per_dp (1/2/4), "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
                 f"AFD_DG_DISPATCH_TRANSPORT {DISPATCH_TRANSPORTS}, "
                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
@@ -213,12 +230,14 @@ class AsyncMegaBuffer:
             )
         self.source_order = source_order
         self.dispatch_transport = dispatch
+        self.dispatch_dedup = dedup
         self.combine_transport = transport
         self.attn_ranks_per_dp = width
         self.dp_size = ATTENTION // width
         self.dp_id = self.rank // width if self.rank < ATTENTION else None
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
         self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
+        self.endpoint.set_dispatch_dedup(dedup)
         self.endpoint.set_comm_rows(
             self.dispatch_rows_per_step, self.combine_rows_per_step
         )

@@ -171,6 +171,7 @@ def standalone(
             dispatch_rows_per_step=connector.dispatch_rows_per_step,
             combine_rows_per_step=connector.combine_rows_per_step,
             combine_inflight_groups=connector.combine_inflight_groups,
+            dispatch_dedup=connector.dispatch_dedup,
             dispatch_transport=connector.dispatch_transport,
             combine_transport=connector.combine_transport,
             idle_polls=idle,

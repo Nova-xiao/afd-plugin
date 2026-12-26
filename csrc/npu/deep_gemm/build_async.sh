@@ -40,6 +40,8 @@ check(hasattr(dg._C._AsyncEndpoint, "detail_profile_words"), "rebuild for FFN tr
 print("FFN_DETAIL_OK")
 print("FFN_PROFILE_OK", os.environ.get("AFD_DG_FFN_PROFILE", "0"))
 print("FFN_SOURCE_ORDER_OK")
+check(hasattr(dg._C._AsyncEndpoint, "set_dispatch_dedup"), "rebuild for Dispatch dedup")
+print("FFN_DISPATCH_DEDUP_OK", os.environ.get("AFD_DG_DISPATCH_DEDUP", "0"))
 check(hasattr(dg._C._AsyncEndpoint, "set_comm_rows"), "rebuild for FFN row limits")
 print("FFN_COMM_ROWS_OK")
 check(hasattr(dg._C._AsyncEndpoint, "set_combine_inflight_groups"), "rebuild for URMA Combine windows")

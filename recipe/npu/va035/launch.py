@@ -189,6 +189,11 @@ def preflight(native):
             hasattr(dg._C._AsyncEndpoint, "set_combine_inflight_groups"),
             "Missing Combine window support. Rerun bash afd_va035_offline.sh build",
         )
+        check(
+            hasattr(dg._C._AsyncEndpoint, "set_dispatch_dedup"),
+            "Missing Dispatch dedup. Rerun bash afd_va035_offline.sh build",
+        )
+        dedup = spec.selected_dedup()
         dispatch_rows, combine_rows = spec.comm_rows_per_step()
         check(
             hasattr(dg._C._AsyncEndpoint, "detail_profile_words"),
@@ -235,6 +240,8 @@ def preflight(native):
             combine_rows,
             "combine_inflight_groups",
             combine_groups,
+            "dispatch_dedup",
+            dedup,
             "dispatch_transport",
             dispatch,
             "combine_transport",
@@ -331,6 +338,7 @@ def preflight(native):
             dispatch_rows_per_step=dispatch_rows,
             combine_rows_per_step=combine_rows,
             combine_inflight_groups=combine_groups,
+            dispatch_dedup=dedup,
             dispatch_transport=dispatch,
             combine_transport=transport,
             ffn_profile=profiling,
@@ -564,6 +572,7 @@ def record_benchmark(results, native, reports):
                     dispatch_rows_per_step=data.get("dispatch_rows_per_step"),
                     combine_rows_per_step=data.get("combine_rows_per_step"),
                     combine_inflight_groups=data.get("combine_inflight_groups"),
+                    dispatch_dedup=data.get("dispatch_dedup", False),
                     dispatch_transport=data.get("dispatch_transport", "mte"),
                     transport=data["combine_transport"],
                     segment=segment,
@@ -624,6 +633,7 @@ def summary(mode, native, signature):
             "dispatch_rows_per_step",
             "combine_rows_per_step",
             "combine_inflight_groups",
+            "dispatch_dedup",
         ):
             results[key] = results["dg_build"][key]
             check(all(f[key] == results[key] for f in ffn), f"FFN {key} mismatch")
@@ -691,6 +701,7 @@ def summary(mode, native, signature):
                     dispatch_rows_per_step=results["dispatch_rows_per_step"],
                     combine_rows_per_step=results["combine_rows_per_step"],
                     combine_inflight_groups=results["combine_inflight_groups"],
+                    dispatch_dedup=results["dispatch_dedup"],
                     dispatch_transport=results["dispatch_transport"],
                     combine_transport=results["combine_transport"],
                 )

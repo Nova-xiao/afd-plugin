@@ -84,7 +84,11 @@ struct FfnDetail {
                 for (uint32_t i = 0; i < Count; ++i)
                     asc_store_dev(profile + kProfileWords + i, totals[i]);
                 asc_store_dev(profile + kDetailHeader - 2, uint64_t{ceil_div(blocks, layout::kNumCompletionMBlocks)});
+#if AFD_DG_DISPATCH_DEDUP
+                asc_store_dev(profile + kDetailHeader - 1, uint64_t{3});
+#else
                 asc_store_dev(profile + kDetailHeader - 1, uint64_t{2});
+#endif
             }
         }
     }

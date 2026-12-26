@@ -264,6 +264,7 @@ def report(paths, out):
             rank.get("dispatch_rows_per_step", 2),
             rank.get("combine_rows_per_step", 2),
             rank.get("combine_inflight_groups", 1),
+            rank.get("dispatch_dedup", False),
         )
         for src in sources
         for mode, ranks in src.items()
@@ -272,11 +273,18 @@ def report(paths, out):
     }
     check(
         len(variants) <= 1,
-        "mixed DG source orders, transports, profile modes, rows or Combine windows",
+        "mixed DG source orders, transports, profiles, rows, windows or dedup",
     )
-    order, dispatch, transport, profile, dispatch_rows, combine_rows, combine_groups = (
-        next(iter(variants), ("native", "mte", "native", False, 2, 2, 1))
-    )
+    (
+        order,
+        dispatch,
+        transport,
+        profile,
+        dispatch_rows,
+        combine_rows,
+        combine_groups,
+        dedup,
+    ) = next(iter(variants), ("native", "mte", "native", False, 2, 2, 1, False))
     ep8 = {
         rank.get("combine_transport", "native")
         for src in sources
@@ -290,6 +298,8 @@ def report(paths, out):
     print(
         "DG source order",
         order,
+        "Dispatch dedup",
+        dedup,
         "Dispatch transport",
         dispatch,
         "Combine transport",
@@ -341,6 +351,7 @@ def report(paths, out):
                                     dispatch_rows_per_step=dispatch_rows,
                                     combine_rows_per_step=combine_rows,
                                     combine_inflight_groups=combine_groups,
+                                    dispatch_dedup=dedup,
                                     dispatch_transport=dispatch,
                                     combine_transport=transport,
                                 )
@@ -370,6 +381,7 @@ def report(paths, out):
         for record in records:
             split = record["mode"].startswith("cp")
             record["source_order"] = order if split else "native"
+            record["dispatch_dedup"] = dedup if split else False
             record["dispatch_transport"] = dispatch if split else "mte"
             record["combine_transport"] = (
                 transport if split else native_paths[record["mode"]]
@@ -400,6 +412,7 @@ def report(paths, out):
                         dispatch_rows_per_step=dispatch_rows,
                         combine_rows_per_step=combine_rows,
                         combine_inflight_groups=combine_groups,
+                        dispatch_dedup=dedup,
                         dispatch_transport=dispatch,
                         combine_transport=transport,
                         rows=n,
@@ -432,6 +445,7 @@ def report(paths, out):
                     dispatch_rows_per_step=dispatch_rows,
                     combine_rows_per_step=combine_rows,
                     combine_inflight_groups=combine_groups,
+                    dispatch_dedup=dedup,
                     dispatch_transport=dispatch,
                     combine_transport=transport,
                     input_rows_per_claim=cp * rec["rows"],

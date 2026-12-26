@@ -33,6 +33,33 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 汇总只需要标准库。可依次传入初测与复测的多个归档，须恰好包含一套完整的 EP4 参考。重复模式按有效样本数加权合并，per_run.csv 记录各作业独立统计。summary.csv 的稳定性标志按所有轮次的极差计算，另列两次作业均值的差异及末次作业自身是否稳定。
 
+## Dispatch 输入去重
+
+先执行上面的 `build_sweep.sh` 重建一次，再填入输出的 `BS_BUILD`。固定 URMA Combine，分别对照 MTE 和 URMA Dispatch。默认 `AFD_DG_DISPATCH_DEDUP=0`，设为 `1` 后同一张 F 只从同一个 A 槽拉取一次该 token 的输入和 scale。每次切换在计时前预编译对应的 Send 和 FFN。
+
+```bash
+(
+    set -e
+    export BS_BUILD=/path/from/build_sweep
+    export AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_SOURCE_ORDER=interleaved
+    for dispatch in mte urma; do
+        export AFD_DG_DISPATCH_TRANSPORT="$dispatch"
+        for dedup in 0 1; do
+            export AFD_DG_DISPATCH_DEDUP="$dedup"
+            BS_MODES="ep4 cp1 cp2 cp4" AFD_DG_FFN_PROFILE=0 \
+                bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384
+            BS_MODES=fanout AFD_DG_FFN_PROFILE=2 \
+                bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384 --active-f 1 2 4
+        done
+    done
+)
+```
+
+第一项用 EP4 核对输出并测未打点性能。第二项在计时前从 A0 的 TopK 独立计算每张 F 的重复 token 数和可省读取数，开启去重时逐次核对设备计数。若同一 token 命中该 F 的 k 个专家，k 大于 1 时计一个缓存 token，节省 k−1 行跨卡读取。这里一行包含 5120 B 激活和 160 B scale。
+
+- `stats/fanout.csv` 的 `mean_remote_rows_per_f` 为每张 F 每次有效任务的平均远端输入行数，`saved_read_pct` 为省下的行数占逻辑路由数的比例。两列仅在去重且详细打点时输出。`input_equiv_GB_s` 一直按原始路由数折算。
+- `stats/ffn_pipeline.csv` 按 F 和归并条件分组。`mean_cached_tokens` 和 `mean_saved_reads` 按每次领取取均值。`dedup_prefill_cycles` 是采样 AIV1 从扫描清单到本卡缓存就绪的平均周期，已含在 `dispatch_progress_cycles` 中，`pull_issue_cycles` 只计随后按专家搬入输入环的下发时间。旧归档按关闭去重读取。
+
 ## 调整每轮 Dispatch 和 Combine 行数
 
 `AFD_DG_DISPATCH_ROWS_PER_STEP` 和 `AFD_DG_COMBINE_ROWS_PER_STEP` 分别限制每个 AIV1 每轮调度最多拉取和回写的路由行数。两者独立，取 1 到 8 的整数，默认均为 2。每个满块 256 行，32 个 AIV1 各处理 8 行。取 2、4、8 时，每核分别需 4、2、1 次有效推进。尾块以当前核剩余行数为准。MTE 和 URMA 都生效，URMA 的在途块数和完成确认间隔保持不变。

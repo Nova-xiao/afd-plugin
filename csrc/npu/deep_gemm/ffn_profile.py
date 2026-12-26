@@ -40,6 +40,7 @@ COUNTS = {"idle_turns", "drain_turns", "cq_misses", "write_window_full"}
 HEADER = len(FIELDS) + len(DETAIL_FIELDS) + 2
 STRIDE = 6 + 2 * len(PREFIX)
 BLOCKS_PER_GROUP = 16
+DEDUP_TRAILER = ("dedup_prefill", "cached_tokens", "saved_reads")
 ACTIVITIES = PREFIX[:5]  # Disjoint portions of the sampled AIV1 loop.
 SUBSETS = ("drain_only", "full_idle", "activation_input", "linear2_fix")
 
@@ -63,7 +64,10 @@ def read_device_records(tensor, claims=None):
             if words < HEADER:
                 raise ValueError("Truncated detailed FFN device record")
             used = HEADER + STRIDE * int(row[HEADER - 2])
-            if int(row[HEADER - 1]) != 2 or not HEADER <= used <= words:
+            version = int(row[HEADER - 1])
+            if version == 3:
+                used += len(DEDUP_TRAILER)
+            if version not in (2, 3) or not HEADER <= used <= words:
                 raise ValueError("Invalid detailed FFN device record")
             row = row[:used]
         yield row.tolist()
@@ -76,7 +80,19 @@ def decode(record):
     if len(record) != len(FIELDS):
         groups = ceil(d["blocks"] / BLOCKS_PER_GROUP)
         tag = tuple(record[HEADER - 2 : HEADER])
-        if len(record) != HEADER + STRIDE * groups or tag != (groups, 2):
+        if tag == (groups, 3):
+            end = HEADER + STRIDE * groups
+            if len(record) != end + len(DEDUP_TRAILER):
+                raise ValueError("Truncated Dispatch dedup counters")
+            d.update(zip(DEDUP_TRAILER, record[end:], strict=True))
+            if not (
+                d["dedup_prefill"] <= d["aiv"]
+                and d["cached_tokens"] <= d["rows"]
+                and d["cached_tokens"] <= d["saved_reads"] <= 5 * d["cached_tokens"]
+            ):
+                raise ValueError("Invalid Dispatch dedup counters")
+            record = record[:end]
+        elif len(record) != HEADER + STRIDE * groups or tag != (groups, 2):
             raise ValueError("Invalid detailed FFN header or group count")
         d.update(zip(DETAIL_FIELDS, record[len(FIELDS) : HEADER - 2], strict=True))
         occupied = sum(d[k] for k in ACTIVITIES)
@@ -263,7 +279,10 @@ class PipelineReport:
         key = tuple(labels.items())
         self.groups[key].append(d)
         if level == 2:
-            self.details.append((key, run, d, array("Q", record[HEADER:])))
+            if labels.get("dispatch_dedup", False) != ("saved_reads" in d):
+                raise ValueError("Dispatch dedup profile and configuration disagree")
+            stop = HEADER + STRIDE * ceil(d["blocks"] / BLOCKS_PER_GROUP)
+            self.details.append((key, run, d, array("Q", record[HEADER:stop])))
 
     def save(self, path):
         rows = []
@@ -272,6 +291,10 @@ class PipelineReport:
             row = dict(key, claims=n)
             totals = {k: sum(s[k] for s in samples) for k in samples[0]}
             if self.level == 2:
+                if "dedup_prefill" in totals:
+                    row["dedup_prefill_cycles"] = round(totals["dedup_prefill"] / n, 2)
+                    row["mean_cached_tokens"] = round(totals["cached_tokens"] / n, 2)
+                    row["mean_saved_reads"] = round(totals["saved_reads"] / n, 2)
                 for k in (*DETAIL_FIELDS, "other", "cq_pending"):
                     name = "mean_" + k if k in COUNTS else k + "_cycles"
                     row[name] = round(totals[k] / n, 2)

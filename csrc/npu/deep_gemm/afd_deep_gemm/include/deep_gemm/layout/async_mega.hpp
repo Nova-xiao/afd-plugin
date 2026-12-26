@@ -15,6 +15,7 @@ constexpr uint32_t kRoutes = kCapacity * kTopK;
 constexpr uint32_t kTicketWords = 5;
 constexpr uint32_t kProfileWords = 32;  // Separate int64 record, never part of the peer window.
 constexpr uint32_t kDetailHeader = 72, kGroupWords = 32;
+constexpr uint32_t kDedupWords = 3;  // Optional v3 trailer after the last active group.
 // Reserve for every route landing on this F, plus one partial block per expert.
 // The device writes only the observed groups. No peer window or ticket changes.
 constexpr uint32_t detail_words(uint32_t sources) {
@@ -80,6 +81,31 @@ struct Inbox {
     alignas(kL2SectorBytes) uint64_t record[kLocal][kRoutes];
 };
 
+// The high bit applies only to the low (token, TopK) word. Preserve all
+// 32 score bits and every route, including equal expert IDs in different slots.
+constexpr uint32_t kRepeated = 1u << 31;
+constexpr uint32_t kListsPerOwner = kNumAIVs / kOwners;
+struct alignas(kL2SectorBytes) RepeatList {
+    uint32_t count;
+    uint32_t saved;
+    uint32_t token[kCapacity];
+};
+
+// F uses Inbox instead of the synchronous kernel's src_token_metadata, and
+// sends results directly to A instead of using F's own combine_input. Reuse
+// these disjoint ranges. Lists live per physical lane until its done tag.
+// Payloads only live for one serialized claim and use its dense member index.
+template <uint32_t CP>
+constexpr bool fits_dedup() {
+    constexpr auto& w = kF<CP>;
+    constexpr uint64_t row_bytes = kHidden + w.config.num_input_sf_pairs * sizeof(int16_t);
+    return w.config.num_shared_experts == 0 &&
+           w.src_token_metadata.offset + kLanes * kListsPerOwner * sizeof(RepeatList) <= w.expert_token_topk_idx.offset &&
+           w.expert_token_topk_idx.offset + kNumAICores * kL2SectorBytes <= w.input.acts.data.offset &&
+           w.combine_input.offset + uint64_t{kSources<CP>} * kCapacity * row_bytes <= w.token_dst_metadata.offset;
+}
+static_assert(fits_dedup<1>() && fits_dedup<2>() && fits_dedup<4>());
+
 constexpr uint64_t kStart = aligned(sizeof(Control), 512ull);
 template <uint32_t CP>
 inline constexpr uint64_t kInboxOffset = kStart + kF<CP>.num_aligned_bytes;
@@ -104,6 +130,10 @@ __aicore__ inline GM peer(layout::SymBuffer sym, uint32_t rank) {
 }
 __aicore__ inline __gm__ Control* control(GM base) {
     return reinterpret_cast<__gm__ Control*>(base);
+}
+template <uint32_t CP>
+__aicore__ inline __gm__ RepeatList* repeats(GM scratch, uint32_t lane) {
+    return reinterpret_cast<__gm__ RepeatList*>(scratch + kF<CP>.src_token_metadata.offset) + lane * kListsPerOwner;
 }
 template <uint32_t CP>
 __aicore__ inline __gm__ Inbox* inbox(GM base, uint32_t lane) {

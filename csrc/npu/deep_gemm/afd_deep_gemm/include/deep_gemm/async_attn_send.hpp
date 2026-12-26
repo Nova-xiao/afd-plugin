@@ -21,7 +21,11 @@ __global__ __vector__ void async_attn_send_impl(layout::SymBuffer sym, uint32_t 
     const uint32_t lane = sym.rank_idx * kSlots + slot;
     const auto target = peer(sym, kAttention + core / (kNumAIVs / kOwners));
     asc_vf_call<comm::build_metadata>(dim3(layout::kNumDispatchThreads, 1, 1),
-        local_base(sym) + slot_offset(slot), inbox<CP>(target, lane), rows(tag), core);
+        local_base(sym) + slot_offset(slot), inbox<CP>(target, lane),
+#if AFD_DG_DISPATCH_DEDUP
+        repeats<CP>(target + kStart, lane) + core % kListsPerOwner,
+#endif
+        rows(tag), core);
     // Fence every VF's remote writes, including explicit counts of zero.
     constexpr uint32_t kPublished = 12;
     asc_sync_inter_arrive(PIPE_V, kPublished);

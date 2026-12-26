@@ -16,6 +16,7 @@ static void register_apis(py::module_& m) {
         .def("bind", &Endpoint::bind)
         .def("send", &async_attn_send::send)
         .def("detail_profile_words", &Endpoint::detail_profile_words)
+        .def("set_dispatch_dedup", &Endpoint::set_dispatch_dedup)
         .def("set_comm_rows", &Endpoint::set_comm_rows)
         .def("set_combine_inflight_groups", &Endpoint::set_combine_inflight_groups)
         .def("set_merge_limit", &Endpoint::set_merge_limit)
@@ -32,14 +33,14 @@ static void register_apis(py::module_& m) {
     m.def("_async_ticket", &ticket);
     m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width,
                                    bool dispatch, bool combine, uint32_t profile, uint32_t dispatch_rows,
-                                   uint32_t combine_rows, uint32_t combine_groups) {
+                                   uint32_t combine_rows, uint32_t combine_groups, bool dedup) {
         DJ_HOST_ASSERT(arch > 0 && valid_width(width));
         auto compiler = make_jit(version, root, arch);
         py::dict entries;
         for (const auto& [name, code] : {
-                std::pair{"async_attn_send", async_attn_send_source(width)},
+                std::pair{"async_attn_send", async_attn_send_source(width, dedup)},
                 std::pair{"async_mega_ffn", async_mega_ffn_source(width, dispatch, combine, profile, dispatch_rows,
-                                                                   combine_rows, combine_groups)},
+                                                                   combine_rows, combine_groups, dedup)},
                 std::pair{"async_attn_recv", async_attn_recv_source(width)}}) {
             try {
                 entries[name] = compiler->compile_without_load(name, code).string();

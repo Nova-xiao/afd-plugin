@@ -27,6 +27,7 @@ from .mega.async_mega import (
     profile_enabled,
     profile_level,
     selected_combine_groups,
+    selected_dedup,
     selected_dispatch,
     selected_transport,
 )
@@ -99,6 +100,7 @@ def precompile_async(
     arch: int,
     attn_ranks_per_dp: int = 1,
     dispatch_transport: str | None = None,
+    dispatch_dedup: bool | None = None,
     combine_transport: str | None = None,
     dispatch_rows_per_step: int | None = None,
     combine_rows_per_step: int | None = None,
@@ -128,5 +130,6 @@ def precompile_async(
             profile_level(),
             *rows,
             selected_combine_groups(transport, combine_inflight_groups),
+            selected_dedup(dispatch_dedup),
         ).items()
     }

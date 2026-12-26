@@ -18,6 +18,7 @@ struct Endpoint {
     uint32_t merge_limit = 1;
     uint32_t dispatch_rows = 2, combine_rows = 2, combine_groups = 1;
     bool interleaved = false;
+    bool dispatch_dedup = false;
     void* channels = nullptr;
     bool urma_dispatch = false;
     bool urma_combine = false;
@@ -33,6 +34,11 @@ struct Endpoint {
         urma_combine = combine;
     }
 
+    void set_dispatch_dedup(bool enabled) {
+        DJ_HOST_ASSERT(layers.empty());
+        dispatch_dedup = enabled;
+    }
+
     void set_comm_rows(uint32_t dispatch, uint32_t combine) {
         DJ_HOST_ASSERT(layers.empty() && dispatch >= 1 && dispatch <= 8 && combine >= 1 && combine <= 8);
         dispatch_rows = dispatch;
@@ -40,7 +46,7 @@ struct Endpoint {
     }
 
     uint32_t detail_profile_words() const {
-        return detail_words(width == 1 ? merge_limit : width);
+        return detail_words(width == 1 ? merge_limit : width) + (dispatch_dedup ? kDedupWords : 0);
     }
 
     void set_combine_inflight_groups(uint32_t groups) {

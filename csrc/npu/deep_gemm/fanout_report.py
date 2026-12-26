@@ -52,12 +52,19 @@ def summarize(group, rows, settings, pipeline):
             "mismatched test case",
         )
         owners = batch[ATTN:]
-        for s in owners:
+        for owner, s in enumerate(owners):
             check(s["receipt"] == [gen, 0, 0, rows, routes], "wrong FFN receipt")
             if settings["ffn_profile"]:
                 p = s["profile"]
+                fields = decode(p)
+                if settings["dispatch_dedup"] and settings["ffn_profile"] == 2:
+                    expected = group[0]["expected_dedup"][owner]
+                    check(
+                        all(fields.get(k) == v for k, v in expected.items()),
+                        f"F{owner} counters disagree with A0, expected {expected}",
+                    )
                 check(
-                    p[25:29] == [1, rows, 0, 1] and decode(p)["blocks"] > 0,
+                    p[25:29] == [1, rows, 0, 1] and fields["blocks"] > 0,
                     "expected a single source A0",
                 )
         waves = [[s for s in owners if s["wave"] == i] for i in range(ATTN // n)]
@@ -103,6 +110,10 @@ def summarize(group, rows, settings, pipeline):
                 write_cq_misses_per_block=total("cq_misses") / total("blocks"),
                 read_cq_misses_per_block=total("read_cq_misses") / total("blocks"),
             )
+            if settings["dispatch_dedup"] and settings["ffn_profile"] == 2:
+                saved = total("saved_reads")
+                row["mean_remote_rows_per_f"] = routes - saved / len(profiles)
+                row["saved_read_pct"] = 100 * saved / (routes * len(profiles))
             for group, _ in batches:
                 for owner, s in enumerate(group):
                     pipeline.add(
@@ -123,10 +134,12 @@ def report(path, out):
         rank.setdefault("dispatch_rows_per_step", 2)
         rank.setdefault("combine_rows_per_step", 2)
         rank.setdefault("combine_inflight_groups", 1)
+        rank.setdefault("dispatch_dedup", False)
     keys = (
         "dispatch_rows_per_step",
         "combine_rows_per_step",
         "combine_inflight_groups",
+        "dispatch_dedup",
         "dispatch_transport",
         "combine_transport",
         "source_order",

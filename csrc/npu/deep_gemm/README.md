@@ -4,11 +4,21 @@
 
 异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
+## Dispatch 输入去重
+
+`AFD_DG_DISPATCH_DEDUP=0`（默认）按路由拉取。设为 `1` 后，若一个 token 命中 F0 的三个专家和 F1 的一个专家，F0 只跨卡读取一次 FP8 输入和 scale，F1 仍读取一次。四条路由各自保留权重、计算行和回写位置。不同 A 卡、不同槽或不同批次的相同行号互相独立。
+
+A 在生成路由表时标记同一 F 上的重复输入。该 token 命中该 F 的第一个有效 TopK 位置负责登记一次。F 只预取这些重复输入，使用原工作区的空闲范围存放清单和缓存。MTE 等写入完成，URMA 等 READ 回执，随后本卡 32 个 AIV1 同步一次。命中缓存的路由用本地 MTE 搬入专家输入环，单次命中的路由仍按所选传输方式直接拉取。没有重复输入时跳过同步。归并仍只选已经就绪的任务。
+
+开启 `interleaved` 时，各 AIV1 从不同的归并成员开始预取，之后按原有的专家行交错顺序展开。重建主机扩展后可在进程启动前设置环境变量，或给 `precompile_async` 和 `AsyncMegaBuffer` 显式传入 `dispatch_dedup=True`。所有 rank 须一致，切换后 Send 和 FFN 使用各自的 JIT 缓存项。
+
+代价包括 A 侧检查与清单写入、F 侧首块前的预取和本地展开。通信窗口大小、队列数和 Combine 保持原样。用[单算子对照](SWEEP.md#dispatch-输入去重)核对少读的行数，再看[端到端吞吐](../../../recipe/npu/va035/README.md#dispatch-输入去重)。
+
 ## URMA Dispatch 与 Combine
 
 两个方向各选 `mte`（默认）或 `urma`。默认路径由同一个 AIV1 轮流下发拉取和回写，两边有各自的 UB 缓冲，都用 MTE2 读、MTE3 写。开启一个方向的 URMA 时每个端点建立 32 条队列，两个方向都开时建立 64 条。每个 AIV1 的读和写使用不同的提交队列和完成队列，仍共享物理链路。
 
-`AFD_DG_DISPATCH_TRANSPORT=urma` 时，F 选中任务后按原路由读取 A 槽。每行用两条 URMA READ 分别将 FP8 输入和 MX scale 直接搬到 F 本地 GM 输入环。每个 AIV1 对有数据的 M 块提交带 fence 的 NOP，最多挂起 4 块。收到该块的完成记录后才贡献 `kDispatched`，无行可搬的核直接贡献。AIC 等该块所有核就绪后执行 Linear1。此流水仅覆盖已领取任务，未跨任务预取。A 侧发布、路由元数据和输入环复用条件不变。
+`AFD_DG_DISPATCH_TRANSPORT=urma` 时，未缓存的行按原路由读取 A 槽。每行用两条 URMA READ 分别将 FP8 输入和 MX scale 直接搬到 F 本地 GM 输入环。每个 AIV1 对有数据的 M 块提交带 fence 的 NOP，最多挂起 4 块。收到该块的完成记录后才贡献 `kDispatched`，无行可搬的核直接贡献。AIC 等该块所有核就绪后执行 Linear1。此流水仅覆盖已领取任务，未跨任务预取。A 侧发布、路由元数据和输入环复用条件不变。
 
 `AFD_DG_COMBINE_TRANSPORT=mte` 保留原有 F 到 A 的 BF16 行回写。设置为 `urma` 后，F 卡的 AIV1 把本地输出环中每行的 GM 地址和目标偏移写成 URMA WRITE 描述符，交给 HCOMM 的 UBC_CTP 通道传输。目标偏移由 A 的槽号、Combine 缓冲区偏移和原始 token/TopK 行号计算。共享专家、归约和完成标志继续走原路径。两种模式都可以独立搭配 `AFD_DG_SOURCE_ORDER`。
 

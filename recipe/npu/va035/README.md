@@ -189,6 +189,33 @@ Native 各 rank 仍受每卡 MBT 约束。
 - 仅在各自负载均匀、输入长度一致且公共环境匹配时自动关联最近一次 Native 结果。`native_workload` 给出关联的配置。负载偏斜时分别读取两份 `summary.json` 比较，注意各 DP 的排空时间。
 - 若公共稳态窗口不足每个 DP 各 100 批，增大 `AFD_STEPS` 后重新校准并测试。一次只保存最新的校准记录。
 
+## Dispatch 输入去重
+
+`AFD_DG_DISPATCH_DEDUP` 默认 `0`。设为 `1` 后，同一个 A 槽中的 token 在同一张 F 命中多个专家时只跨卡拉一次输入和 scale。不同来源和两个微批仍分开处理。MTE 和 URMA Dispatch 都可开启，Combine 独立选择。Native 基线不受影响。
+
+更新后重建一次。以下固定 MBT 32K、交错读取和 URMA Combine，每组先用 `full` 验证精度并校准，再独立测吞吐。所有 rank 的开关须一致。切换开关后重新校准。
+
+```bash
+(
+    set -e
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export INPUT_LEN=4096 AFD_MBT=32768 AFD_DG_MERGE_LIMIT=4
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_FFN_PROFILE=0 AFD_DG_LAYER_TIMING=0
+    AFD_MAX_MBT=32768 bash afd_va035_offline.sh build
+    for dispatch in mte urma; do
+        export AFD_DG_DISPATCH_TRANSPORT="$dispatch"
+        for dedup in 0 1; do
+            export AFD_DG_DISPATCH_DEDUP="$dedup"
+            bash afd_va035_offline.sh full
+            bash afd_va035_offline.sh benchmark
+        done
+    done
+)
+```
+
+在 `summary.json` 核对 `dispatch_transport`、`dispatch_dedup` 和 `input_tps`。诊断时把 `AFD_DG_FFN_PROFILE` 改为 `2`，重跑 `calibrate` 和 `benchmark`。开启去重后，在 `ffn_pipeline.csv` 按归并宽度和来源数对照 `mean_saved_reads`、`dedup_prefill_cycles` 和 `dispatch_wait_pct`。详见[计数口径与单算子验证](../../../csrc/npu/deep_gemm/SWEEP.md#dispatch-输入去重)。
+
 ## 调整 URMA Combine 在途组数
 
 `AFD_DG_COMBINE_INFLIGHT_GROUPS` 限制拆分版 FFN 每条 URMA 回写队列同时等待确认的组数。默认 1。设为 2 或 3 时，上一组回执到达前可继续投递后续组。每组仍为 16 个输出块，沿用 48 块输出缓冲区。MTE Combine 只接受 1，Native 基线独立。详见[单算子对照](../../../csrc/npu/deep_gemm/SWEEP.md#调整-urma-combine-在途组数)。

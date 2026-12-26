@@ -189,7 +189,20 @@ class FanoutSweep(SplitSweep):
         self.rows = n
         result = {}
         if self.rank == 0:
-            result["input"] = fill(tuple(t[:n] for t in self.ep.inputs(0)), 0, n, 0)
+            views = tuple(t[:n] for t in self.ep.inputs(0))
+            result["input"] = fill(views, 0, n, 0)
+            if self.case.buf.dispatch_dedup and self.case.buf.ffn_profile == 2:
+                # Derive the reference from the actual A0 input outside timing.
+                ids = views[2].cpu().view(n, TOPK)
+                result["expected_dedup"] = []
+                for owner in range(DP):
+                    hits = ((ids >= 0) & (ids // LOCAL == owner)).sum(dim=1)
+                    result["expected_dedup"].append(
+                        dict(
+                            cached_tokens=int((hits > 1).sum()),
+                            saved_reads=int((hits - 1).clamp_min(0).sum()),
+                        )
+                    )
             self.outputs = [
                 torch.empty((n, HIDDEN), device="npu", dtype=torch.bfloat16)
             ]
@@ -404,6 +417,7 @@ def run(args):
             combine_inflight_groups=None
             if native
             else bench.case.buf.combine_inflight_groups,
+            dispatch_dedup=False if native else bench.case.buf.dispatch_dedup,
             dispatch_transport="mte" if native else bench.case.buf.dispatch_transport,
             combine_transport=("urma" if urma else "mte")
             if native

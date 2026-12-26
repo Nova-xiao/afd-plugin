@@ -202,6 +202,7 @@ def report(path, out, prior):
             r.get("dispatch_rows_per_step", 2),
             r.get("combine_rows_per_step", 2),
             r.get("combine_inflight_groups", 1),
+            r.get("dispatch_dedup", False),
             r.get("dispatch_transport", "mte"),
             r.get("combine_transport", "mte"),
         )
@@ -210,13 +211,14 @@ def report(path, out, prior):
     }
     check(
         len(variants) == 1,
-        "mixed DG source orders, rows per step, Combine windows or transports",
+        "mixed DG source orders, rows, windows, dedup or transports",
     )
     (
         source_order,
         dispatch_rows,
         combine_rows,
         combine_groups,
+        dedup,
         dispatch_transport,
         combine_transport,
     ) = variants.pop()
@@ -260,6 +262,7 @@ def report(path, out, prior):
             item["dg_dispatch_rows_per_step"] = dispatch_rows
             item["dg_combine_rows_per_step"] = combine_rows
             item["dg_combine_inflight_groups"] = combine_groups
+            item["dg_dispatch_dedup"] = dedup
             item["dg_dispatch_transport"] = dispatch_transport
             item["dg_combine_transport"] = combine_transport
         save(out / f"{name}.csv", items)
