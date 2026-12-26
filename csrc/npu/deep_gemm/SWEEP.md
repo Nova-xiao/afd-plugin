@@ -133,6 +133,39 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines mte urma \
   --directions dispatch --all-subsets
 ```
 
+### 核对端点和端口
+
+先看 `summary.txt` 的 F4–7 到 A0。对照各协议选中的 A0 目标 EID、端口组和 HCCL 提供的候选链路。Dispatch 从 A0 拉取，查看 **A0 TX**。Combine 写入 A0，查看 **A0 RX**。
+
+```bash
+# 仅读机器配置，无需 torch、编译器或 NPU
+python3 -m tests.npu.mega_comm_topology --static-only
+
+# 同一台机器同一设备顺序，在八卡独占窗口内执行
+source csrc/npu/deep_gemm/env.sh
+python3 -m tests.npu.mega_comm_topology --output build/comm-topology
+
+# 已有带宽实测时可同时汇总逐端口数据，双 URMA 配置使用 64 条队列
+python3 -m tests.npu.mega_comm_topology --urma both \
+  --ports-csv build/comm-run/ports.csv --output build/comm-topology-both
+```
+
+默认读取 `/etc/hccl_rootinfo.json` 及其 `topo_file_path`。可用 `--rootinfo` 和 `--topo` 指定副本，仅影响配置解析。在线模式使用仓内 DG 后端和 2 MiB 测试窗口实际建链，不加载权重。先采集八卡 HCCL 图，再记录传给 MTE 和 URMA 的建链参数。CCU 会单独建域并记录自己选中的端点，`--ccu-layer-index` 默认 1。仅核对 AIV 时可用 `--skip-ccu`。
+
+| 文件 | 核对内容 |
+| --- | --- |
+| `inventory.csv`、`edges.csv` | 物理卡、拓扑 local ID、网络层、实例、平面、EID 覆盖的端口、Mesh 直连对端 |
+| `links.csv`、`dg-*.json` | 每个 rank 对各 peer 的候选链路和返回顺序、各层拓扑、HCOMM 枚举端点及查询状态 |
+| `routes.csv` | MTE、URMA 和 CCU 实际建链的源、目标端点及其配置端口组 |
+| `queues.csv` | URMA 队列、AIV1 所属核组、方向、本地端点、建链对端及握手用的 socket 端口 |
+| `a0_traffic.csv` | 指定 `--ports-csv` 后汇总每个测试用例的 A0 逐端口速率和最忙端口占比 |
+
+DG 对每个 peer 取 `layers[1]` 上第一条 UBC_CTP 链路，要求它们指向相同的本地端点，再用该端点创建所有 URMA 队列。`--urma combine`（默认）或 `dispatch` 均创建 32 条。`both` 下 Combine 用 0–31，Dispatch 用 32–63。每个 AIV1 按核组编号取队列，按实际 peer 从表的前 7 项取目标信息。`bootstrap_peer` 仅描述建链对端，队列可向其他目标投递。
+
+同一个 EID 可以覆盖多个物理端口。即使看到两组端口，仍需核对同一对卡、同一层的可用链路及两端端口组。当前 DG 没有按 24 和 8 分配两组队列。端口实际负载看带宽实验的 `ports.csv`。msprof 的数字端口 ID 与拓扑端口名需按机器映射核对，脚本分别保留两套编号。最忙端口占比只对已采样的端口计算，判断饱和还需知道对应端口的单向容量。
+
+每次使用新输出目录。`report.zip` 包含摘要、配置、脱敏后的端点及上述表格，保留原始编译和运行日志在本机。缺少配置、建链失败或端点无法映射时返回非零并保留已采集结果。静态模式只报告配置。
+
 ### DG 逐行通信
 
 每张 F 处理 96 个专家，每个专家 256 行。沿用 `compare_equal.fill` 的 A0 槽 0 路由种子 35000，16,384 个 token、TopK 6、384 个专家，专家内按 token 排序。三条路径使用相同地址表对应的输入与回写位置，重复路由逐条传输，关闭去重。

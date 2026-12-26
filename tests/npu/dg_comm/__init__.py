@@ -12,7 +12,9 @@ HERE = Path(__file__).resolve().parent
 DG = HERE.parents[2] / "csrc/npu/deep_gemm"
 
 
-def build(root: Path, engines: list[str], directions: list[str]) -> Path:
+def build(
+    root: Path, engines: list[str], directions: list[str], *, topology: bool = False
+) -> Path:
     home = os.environ.get("ASCEND_HOME_PATH")
     if not home:
         raise RuntimeError("Source the CANN set_env.sh before building DG")
@@ -25,7 +27,11 @@ def build(root: Path, engines: list[str], directions: list[str]) -> Path:
         shutil.copytree(
             DG / name, target / name, ignore=shutil.ignore_patterns("__pycache__")
         )
-    shutil.copy2(HERE / "bindings.cpp", target / "csrc/python_api.cpp")
+    source = "topology.cpp" if topology else "bindings.cpp"
+    shutil.copy2(HERE / source, target / "csrc/python_api.cpp")
+    if topology:
+        # The host probe exports only graph and bind, without DG device kernels.
+        (target / "afd_deep_gemm/__init__.py").write_text("")
     header = target / "afd_deep_gemm/include/deep_gemm/layout/async_capacity.hpp"
     header.write_text(
         header.read_text().replace("kCapacity = 4096;", "kCapacity = 16384;")

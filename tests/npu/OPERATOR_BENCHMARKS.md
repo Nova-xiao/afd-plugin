@@ -29,6 +29,28 @@ Set `RESERVATION` to the agreed window ID and choose fresh output directories.
 Keep the guard report with the results. Discard measurements when the guard
 detects overlapping jobs or loses telemetry.
 
+Use the same guard with the following command after `--` to audit the
+eight-rank endpoint selection. The probe builds an isolated DG host extension
+and opens MTE, URMA and independent CCU channels without model weights.
+Use a new output directory for each run.
+
+```bash
+python3 -m tests.npu.mega_comm_topology --output build/comm-topology
+```
+
+- Use `--static-only` for JSON inventory without NPUs. Override the input
+  files with `--rootinfo` and `--topo`. These options only affect reporting.
+- The default URMA Combine and `--urma dispatch` each open 32 channels.
+  `--urma both` opens 64 on the same local endpoint. Use `--skip-ccu`
+  without CCU development headers or set `--ccu-layer-index` as in the sweep.
+- Read `summary.txt` and `routes.csv` in `report.zip` for the target EIDs and
+  configured port groups on A0. Add `--ports-csv build/comm-run/ports.csv`
+  for sampled A0 TX during Dispatch and RX during Combine. Confirm the
+  mapping of msprof IDs to physical port names on the host. The bootstrap
+  socket port in `queues.csv` serves channel setup only.
+- An incomplete probe exits nonzero and retains partial output. The archive
+  uses hashed EID labels and excludes the original machine files and logs.
+
 ## Async CAM communication benchmark
 
 ```bash

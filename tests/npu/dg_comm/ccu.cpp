@@ -12,6 +12,7 @@
 #include <ccu/ccu_res.h>
 #include <hccl/hccl_ccu_res.h>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 
 namespace {
@@ -72,7 +73,8 @@ struct Service {
     ChannelHandle channels[4]{};
     CcuKernelHandle read{}, write{};
     uint64_t base{}, bytes{}, key{}, remote_key{};
-    unsigned rank{};
+    unsigned rank{}, layer{}, order[4]{};
+    EndpointDesc source[4]{}, target[4]{};
     ~Service() { if (comm) HcclCommDestroy(comm); }
 };
 
@@ -113,6 +115,10 @@ int connect_peer(Service& svc, uint32_t layer, unsigned x) {
     desc.channelProtocol = COMM_PROTOCOL_UBC_CTP;
     desc.localEndpoint = links[j].srcEndpointDesc;
     desc.remoteEndpoint = links[j].dstEndpointDesc;
+    svc.layer = layer;
+    svc.order[x - 4] = j;
+    svc.source[x - 4] = desc.localEndpoint;
+    svc.target[x - 4] = desc.remoteEndpoint;
     CHECK(HcclChannelAcquire(svc.comm, COMM_ENGINE_CCU, &desc, 1, &svc.channels[x - 4]));
     return 0;
 }
@@ -183,3 +189,19 @@ extern "C" int DgCommIssue(Service* svc, int dispatch, uint64_t table, uint32_t 
 }
 
 extern "C" void DgCommClose(Service* svc) { delete svc; }
+
+// The CCU worker owns a separate communicator. Read its actual descriptors.
+extern "C" int DgCommRoute(Service* svc, unsigned x, unsigned* layer, unsigned* order,
+                           unsigned char* src, unsigned char* dst) {
+    if (!svc || x < 4 || x >= world || !layer || !order || !src || !dst)
+        return -1;
+    *layer = svc->layer;
+    *order = svc->order[x - 4];
+    const auto& a = svc->source[x - 4].commAddr;
+    const auto& b = svc->target[x - 4].commAddr;
+    if (a.type != COMM_ADDR_TYPE_EID || b.type != COMM_ADDR_TYPE_EID)
+        return -2;
+    std::memcpy(src, a.eid, COMM_ADDR_EID_LEN);
+    std::memcpy(dst, b.eid, COMM_ADDR_EID_LEN);
+    return 0;
+}
