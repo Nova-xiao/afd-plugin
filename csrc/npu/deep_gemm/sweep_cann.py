@@ -304,6 +304,8 @@ def run(args):
             dispatch_rows_per_step=bench.case.buf.dispatch_rows_per_step,
             combine_rows_per_step=bench.case.buf.combine_rows_per_step,
             combine_inflight_groups=bench.case.buf.combine_inflight_groups,
+            dispatch_mesh_aivs=bench.case.buf.dispatch_mesh_aivs,
+            combine_p1_aivs=bench.case.buf.combine_p1_aivs,
             dispatch_dedup=bench.case.buf.dispatch_dedup,
             dispatch_transport=bench.case.buf.dispatch_transport,
             combine_transport=bench.case.buf.combine_transport,

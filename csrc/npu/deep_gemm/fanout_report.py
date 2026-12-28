@@ -134,11 +134,15 @@ def report(path, out):
         rank.setdefault("dispatch_rows_per_step", 2)
         rank.setdefault("combine_rows_per_step", 2)
         rank.setdefault("combine_inflight_groups", 1)
+        rank.setdefault("dispatch_mesh_aivs", None)
+        rank.setdefault("combine_p1_aivs", 0)
         rank.setdefault("dispatch_dedup", False)
     keys = (
         "dispatch_rows_per_step",
         "combine_rows_per_step",
         "combine_inflight_groups",
+        "dispatch_mesh_aivs",
+        "combine_p1_aivs",
         "dispatch_dedup",
         "dispatch_transport",
         "combine_transport",

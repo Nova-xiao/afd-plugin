@@ -224,6 +224,10 @@ def run(build: Path, folder: Path, rank: int) -> None:
     # Duplex uses the original dual-URMA layout: queues 0..31 for writes,
     # 32..63 for reads. A single-direction case only needs the first bank.
     hybrid = mode == "HYBRID"
+    # The link sweep installs its own mappings and queues, independent of
+    # any production split exported by the enclosing benchmark shell.
+    os.environ.pop("AFD_DG_DISPATCH_MESH_AIVS", None)
+    os.environ.pop("AFD_DG_COMBINE_P1_AIVS", None)
     owner = dg.AsyncMegaBuffer(
         dist.group.WORLD,
         dispatch_transport="urma" if hybrid else "mte",

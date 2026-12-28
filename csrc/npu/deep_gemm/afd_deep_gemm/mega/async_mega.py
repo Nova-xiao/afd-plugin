@@ -1,8 +1,11 @@
 """Single-node 4A4F UBMEM endpoint and two independent DBO slot lifetimes."""
 
+import hashlib
+import json
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import NamedTuple
 
 import torch
@@ -110,6 +113,101 @@ def selected_transport(override: str | None) -> str:
     return os.environ.get("AFD_DG_COMBINE_TRANSPORT", "mte")
 
 
+class AivRoutes(NamedTuple):
+    dispatch: str
+    combine: str
+    mesh: int | None
+    p1: int
+
+    @property
+    def explicit_ctp(self) -> bool:
+        return self.p1 > 0 or (
+            self.mesh is not None and (self.mesh < 32 or self.combine == "urma")
+        )
+
+
+def aiv_routes(
+    dispatch: str,
+    combine: str,
+    dispatch_mesh_aivs: int | None = None,
+    combine_p1_aivs: int | None = None,
+) -> AivRoutes:
+    """Resolve the optional Dispatch override and the independent writer split."""
+
+    def count(name: str, override: int | None, default: str) -> int:
+        if override is None:
+            raw = os.environ.get(name, default)
+            if raw in {str(i) for i in range(33)}:
+                return int(raw)
+        elif type(override) is int and 0 <= override <= 32:
+            return override
+        raise ValueError(f"{name} must be an integer in 0..32")
+
+    if dispatch not in DISPATCH_TRANSPORTS or combine not in COMBINE_TRANSPORTS:
+        raise ValueError("Expected mte or urma for Dispatch and Combine")
+    mesh = None
+    key = "AFD_DG_DISPATCH_MESH_AIVS"
+    if dispatch_mesh_aivs is not None or os.environ.get(key, "auto") != "auto":
+        mesh = count(key, dispatch_mesh_aivs, "auto")
+        dispatch = "mte" if mesh == 32 else "urma" if mesh == 0 else "hybrid"
+    p1 = count("AFD_DG_COMBINE_P1_AIVS", combine_p1_aivs, "0")
+    if p1 and combine != "urma":
+        raise ValueError("Positive AFD_DG_COMBINE_P1_AIVS requires URMA Combine")
+    return AivRoutes(dispatch, combine, mesh, p1)
+
+
+def switched_eids(routes: AivRoutes) -> tuple[list[bytes], list[bytes]]:
+    """Resolve plane membership by address, independent of rank or link order."""
+    if not routes.explicit_ctp:
+        return [], []
+    path = Path(os.environ.get("AFD_DG_ROOTINFO", "/etc/hccl_rootinfo.json"))
+    root = json.loads(path.read_bytes())
+    # A pure P2 read requires only the six-port endpoints.
+    expected = {"2": 6}
+    if routes.p1:
+        expected["1"] = 2
+    planes: dict[str, list[bytes]] = {"1": [], "2": []}
+    for card in root["rank_list"]:
+        groups: dict[str, set[str]] = {}
+        for level in card["level_list"]:
+            if str(level["net_layer"]) != "1":
+                continue
+            for addr in level.get("rank_addr_list", []):
+                plane = str(addr.get("plane_id", level.get("plane_id", "")))
+                if plane not in expected or addr.get("addr_type") != "EID":
+                    continue
+                ports = addr["ports"]
+                if isinstance(ports, str):
+                    ports = ports.split(",")
+                group = {str(p).strip() for p in ports if p and p != "d2h"}
+                if len(group) != expected[plane]:
+                    continue
+                eid = bytes.fromhex(
+                    addr["addr"]
+                    .lower()
+                    .removeprefix("0x")
+                    .replace(":", "")
+                    .replace("-", "")
+                )
+                if (
+                    len(eid) != 16
+                    or plane in groups
+                    or eid in planes["1"] + planes["2"]
+                ):
+                    raise ValueError(
+                        f"Invalid or duplicate P{plane} endpoint in {path}"
+                    )
+                groups[plane] = group
+                planes[plane].append(eid)
+        if groups.keys() != expected.keys() or groups.get("1", set()) & groups["2"]:
+            raise ValueError(
+                f"Expected disjoint switched port groups {expected} in {path}"
+            )
+    if len(planes["2"]) < ATTENTION + OWNERS:
+        raise ValueError(f"Missing DG endpoints in {path}")
+    return planes["2"], planes["1"]
+
+
 class Inputs(NamedTuple):
     x: torch.Tensor
     x_sf: torch.Tensor
@@ -161,6 +259,8 @@ class AsyncMegaBuffer:
         dispatch_rows_per_step: int | None = None,
         combine_rows_per_step: int | None = None,
         combine_inflight_groups: int | None = None,
+        dispatch_mesh_aivs: int | None = None,
+        combine_p1_aivs: int | None = None,
     ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
             raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
@@ -182,6 +282,23 @@ class AsyncMegaBuffer:
         self.combine_inflight_groups = selected_combine_groups(
             transport, combine_inflight_groups, collective=True
         )
+        # Join the same agreement even on a malformed local topology. A rank
+        # must not start one of the port exchanges while a peer has opted out.
+        route_error = None
+        try:
+            routes = aiv_routes(
+                dispatch, transport, dispatch_mesh_aivs, combine_p1_aivs
+            )
+            p2_eids, p1_eids = switched_eids(routes)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            route_error = exc
+            routes = AivRoutes(dispatch, transport, None, 0)
+            p2_eids, p1_eids = [], []
+        # A fixed-length digest catches inconsistent container inventories.
+        # Use ASCII to keep zero reserved for collective validation failures.
+        inventory = hashlib.sha256(
+            b"".join(sorted(p2_eids)) + b"".join(sorted(p1_eids))
+        ).hexdigest()[:16]
         config = [
             1 + self.ffn_profile,
             0 if dedup is None else 1 + int(dedup),
@@ -198,6 +315,9 @@ class AsyncMegaBuffer:
             self.dispatch_rows_per_step,
             self.combine_rows_per_step,
             self.combine_inflight_groups,
+            0 if route_error else (1 if routes.mesh is None else 2 + routes.mesh),
+            1 + routes.p1,
+            *inventory.encode("ascii"),
         ]
         self.union_store = union_store
         backend = group._get_backend(torch.device("npu"))
@@ -217,11 +337,16 @@ class AsyncMegaBuffer:
             agreed = [list(union_store.get(f"config/{i}")) for i in range(group.size())]
             name = backend.get_hccl_comm_name(self.rank, init_comm=True)
             self._barrier("comm")
+        if route_error is not None:
+            raise ValueError(
+                f"Invalid DG communication routes: {route_error}"
+            ) from route_error
         if dedup is None or 0 in config or any(item != config for item in agreed):
             raise ValueError(
                 "Ranks must agree on AFD_DG_FFN_PROFILE (0/1/2), "
                 "AFD_DG_DISPATCH_DEDUP (0/1), attn_ranks_per_dp (1/2/4), "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
+                "AFD_DG_DISPATCH_MESH_AIVS, AFD_DG_COMBINE_P1_AIVS, endpoints, "
                 f"AFD_DG_DISPATCH_TRANSPORT {DISPATCH_TRANSPORTS}, "
                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
                 "AFD_DG_DISPATCH_ROWS_PER_STEP and AFD_DG_COMBINE_ROWS_PER_STEP "
@@ -229,23 +354,34 @@ class AsyncMegaBuffer:
                 f"(1 for MTE or 1..3 for URMA), got {config}: {agreed}"
             )
         self.source_order = source_order
-        self.dispatch_transport = dispatch
+        self.dispatch_transport = routes.dispatch
+        self.dispatch_mesh_aivs = routes.mesh
+        self.combine_p1_aivs = routes.p1
         self.dispatch_dedup = dedup
         self.combine_transport = transport
         self.attn_ranks_per_dp = width
         self.dp_size = ATTENTION // width
         self.dp_id = self.rank // width if self.rank < ATTENTION else None
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
-        self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
+        self.endpoint = _C._AsyncEndpoint(
+            self.rank, name, clamp, width, routes.mesh or 0
+        )
         self.endpoint.set_dispatch_dedup(dedup)
         self.endpoint.set_comm_rows(
             self.dispatch_rows_per_step, self.combine_rows_per_step
         )
         self.endpoint.set_combine_inflight_groups(self.combine_inflight_groups)
         self.endpoint.interleaved = source_order == "interleaved"
-        if dispatch == "urma" or transport == "urma":
+        if routes.dispatch != "mte" or transport == "urma":
             self.endpoint.init_urma(
-                self._exchange_ports, dispatch == "urma", transport == "urma"
+                self._exchange_ports,
+                routes.dispatch != "mte",
+                transport == "urma",
+                p2_eids,
+            )
+        if routes.p1:
+            self.endpoint.init_p1(
+                lambda port: self._exchange_ports(port, "p1"), p1_eids, routes.p1
             )
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
@@ -259,13 +395,15 @@ class AsyncMegaBuffer:
         torch.npu.synchronize()
         self._barrier("registered")
 
-    def _exchange_ports(self, port: int) -> list[int]:
+    def _exchange_ports(self, port: int, plane: str = "p2") -> list[int]:
         # VA035 has two default process groups, so the port exchange must
         # use the same eight-rank Store as the peer mapping handshake.
         size = self.group.size()
         if self.union_store is not None:
-            self.union_store.set(f"dg/urma/{self.rank}", str(port))
-            return [int(self.union_store.get(f"dg/urma/{i}")) for i in range(size)]
+            self.union_store.set(f"dg/urma/{plane}/{self.rank}", str(port))
+            return [
+                int(self.union_store.get(f"dg/urma/{plane}/{i}")) for i in range(size)
+            ]
         local = torch.tensor([port], dtype=torch.int32, device="npu")
         ports = torch.empty(size, dtype=torch.int32, device="npu")
         dist.all_gather_into_tensor(ports, local, group=self.group)

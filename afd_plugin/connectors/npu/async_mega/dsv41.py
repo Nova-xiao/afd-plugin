@@ -164,6 +164,8 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
                 self.dispatch_rows_per_step = self.buffer.dispatch_rows_per_step
                 self.combine_rows_per_step = self.buffer.combine_rows_per_step
                 self.combine_inflight_groups = self.buffer.combine_inflight_groups
+                self.dispatch_mesh_aivs = self.buffer.dispatch_mesh_aivs
+                self.combine_p1_aivs = self.buffer.combine_p1_aivs
                 self.dispatch_dedup = self.buffer.dispatch_dedup
                 self.dispatch_transport = self.buffer.dispatch_transport
                 self.combine_transport = self.buffer.combine_transport

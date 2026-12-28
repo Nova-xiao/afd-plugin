@@ -83,6 +83,36 @@ Python 直接调用 `AsyncMegaBuffer` 和 `precompile_async` 时，可传 `dispa
 
 对照 `stats/fanout.csv` 的 `dispatch_wait_pct`、`mean_f_ms` 和 `stats/ffn_pipeline.csv` 的 `push_tail_cycles`。测回写时固定 Dispatch，改动 Combine。常规 `cp1`、`cp2`、`cp4` 扫描也使用这两个参数。结果记录 `dispatch_rows_per_step` 和 `combine_rows_per_step`。旧版拆分归档按 2/2 读取，不同配置分别汇总。Native 基线保持原调度。
 
+## 混合 Dispatch 与双平面 Combine
+
+每张 F 有 32 个 AIV1。两个参数分别决定读取和回写走哪条链路，同一个核可以从 Mesh 读取、向 P1 回写。省略两项时沿用原有传输配置，Native 对照不受影响。
+
+| 运行时参数 | 默认值 | 取值和作用 |
+| --- | --- | --- |
+| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | `auto` 沿用 `AFD_DG_DISPATCH_TRANSPORT`。显式指定 0–32 后，前 N 个核走 Mesh MTE，其余走 URMA P2。0 表示全 URMA，32 表示全 Mesh。 |
+| `AFD_DG_COMBINE_P1_AIVS` | `0` | 0 保持原回写路径。1–32 要求 `AFD_DG_COMBINE_TRANSPORT=urma`。N 个核均匀分配到 P1，其余走 P2。8 对应两口和六口的 8/24 分配。 |
+
+显式启用 Mesh 时，通信窗口使用单跳 UB_MEM 映射。显式设置读核数且任一方向使用 URMA，或启用 P1 回写时，从 `/etc/hccl_rootinfo.json`（可用 `AFD_DG_ROOTINFO` 指定）识别 P2 六口端点，启用 P1 时还会核对两口端点。每对 rank 的两端 EID 必须匹配选定平面。拓扑缺失或匹配不唯一会报错。建链配置描述请求的端点，实际端口流量需另采集。
+
+先按[精度步骤](ASYNC.md#验证混合读取和双平面回写)验证，再执行一次 `bash csrc/npu/deep_gemm/build_sweep.sh`。把输出的 `BS_BUILD` 填入下例。改变比例无需重建扩展。首次切换纯 MTE、纯 URMA 或混合读取时会在计时前准备相应的 FFN 内核。
+
+```bash
+(
+    set -e
+    export BS_BUILD=/path/from/build_sweep BS_MODES=fanout
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_FFN_PROFILE=1
+    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_COMBINE_INFLIGHT_GROUPS=1 AFD_DG_DISPATCH_DEDUP=0
+    for pair in auto:0 32:0 32:8 16:0 16:8; do
+        export AFD_DG_DISPATCH_MESH_AIVS="${pair%:*}"
+        export AFD_DG_COMBINE_P1_AIVS="${pair#*:}"
+        bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384 --active-f 1 2 4
+    done
+)
+```
+
+`auto:0` 保留旧基线。`32:0`、`32:8`、`16:0`、`16:8` 对应通信单测的四组对照。先固定读核数看回写收益，再固定回写比例看读取收益。对照各次 `stats/fanout.csv` 和 `stats/ffn_pipeline.csv`，同时检查耗时和 AIC 等待。详细打点只采样 0 号 AIV1，混合模式下它走 Mesh。常规 `cp1`、`cp2`、`cp4` 扫描同样支持这两个参数。不同分配比例的归档应分别汇总。
+
 ## 调整 URMA Combine 在途组数
 
 `AFD_DG_COMBINE_INFLIGHT_GROUPS` 控制每张 F 卡上每个 AIV1 的回写队列。每处理 16 个输出 M 块请求一次完成确认，尾组按实际块数确认。默认 1 时，上一组确认后才能发下一组。设为 2 时，等第一组回执期间可以继续发第二组。输出环形缓冲区共 48 块，最多允许 3 组。每个回执只释放对应组，FFN 返回前等待所有组完成。

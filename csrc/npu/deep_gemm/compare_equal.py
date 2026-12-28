@@ -121,6 +121,8 @@ class Case:
             self.record["dispatch_rows_per_step"] = self.buf.dispatch_rows_per_step
             self.record["combine_rows_per_step"] = self.buf.combine_rows_per_step
             self.record["combine_inflight_groups"] = self.buf.combine_inflight_groups
+            self.record["dispatch_mesh_aivs"] = self.buf.dispatch_mesh_aivs
+            self.record["combine_p1_aivs"] = self.buf.combine_p1_aivs
             self.record["dispatch_dedup"] = self.buf.dispatch_dedup
             self.record["dispatch_transport"] = self.buf.dispatch_transport
             self.record["combine_transport"] = self.buf.combine_transport
@@ -497,6 +499,8 @@ def summary(args: argparse.Namespace) -> None:
         "combine_inflight_groups": reports["split"][0].get(
             "combine_inflight_groups", 1
         ),
+        "dispatch_mesh_aivs": reports["split"][0].get("dispatch_mesh_aivs", None),
+        "combine_p1_aivs": reports["split"][0].get("combine_p1_aivs", 0),
         "dispatch_dedup": reports["split"][0].get("dispatch_dedup", False),
         "dispatch_transport": reports["split"][0].get("dispatch_transport", "mte"),
         "combine_transport": reports["split"][0].get("combine_transport", "mte"),

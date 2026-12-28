@@ -43,10 +43,13 @@ struct Jetty {
     bool has_nop = false;
 
     // Prime stage credits without touching UB; initialize contents separately.
-    __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, uint32_t rank_idx):
+    __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, uint32_t rank_idx, bool active = true):
         state(state), wqe_stages(wqe_stages), rank_idx(rank_idx) {
-        if constexpr (kNumRanks > 1)
-            notify<PIPE_MTE3, PIPE_S, kNumWQEStages>(kWQEDone);
+        // A Mesh reader reuses the whole scratch range for MTE stages.
+        if constexpr (kNumRanks > 1) {
+            if (active)
+                notify<PIPE_MTE3, PIPE_S, kNumWQEStages>(kWQEDone);
+        }
     }
 
     __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, __gm__ void* channels,

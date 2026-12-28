@@ -10,6 +10,17 @@ case "$mode" in
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
 if [[ $mode != native-* ]]; then
+    export AFD_DG_DISPATCH_MESH_AIVS="${AFD_DG_DISPATCH_MESH_AIVS-auto}"
+    export AFD_DG_COMBINE_P1_AIVS="${AFD_DG_COMBINE_P1_AIVS-0}"
+    if [[ ! $AFD_DG_DISPATCH_MESH_AIVS =~ ^(auto|[0-9]|[12][0-9]|3[0-2])$ ||
+          ! $AFD_DG_COMBINE_P1_AIVS =~ ^([0-9]|[12][0-9]|3[0-2])$ ]]; then
+        echo 'Dispatch Mesh and Combine P1 require 0..32 AIVs. Dispatch also accepts auto.' >&2
+        exit 2
+    fi
+    if [[ $AFD_DG_COMBINE_P1_AIVS != 0 && ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma ]]; then
+        echo 'Positive AFD_DG_COMBINE_P1_AIVS requires AFD_DG_COMBINE_TRANSPORT=urma' >&2
+        exit 2
+    fi
     export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE-0}"
     if [[ ! $AFD_DG_FFN_PROFILE =~ ^[012]$ ]]; then
         echo 'AFD_DG_FFN_PROFILE must be 0, 1 or 2' >&2
@@ -44,6 +55,9 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}" \
         -e AFD_DG_LAYER_TIMING="${AFD_DG_LAYER_TIMING:-0}" \
         -e NATIVE_DG_COMBINE_TRANSPORT="${NATIVE_DG_COMBINE_TRANSPORT:-mte}" \
+        -e AFD_DG_DISPATCH_MESH_AIVS="${AFD_DG_DISPATCH_MESH_AIVS:-auto}" \
+        -e AFD_DG_COMBINE_P1_AIVS="${AFD_DG_COMBINE_P1_AIVS:-0}" \
+        -e AFD_DG_ROOTINFO="${AFD_DG_ROOTINFO:-/etc/hccl_rootinfo.json}" \
         -e AFD_DG_DISPATCH_DEDUP="${AFD_DG_DISPATCH_DEDUP:-0}" \
         -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
         -e AFD_DG_DISPATCH_ROWS_PER_STEP="${AFD_DG_DISPATCH_ROWS_PER_STEP:-2}" \

@@ -20,18 +20,31 @@ struct Endpoint {
     bool interleaved = false;
     bool dispatch_dedup = false;
     void* channels = nullptr;
+    void* p1_channels = nullptr;
+    uint32_t mesh_aivs = 0, p1_aivs = 0;
     bool urma_dispatch = false;
     bool urma_combine = false;
 
-    void init_urma(const UrmaChannels::ExchangePorts& exchange_ports, bool dispatch, bool combine) {
+    void init_urma(const UrmaChannels::ExchangePorts& exchange_ports, bool dispatch, bool combine,
+                   const std::vector<std::string>& p2_eids = {}) {
         DJ_HOST_ASSERT(channels == nullptr && layers.empty() && (dispatch || combine));
         // The channel table starts with one mapping per peer. Use independent
         // SQ/CQ pairs for each active direction, with one writer per AIV1.
-        handle.registration->init_urma(kNumAICores * (dispatch + combine), exchange_ports);
+        handle.registration->init_urma(kNumAICores * (dispatch + combine), exchange_ports, p2_eids);
         channels = handle.registration->urma->device_channels;
         DJ_HOST_ASSERT(channels != nullptr);
         urma_dispatch = dispatch;
         urma_combine = combine;
+    }
+
+    void init_p1(const UrmaChannels::ExchangePorts& exchange_ports, const std::vector<std::string>& eids,
+                 uint32_t writers) {
+        DJ_HOST_ASSERT(urma_combine && channels && !p1_channels && layers.empty());
+        DJ_HOST_ASSERT(writers > 0 && writers <= kNumAICores);
+        handle.registration->init_urma(kNumAICores, exchange_ports, eids, true);
+        p1_channels = handle.registration->urma_p1->device_channels;
+        DJ_HOST_ASSERT(p1_channels);
+        p1_aivs = writers;
     }
 
     void set_dispatch_dedup(bool enabled) {
@@ -59,8 +72,10 @@ struct Endpoint {
         merge_limit = limit;
     }
 
-    Endpoint(uint32_t rank, const std::string& name, float clamp, uint32_t width):
-        rank(rank), width(width), handle(rank, kWorld, name, kBytes), clamp(static_cast<float>(c10::BFloat16(clamp))) {
+    Endpoint(uint32_t rank, const std::string& name, float clamp, uint32_t width, uint32_t mesh_readers = 0):
+        rank(rank), width(width), handle(rank, kWorld, name, kBytes, mesh_readers != 0),
+        clamp(static_cast<float>(c10::BFloat16(clamp))), mesh_aivs(mesh_readers) {
+        DJ_HOST_ASSERT(mesh_readers <= kNumAICores);
         DJ_HOST_ASSERT(valid_width(width));
         DJ_HOST_ASSERT(std::isfinite(clamp) && clamp >= 0);
     }

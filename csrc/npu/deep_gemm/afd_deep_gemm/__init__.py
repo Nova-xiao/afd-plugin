@@ -23,6 +23,7 @@ from .mega.async_mega import (
     DISPATCH_TRANSPORTS,
     AsyncMegaBuffer,
     Ticket,
+    aiv_routes,
     comm_rows_per_step,
     profile_enabled,
     profile_level,
@@ -105,6 +106,8 @@ def precompile_async(
     dispatch_rows_per_step: int | None = None,
     combine_rows_per_step: int | None = None,
     combine_inflight_groups: int | None = None,
+    dispatch_mesh_aivs: int | None = None,
+    combine_p1_aivs: int | None = None,
 ) -> dict[str, Path]:
     """Build the 4A4F kernels without creating a process group or loading an ELF."""
     rows = comm_rows_per_step(dispatch_rows_per_step, combine_rows_per_step)
@@ -118,6 +121,7 @@ def precompile_async(
         raise ValueError(
             f"AFD_DG_COMBINE_TRANSPORT must be one of {COMBINE_TRANSPORTS}"
         )
+    routes = aiv_routes(dispatch, transport, dispatch_mesh_aivs, combine_p1_aivs)
     return {
         name: Path(entry)
         for name, entry in _C._precompile_async(
@@ -125,11 +129,12 @@ def precompile_async(
             _ROOT,
             arch,
             attn_ranks_per_dp,
-            dispatch == "urma",
+            routes.dispatch != "mte",
             transport == "urma",
             profile_level(),
             *rows,
             selected_combine_groups(transport, combine_inflight_groups),
             selected_dedup(dispatch_dedup),
+            routes.dispatch == "hybrid",
         ).items()
     }

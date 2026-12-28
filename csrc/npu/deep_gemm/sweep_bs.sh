@@ -69,6 +69,24 @@ case "$AFD_DG_SOURCE_ORDER" in
     contiguous|interleaved) ;;
     *) echo "Expected contiguous or interleaved" >&2; exit 2 ;;
 esac
+export AFD_DG_DISPATCH_MESH_AIVS="${AFD_DG_DISPATCH_MESH_AIVS-auto}"
+export AFD_DG_COMBINE_P1_AIVS="${AFD_DG_COMBINE_P1_AIVS-0}"
+if [[ ! $AFD_DG_DISPATCH_MESH_AIVS =~ ^(auto|[0-9]|[12][0-9]|3[0-2])$ ||
+      ! $AFD_DG_COMBINE_P1_AIVS =~ ^([0-9]|[12][0-9]|3[0-2])$ ]]; then
+    echo 'Dispatch Mesh and Combine P1 require 0..32 AIVs. Dispatch also accepts auto.' >&2
+    exit 2
+fi
+if [[ $AFD_DG_COMBINE_P1_AIVS != 0 && ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma ]]; then
+    echo 'Positive AFD_DG_COMBINE_P1_AIVS requires AFD_DG_COMBINE_TRANSPORT=urma' >&2
+    exit 2
+fi
+if [[ $AFD_DG_DISPATCH_MESH_AIVS != auto || $AFD_DG_COMBINE_P1_AIVS != 0 ]]; then
+    grep -q '^FFN_AIV_ROUTES_OK' "$root/offline.log" || {
+        echo 'Rebuild BS_BUILD with build_sweep.sh for DG AIV routes' >&2
+        exit 1
+    }
+fi
+echo "Dispatch Mesh AIVs=$AFD_DG_DISPATCH_MESH_AIVS Combine P1 AIVs=$AFD_DG_COMBINE_P1_AIVS"
 grep -q '^FFN_DISPATCH_DEDUP_OK' "$root/offline.log" || {
     echo 'Rebuild BS_BUILD with build_sweep.sh for Dispatch dedup support' >&2
     exit 1

@@ -264,6 +264,8 @@ def report(paths, out):
             rank.get("dispatch_rows_per_step", 2),
             rank.get("combine_rows_per_step", 2),
             rank.get("combine_inflight_groups", 1),
+            rank.get("dispatch_mesh_aivs", None),
+            rank.get("combine_p1_aivs", 0),
             rank.get("dispatch_dedup", False),
         )
         for src in sources
@@ -273,7 +275,7 @@ def report(paths, out):
     }
     check(
         len(variants) <= 1,
-        "mixed DG source orders, transports, profiles, rows, windows or dedup",
+        "mixed DG orders, transports, profiles, rows, windows, AIV splits or dedup",
     )
     (
         order,
@@ -283,8 +285,12 @@ def report(paths, out):
         dispatch_rows,
         combine_rows,
         combine_groups,
+        dispatch_mesh_aivs,
+        combine_p1_aivs,
         dedup,
-    ) = next(iter(variants), ("native", "mte", "native", False, 2, 2, 1, False))
+    ) = next(
+        iter(variants), ("native", "mte", "native", False, 2, 2, 1, None, 0, False)
+    )
     ep8 = {
         rank.get("combine_transport", "native")
         for src in sources
@@ -298,6 +304,10 @@ def report(paths, out):
     print(
         "DG source order",
         order,
+        "Dispatch Mesh AIVs",
+        dispatch_mesh_aivs,
+        "Combine P1 AIVs",
+        combine_p1_aivs,
         "Dispatch dedup",
         dedup,
         "Dispatch transport",
@@ -351,6 +361,8 @@ def report(paths, out):
                                     dispatch_rows_per_step=dispatch_rows,
                                     combine_rows_per_step=combine_rows,
                                     combine_inflight_groups=combine_groups,
+                                    dispatch_mesh_aivs=dispatch_mesh_aivs,
+                                    combine_p1_aivs=combine_p1_aivs,
                                     dispatch_dedup=dedup,
                                     dispatch_transport=dispatch,
                                     combine_transport=transport,
@@ -381,6 +393,8 @@ def report(paths, out):
         for record in records:
             split = record["mode"].startswith("cp")
             record["source_order"] = order if split else "native"
+            record["dispatch_mesh_aivs"] = dispatch_mesh_aivs if split else None
+            record["combine_p1_aivs"] = combine_p1_aivs if split else 0
             record["dispatch_dedup"] = dedup if split else False
             record["dispatch_transport"] = dispatch if split else "mte"
             record["combine_transport"] = (
@@ -412,6 +426,8 @@ def report(paths, out):
                         dispatch_rows_per_step=dispatch_rows,
                         combine_rows_per_step=combine_rows,
                         combine_inflight_groups=combine_groups,
+                        dispatch_mesh_aivs=dispatch_mesh_aivs,
+                        combine_p1_aivs=combine_p1_aivs,
                         dispatch_dedup=dedup,
                         dispatch_transport=dispatch,
                         combine_transport=transport,
@@ -445,6 +461,8 @@ def report(paths, out):
                     dispatch_rows_per_step=dispatch_rows,
                     combine_rows_per_step=combine_rows,
                     combine_inflight_groups=combine_groups,
+                    dispatch_mesh_aivs=dispatch_mesh_aivs,
+                    combine_p1_aivs=combine_p1_aivs,
                     dispatch_dedup=dedup,
                     dispatch_transport=dispatch,
                     combine_transport=transport,

@@ -216,6 +216,38 @@ Native 各 rank 仍受每卡 MBT 约束。
 
 在 `summary.json` 核对 `dispatch_transport`、`dispatch_dedup` 和 `input_tps`。诊断时把 `AFD_DG_FFN_PROFILE` 改为 `2`，重跑 `calibrate` 和 `benchmark`。开启去重后，在 `ffn_pipeline.csv` 按归并宽度和来源数对照 `mean_saved_reads`、`dedup_prefill_cycles` 和 `dispatch_wait_pct`。详见[计数口径与单算子验证](../../../csrc/npu/deep_gemm/SWEEP.md#dispatch-输入去重)。
 
+## 混合 Dispatch 与双平面 Combine
+
+每张 F 的 32 个 AIV1 分别选择读、写链路。两项配置独立生效。建议先测 `16:8`，即 16 个核从 Mesh 读取，16 个核从 P2 读取，回写时 8 个核使用 P1，24 个核使用 P2。
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | 沿用 `AFD_DG_DISPATCH_TRANSPORT`。指定 0–32 后按核数覆盖原选择。0 全走 URMA P2，32 全走单跳 Mesh MTE，中间值使用两种方式。 |
+| `AFD_DG_COMBINE_P1_AIVS` | `0` | 0 保留原路径。设为 1–32 前先启用 URMA Combine。指定数量的 AIV1 走两口平面 P1，其余走六口平面 P2。 |
+
+升级后重建一次 VA035 扩展。请确认容器内能读取 `/etc/hccl_rootinfo.json`，也可将 `AFD_DG_ROOTINFO` 设为容器内的实际路径。开启 P1 时会额外创建 32 条回写队列，两个平面通过不同的 TCPStore 键交换监听端口。切换配置后运行 `full` 完成精度检查和校准，再单独运行 `benchmark`。
+
+```bash
+(
+    set -e
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export AFD_MAX_MBT=32768 AFD_MBT=32768 INPUT_LEN=4096
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_MERGE_LIMIT=4
+    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_FFN_PROFILE=0 AFD_DG_LAYER_TIMING=0 AFD_DG_DISPATCH_DEDUP=0
+    export AFD_DG_COMBINE_INFLIGHT_GROUPS=1
+    bash afd_va035_offline.sh build
+    for pair in auto:0 32:0 32:8 16:0 16:8; do
+        export AFD_DG_DISPATCH_MESH_AIVS="${pair%:*}"
+        export AFD_DG_COMBINE_P1_AIVS="${pair#*:}"
+        bash afd_va035_offline.sh full
+        bash afd_va035_offline.sh benchmark
+    done
+)
+```
+
+对照各次 `summary.json` 的 `input_tps`。`auto:0` 是原路径，`32:0` 单独检验显式 Mesh 映射，`32:8` 和 `16:0` 分别检验双平面回写与混合读取，`16:8` 检验组合收益。核对 `dispatch_mesh_aivs`（自动模式记录为 `null`）、`combine_p1_aivs` 和 `dispatch_transport`（混合时为 `hybrid`）。需要诊断时再启用 `AFD_DG_FFN_PROFILE=2`。详细打点采样的 0 号 AIV1 在混合模式下从 Mesh 读取，不能代表 URMA 读核。
+
 ## 调整 URMA Combine 在途组数
 
 `AFD_DG_COMBINE_INFLIGHT_GROUPS` 限制拆分版 FFN 每条 URMA 回写队列同时等待确认的组数。默认 1。设为 2 或 3 时，上一组回执到达前可继续投递后续组。每组仍为 16 个输出块，沿用 48 块输出缓冲区。MTE Combine 只接受 1，Native 基线独立。详见[单算子对照](../../../csrc/npu/deep_gemm/SWEEP.md#调整-urma-combine-在途组数)。
@@ -270,7 +302,7 @@ Native 各 rank 仍受每卡 MBT 约束。
 
 ## URMA Dispatch 与 Combine 对照
 
-`AFD_DG_DISPATCH_TRANSPORT` 控制 F 从 A 拉取 FP8 输入和 scale，`AFD_DG_COMBINE_TRANSPORT` 控制 F 向 A 回写 BF16 结果。两者默认 `mte`，可独立切换为 `urma`。双向 URMA 时每个端点使用 64 条队列，单方向使用 32 条。需要八卡具备 UBC_CTP 链路及可用的 HCOMM 队列。八卡通过已有的 TCPStore 在启动时交换端口，运行中不增加主机集合通信。Native 对照由独立的 `NATIVE_DG_COMBINE_TRANSPORT` 控制。
+保持 `AFD_DG_DISPATCH_MESH_AIVS=auto` 和 `AFD_DG_COMBINE_P1_AIVS=0` 时，`AFD_DG_DISPATCH_TRANSPORT` 控制 F 从 A 拉取 FP8 输入和 scale，`AFD_DG_COMBINE_TRANSPORT` 控制 F 向 A 回写 BF16 结果。两者默认 `mte`，可独立切换为 `urma`。双向 URMA 时每个端点使用 64 条队列，单方向使用 32 条。需要八卡具备 UBC_CTP 链路及可用的 HCOMM 队列。八卡通过已有的 TCPStore 在启动时交换端口，运行中不增加主机集合通信。Native 对照由独立的 `NATIVE_DG_COMBINE_TRANSPORT` 控制。
 
 升级后通过 `build` 重建一次主机扩展。首次切换模式时预检会编译对应的 FFN 设备内核。内核签名和队列占用随传输方式改变，切换后先执行 `full` 或 `calibrate`，再运行独立的 `benchmark`。
 

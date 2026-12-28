@@ -210,6 +210,13 @@ def preflight(native):
             transport in spec.COMBINE_TRANSPORTS,
             f"AFD_DG_COMBINE_TRANSPORT must be one of {spec.COMBINE_TRANSPORTS}",
         )
+        check(
+            hasattr(dg._C._AsyncEndpoint, "init_p1"),
+            "Rebuild for AIV routing with bash afd_va035_offline.sh build",
+        )
+        routes = spec.aiv_routes(dispatch, transport)
+        spec.switched_eids(routes)
+        dispatch = routes.dispatch
         combine_groups = spec.selected_combine_groups(transport)
         order = os.environ["AFD_DG_SOURCE_ORDER"]
         check(
@@ -240,6 +247,10 @@ def preflight(native):
             combine_rows,
             "combine_inflight_groups",
             combine_groups,
+            "dispatch_mesh_aivs",
+            routes.mesh,
+            "combine_p1_aivs",
+            routes.p1,
             "dispatch_dedup",
             dedup,
             "dispatch_transport",
@@ -338,6 +349,8 @@ def preflight(native):
             dispatch_rows_per_step=dispatch_rows,
             combine_rows_per_step=combine_rows,
             combine_inflight_groups=combine_groups,
+            dispatch_mesh_aivs=routes.mesh,
+            combine_p1_aivs=routes.p1,
             dispatch_dedup=dedup,
             dispatch_transport=dispatch,
             combine_transport=transport,
@@ -572,6 +585,8 @@ def record_benchmark(results, native, reports):
                     dispatch_rows_per_step=data.get("dispatch_rows_per_step"),
                     combine_rows_per_step=data.get("combine_rows_per_step"),
                     combine_inflight_groups=data.get("combine_inflight_groups"),
+                    dispatch_mesh_aivs=data.get("dispatch_mesh_aivs"),
+                    combine_p1_aivs=data.get("combine_p1_aivs", 0),
                     dispatch_dedup=data.get("dispatch_dedup", False),
                     dispatch_transport=data.get("dispatch_transport", "mte"),
                     transport=data["combine_transport"],
@@ -633,6 +648,8 @@ def summary(mode, native, signature):
             "dispatch_rows_per_step",
             "combine_rows_per_step",
             "combine_inflight_groups",
+            "dispatch_mesh_aivs",
+            "combine_p1_aivs",
             "dispatch_dedup",
         ):
             results[key] = results["dg_build"][key]
@@ -701,6 +718,8 @@ def summary(mode, native, signature):
                     dispatch_rows_per_step=results["dispatch_rows_per_step"],
                     combine_rows_per_step=results["combine_rows_per_step"],
                     combine_inflight_groups=results["combine_inflight_groups"],
+                    dispatch_mesh_aivs=results["dispatch_mesh_aivs"],
+                    combine_p1_aivs=results["combine_p1_aivs"],
                     dispatch_dedup=results["dispatch_dedup"],
                     dispatch_transport=results["dispatch_transport"],
                     combine_transport=results["combine_transport"],

@@ -202,6 +202,8 @@ def report(path, out, prior):
             r.get("dispatch_rows_per_step", 2),
             r.get("combine_rows_per_step", 2),
             r.get("combine_inflight_groups", 1),
+            r.get("dispatch_mesh_aivs", None),
+            r.get("combine_p1_aivs", 0),
             r.get("dispatch_dedup", False),
             r.get("dispatch_transport", "mte"),
             r.get("combine_transport", "mte"),
@@ -211,13 +213,15 @@ def report(path, out, prior):
     }
     check(
         len(variants) == 1,
-        "mixed DG source orders, rows, windows, dedup or transports",
+        "mixed DG source orders, rows, windows, AIV splits, dedup or transports",
     )
     (
         source_order,
         dispatch_rows,
         combine_rows,
         combine_groups,
+        dispatch_mesh_aivs,
+        combine_p1_aivs,
         dedup,
         dispatch_transport,
         combine_transport,
@@ -262,6 +266,8 @@ def report(path, out, prior):
             item["dg_dispatch_rows_per_step"] = dispatch_rows
             item["dg_combine_rows_per_step"] = combine_rows
             item["dg_combine_inflight_groups"] = combine_groups
+            item["dg_dispatch_mesh_aivs"] = dispatch_mesh_aivs
+            item["dg_combine_p1_aivs"] = combine_p1_aivs
             item["dg_dispatch_dedup"] = dedup
             item["dg_dispatch_transport"] = dispatch_transport
             item["dg_combine_transport"] = combine_transport

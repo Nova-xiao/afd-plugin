@@ -417,6 +417,8 @@ def run(args):
             combine_inflight_groups=None
             if native
             else bench.case.buf.combine_inflight_groups,
+            dispatch_mesh_aivs=None if native else bench.case.buf.dispatch_mesh_aivs,
+            combine_p1_aivs=0 if native else bench.case.buf.combine_p1_aivs,
             dispatch_dedup=False if native else bench.case.buf.dispatch_dedup,
             dispatch_transport="mte" if native else bench.case.buf.dispatch_transport,
             combine_transport=("urma" if urma else "mte")

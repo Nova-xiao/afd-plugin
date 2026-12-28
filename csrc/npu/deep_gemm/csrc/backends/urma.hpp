@@ -36,7 +36,7 @@ struct UrmaChannels {
     UrmaChannels() = default;
     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
                  uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
-                 const ExchangePorts& exchange_ports): UrmaChannels() {
+                 const ExchangePorts& exchange_ports, const std::vector<CommLink>& selected = {}): UrmaChannels() {
         if (num_ranks == 1)
             return;
         uint32_t* layers = nullptr;
@@ -48,6 +48,10 @@ struct UrmaChannels {
         for (uint32_t peer_idx = 0; peer_idx < num_ranks; ++ peer_idx) {
             if (peer_idx == rank_idx)
                 continue;
+            if (!selected.empty()) {
+                peers.push_back(selected.at(peer_idx));
+                continue;
+            }
             CommLink* links = nullptr;
             uint32_t num_links = 0;
             DG_HCOMM_CHECK(HcclRankGraphGetLinks(comm, layer, rank_idx, peer_idx, &links, &num_links));

@@ -9,8 +9,10 @@ namespace deep_gemm::mega_moe::split {
 static void register_apis(py::module_& m) {
     py::class_<Endpoint>(m, "_AsyncEndpoint", py::module_local())
         .def(py::init<uint32_t, const std::string&, float, uint32_t>())
+        .def(py::init<uint32_t, const std::string&, float, uint32_t, uint32_t>())
+        .def("init_p1", &Endpoint::init_p1)
         .def("init_urma", &Endpoint::init_urma, py::arg("exchange_ports"),
-             py::arg("dispatch") = false, py::arg("combine") = true)
+             py::arg("dispatch") = false, py::arg("combine") = true, py::arg("p2_eids") = std::vector<std::string>{})
         .def_readonly("urma_dispatch", &Endpoint::urma_dispatch)
         .def("inputs", &Endpoint::inputs)
         .def("bind", &Endpoint::bind)
@@ -33,14 +35,14 @@ static void register_apis(py::module_& m) {
     m.def("_async_ticket", &ticket);
     m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width,
                                    bool dispatch, bool combine, uint32_t profile, uint32_t dispatch_rows,
-                                   uint32_t combine_rows, uint32_t combine_groups, bool dedup) {
+                                   uint32_t combine_rows, uint32_t combine_groups, bool dedup, bool mixed) {
         DJ_HOST_ASSERT(arch > 0 && valid_width(width));
         auto compiler = make_jit(version, root, arch);
         py::dict entries;
         for (const auto& [name, code] : {
                 std::pair{"async_attn_send", async_attn_send_source(width, dedup)},
                 std::pair{"async_mega_ffn", async_mega_ffn_source(width, dispatch, combine, profile, dispatch_rows,
-                                                                   combine_rows, combine_groups, dedup)},
+                                                                   combine_rows, combine_groups, dedup, mixed)},
                 std::pair{"async_attn_recv", async_attn_recv_source(width)}}) {
             try {
                 entries[name] = compiler->compile_without_load(name, code).string();

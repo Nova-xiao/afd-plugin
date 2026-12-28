@@ -84,9 +84,20 @@ static std::shared_ptr<UrmaChannels> secondary_plane(
         DJ_HOST_ASSERT(secondary != nullptr, "Missing second switched CTP to rank {}", peer);
         return *secondary;
     };
+    uint32_t *layers = nullptr, count = 0;
+    DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &count));
+    DJ_HOST_ASSERT(count > 1);
+    std::vector<CommLink> selected(kWorld);
+    for (uint32_t peer = 0; peer < kWorld; ++peer) {
+        if (peer == ep.rank) continue;
+        CommLink* links = nullptr;
+        uint32_t n = 0;
+        DG_HCCL_CHECK(HcclRankGraphGetLinks(comm, layers[1], ep.rank, peer, &links, &n));
+        selected[peer] = pick(peer, links, n);
+    }
     return std::make_shared<UrmaChannels>(
         comm, ep.handle.registration->buffer, kBytes, ep.rank, kWorld, kNumAICores,
-        "dg_comm_combine_p1", exchange, pick);
+        "dg_comm_combine_p1", exchange, selected);
 }
 #endif
 
@@ -99,6 +110,7 @@ static std::string source(const std::string& direction, bool urma, bool hybrid) 
 #define AFD_DG_DISPATCH_DEDUP 0
 #define AFD_DG_URMA_DISPATCH {}
 #define AFD_DG_URMA_COMBINE {}
+#define AFD_DG_MIXED_DISPATCH 0
 #define DG_COMM_MIXED {}
 #define AFD_DG_FFN_PROFILE 0
 #define AFD_DG_DISPATCH_ROWS_PER_STEP 2
@@ -138,7 +150,7 @@ __global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* c
         else
             urma_rows<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, writes, nullptr);
 #else
-        aiv1_epilogue_comm<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, writes, nullptr);
+        aiv1_epilogue_comm<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, writes, nullptr);
 #endif
     }}
 }}
