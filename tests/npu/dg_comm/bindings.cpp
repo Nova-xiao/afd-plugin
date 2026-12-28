@@ -7,6 +7,8 @@
 #include <deep_jit/python_api.hpp>
 #if __has_include("hybrid_routes.hpp")
 #include "hybrid_routes.hpp"
+#elif __has_include("matched_routes.hpp")
+#include "matched_routes.hpp"
 #endif
 #include "apis/runtime.hpp"
 #include "apis/mega_moe.hpp"
@@ -18,6 +20,38 @@ aclrtStream deep_gemm::get_current_npu_stream() {
 
 namespace deep_gemm {
 using namespace mega_moe::split;
+
+#if __has_include("matched_routes.hpp")
+// One switched endpoint reaches every peer. Direct A0-F links each
+// require a different local EID on A0, so create separate two-rank banks.
+static std::shared_ptr<UrmaChannels> path_channels(
+        Endpoint& ep, const std::string& group, uint32_t layer, uint32_t f_rank,
+        const std::vector<uint32_t>& orders, const UrmaChannels::ExchangePorts& exchange) {
+    HcclComm comm{};
+    DG_HCCL_CHECK(HcclCommGetHandleWithName(group.c_str(), &comm));
+    const bool direct = layer == 0;
+    DJ_HOST_ASSERT(ep.width == 1 && !ep.channels && orders.size() == kWorld);
+    DJ_HOST_ASSERT(!direct || (f_rank >= kAttention && f_rank < kWorld &&
+                              (ep.rank == 0 || ep.rank == f_rank)));
+    const auto size = direct ? 2u : kWorld;
+    const auto local = direct && ep.rank != 0 ? 1u : ep.rank;
+    std::vector<CommLink> links(size);
+    for (uint32_t i = 0; i < size; ++i) {
+        if (i == local) continue;
+        const auto peer = direct && i == 1 ? f_rank : i;
+        links[i] = matched::Candidates(comm, ep.rank, peer, layer).get(
+            orders.at(peer), COMM_PROTOCOL_UBC_CTP, layer);
+    }
+    auto bank = std::make_shared<UrmaChannels>(
+        comm, ep.handle.registration->buffer, kBytes, local, size, kNumAICores,
+        "dg_path_" + std::to_string(f_rank), exchange, links);
+    // Only F launches kernels. For direct pairs every queue targets A0,
+    // which is slot zero in both the pair and the original world table.
+    if (ep.rank >= kAttention)
+        ep.channels = bank->device_channels;
+    return bank;
+}
+#endif
 
 #if __has_include("hybrid_routes.hpp")
 // The default table was registered by AsyncMegaBuffer on the first CTP.
@@ -170,6 +204,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::class_<UrmaChannels, std::shared_ptr<UrmaChannels>>(m, "_CommPlane", pybind11::module_local());
 #if __has_include("hybrid_routes.hpp")
     m.def("_comm_secondary", &secondary_plane);
+#elif __has_include("matched_routes.hpp")
+    m.def("_comm_candidates", &matched::candidates);
+    m.def("_comm_path_channels", &path_channels);
 #endif
     m.def("_comm_prepare", &prepare);
     m.def("_comm_compile", [](const std::string& version, const std::string& root,

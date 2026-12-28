@@ -83,6 +83,33 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
   split. For `duplex`, elapsed time includes both directions. Inspect
   `issues.txt` and the reservation report before using the comparison.
 
+### MTE path modes and URMA on matching endpoints
+
+Use this command after the guard's `--` to compare Dispatch reads and
+Combine writes separately. Start with the six-port switch plane. The host
+build needs CANN headers exposing `HcclChannelDesc.ubMemAttr.pathMode`.
+
+```bash
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --paths p2 \
+  --active-f 1 4 --rounds 3 --profile both --output build/comm-paths
+```
+
+- On each switch plane the test requests default, single-path and
+  multipath MTE mappings, then runs URMA on the same endpoint pairs.
+  Each mapping gets a fresh worker group. Use `--paths p2 p1 mesh` to
+  include the two-port plane and a direct single-port control. Use
+  `--active-f 1 2 3 4` for the full fanout sweep.
+- The test matches both EIDs against `/etc/hccl_rootinfo.json` (override
+  with `--rootinfo`). Each run records the selected links in `routes.csv`.
+  Mesh uses a separate URMA channel bank for each active A0–F pair.
+- In `report.zip`, compare the `plain` rows of `paths.csv` for payload
+  rates and `multi_vs_default_bw_pct`. Use the corresponding `profile`
+  rows to check the actual ports. `same_active_ports` requires matching
+  port IDs on A0 and every active F for multipath MTE and URMA (single
+  path on Mesh), with the expected counts. Missing samples yield
+  `unverified`. Inspect `ports.csv` for the rates on each port and
+  `issues.txt` for failed runs or limited overlap.
+
 ### Endpoint audit
 
 Use the same guard with the following command after `--` to audit the

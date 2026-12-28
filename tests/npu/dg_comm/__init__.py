@@ -12,6 +12,38 @@ HERE = Path(__file__).resolve().parent
 DG = HERE.parents[2] / "csrc/npu/deep_gemm"
 
 
+def replace_once(text: str, old: str, new: str) -> str:
+    if text.count(old) != 1:
+        raise RuntimeError(f"Review DG test instrumentation at {old!r}")
+    return text.replace(old, new)
+
+
+def prepare_paths(target: Path) -> None:
+    """Inject explicitly selected links in the private host build only."""
+    host = target / "csrc"
+    shutil.copy2(HERE / "matched_routes.hpp", host)
+    backend = host / "backends/urma.hpp"
+    # Direct links use pair-local ranks. Resolve their real rank graph links
+    # before creating the pair, then reuse DG's queue and memory setup.
+    code = replace_once(
+        backend.read_text(),
+        "const ExchangePorts& exchange_ports):",
+        "const ExchangePorts& exchange_ports, "
+        "const std::vector<CommLink>& selected = {}):",
+    )
+    backend.write_text(
+        replace_once(
+            code,
+            "CommLink* links = nullptr;",
+            """if (!selected.empty()) {
+                peers.push_back(selected.at(peer_idx));
+                continue;
+            }
+            CommLink* links = nullptr;""",
+        )
+    )
+
+
 def prepare_hybrid(target: Path) -> None:
     """Instantiate both DG transport specializations inside the test JIT."""
     include = target / "afd_deep_gemm/include/deep_gemm"
@@ -32,11 +64,6 @@ def prepare_hybrid(target: Path) -> None:
 
     # Keep the reader on the original channel table. A write needs its own
     # table for BOTH the local SQ/CQ and the remote EID and memory token.
-    def replace_once(text: str, old: str, new: str) -> str:
-        if text.count(old) != 1:
-            raise RuntimeError(f"Review DG hybrid instrumentation at {old!r}")
-        return text.replace(old, new)
-
     stages = replace_once(
         stages, "__gm__ void* channels,", "__gm__ void* channels, __gm__ void* writes,"
     )
@@ -68,7 +95,12 @@ def prepare_hybrid(target: Path) -> None:
 
 
 def build(
-    root: Path, engines: list[str], directions: list[str], *, topology: bool = False
+    root: Path,
+    engines: list[str],
+    directions: list[str],
+    *,
+    topology: bool = False,
+    matched_paths: bool = False,
 ) -> Path:
     home = os.environ.get("ASCEND_HOME_PATH")
     if not home:
@@ -84,7 +116,9 @@ def build(
         )
     source = "topology.cpp" if topology else "bindings.cpp"
     shutil.copy2(HERE / source, target / "csrc/python_api.cpp")
-    if "hybrid" in engines:
+    if matched_paths:
+        prepare_paths(target)
+    elif "hybrid" in engines:
         prepare_hybrid(target)
     if topology:
         # The host probe exports only graph and bind, without DG device kernels.

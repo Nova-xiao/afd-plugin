@@ -160,7 +160,7 @@ python3 -m tests.npu.mega_comm_topology --urma both \
 | `queues.csv` | URMA 队列、AIV1 所属核组、方向、本地端点、建链对端及握手用的 socket 端口 |
 | `a0_traffic.csv` | 指定 `--ports-csv` 后汇总每个测试用例的 A0 逐端口速率和最忙端口占比 |
 
-DG 对每个 peer 取 `layers[1]` 上第一条 UBC_CTP 链路，要求它们指向相同的本地端点，再用该端点创建所有 URMA 队列。`--urma combine`（默认）或 `dispatch` 均创建 32 条。`both` 下 Combine 用 0–31，Dispatch 用 32–63。每个 AIV1 按核组编号取队列，按实际 peer 从表的前 7 项取目标信息。`bootstrap_peer` 仅描述建链对端，队列可向其他目标投递。
+常规 DG 路径对每个 peer 取 `layers[1]` 上第一条 UBC_CTP 链路，要求它们指向相同的本地端点，再用该端点创建所有 URMA 队列。`--urma combine`（默认）或 `dispatch` 均创建 32 条。`both` 下 Combine 用 0–31，Dispatch 用 32–63。每个 AIV1 按核组编号取队列，按实际 peer 从表的前 7 项取目标信息。`bootstrap_peer` 仅描述建链对端，队列可向其他目标投递。
 
 同一个 EID 可以覆盖多个物理端口。即使看到两组端口，仍需核对同一对卡、同一层的可用链路及两端端口组。当前 DG 没有按 24 和 8 分配两组队列。端口实际负载看带宽实验的 `ports.csv`。msprof 的数字端口 ID 与拓扑端口名需按机器映射核对，脚本分别保留两套编号。最忙端口占比只对已采样的端口计算，判断饱和还需知道对应端口的单向容量。
 
@@ -222,6 +222,31 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
 - **独立控制读取。** `--mesh-aivs 32 16` 分别测试全 Mesh 读取和一半 Mesh、一半交换网络读取。URMA 读取固定走平面 2。每个核仍处理每块中相同的 8 行，每张 F 回写 240 MiB。只测回写时用 `--directions combine` 并去掉 `--mesh-aivs`。将并发数改为 `--active-f 1 2 3 4` 可覆盖四种并发数。
 - **建链。** 保持设备顺序 0–7。单测用 `/etc/hccl_rootinfo.json`（可用 `--rootinfo` 指定）核对每对 rank 的两条 CTP 链路，两端 EID 须依次匹配平面 2、平面 1，否则报错。两个端点分别注册同一块 DG 通信内存。平面 2 保留原来的读写队列，平面 1 增加 32 条写队列。每个核从所选平面的表中取得队列和远端访问信息。所有比例复用同一批连接，建链时间不计入通信耗时。
 - **判断收益。** 先看 `report.zip` 中 `combine_planes.csv` 的 `combine` 行，再看 `duplex` 行。同一批 F、同一读取比例下，以六口基线为参照。`time_saved_pct` 为耗时降幅，`bandwidth_gain_pct` 为有效回写带宽增幅，正值表示改善。并发组用两方向均完成的时间计速。用 `hybrid.csv` 对照各自的独立耗时，检查 `issues.txt` 和逐轮波动。要验证物理端口流量，在新目录用 `--profile only` 采集 A0 的 RX。
+
+### 同一对端点下的 MTE 多路径与 URMA 对照
+
+**先测六口平面，比较 MTE 强制多路径相对默认模式的带宽增幅，再与 URMA 对照。** Dispatch 和 Combine 分开计时。每张 F 仍由 32 个 AIV1 搬运 24,576 行，Dispatch 拉取 123.75 MiB，Combine 回写 240 MiB。只在单测构建中切换建链方式，保留 DG 的行地址、搬运粒度和并发方式。
+
+在八卡独占窗口内，将以下命令放在设备保护脚本的 `--` 后。保持物理卡顺序 0–7，使用新输出目录。CANN 头文件需要提供 `HcclChannelDesc.ubMemAttr.pathMode`。
+
+```bash
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --paths p2 \
+  --active-f 1 4 --rounds 3 --profile both --output build/comm-paths
+```
+
+| `--paths` | 目标端点 | MTE 的 UB_MEM 映射 | URMA 的 UBC_CTP 建链 |
+| --- | --- | --- | --- |
+| `p2` | 交换网络平面 2，六口 | 默认 0、强制单路径 1、强制多路径 2 | 八卡建链，每卡 32 条队列 |
+| `p1` | 交换网络平面 1，两口 | 默认 0、强制单路径 1、强制多路径 2 | 八卡建链，每卡 32 条队列 |
+| `mesh` | 每对 A0–F 单口直连 | 强制单路径 1 | 每对 A0–F 独立建 32 条队列 |
+
+用 `--paths p2 p1 mesh --active-f 1 2 3 4` 跑全量。只测读取可加 `--directions dispatch`，只测 MTE 可加 `--engines mte`。加 `--plan-only` 可离线预览组合。每种配置重启一组进程，在映射通信内存前指定端点和路径模式。脚本按网络层、跳数及两端 EID 匹配 HCCL 候选链路与 `/etc/hccl_rootinfo.json`（可用 `--rootinfo` 覆盖），检查双向一致性。每组的 `routes.csv` 记录候选序号、端点摘要和配置端口。
+
+在 `report.zip` 中先检查 `issues.txt`，再按相同平面、方向和 F 卡组合读取 `paths.csv`。
+
+1. **比较带宽。** `plain` 行横排四种配置。每轮取最慢 F 的设备耗时，跨轮取均值，用全部 F 的有效字节数除以该耗时。`multi_vs_default_bw_pct` 是强制多路径相对默认的带宽增幅，正值表示提升。结合 `rounds.csv` 检查波动和多卡重叠率。
+2. **验证分流。** 在 `profile` 行查看各模式的 `*_a0_ports`。Dispatch 看 A0 发、各 F 收，Combine 看 A0 收、各 F 发。`ports.csv` 给出逐端口带宽。每卡该方向占比至少 1% 的端口计为活跃。默认与强制多路径若已使用同一批端口，可进一步比较各口的流量分布。
+3. **核对两种引擎。** `port_check` 对照强制多路径 MTE 与 URMA（Mesh 用单路径）。`same_active_ports` 表示 A0 及每张 F 各自的活跃端口集合一致，数量也符合上表。Mesh 下 A0 期望每张 F 对应一个端口。`different_ports` 表示集合不同，`unexpected_count` 表示数量不符。`unverified` 表示缺少有效采样或仅做了计时，`missing_run` 表示缺少对照组。仅靠建链配置无法确认实际分流。
 
 ### HCCL 连续数据对照
 

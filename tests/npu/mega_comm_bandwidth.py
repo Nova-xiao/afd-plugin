@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from tests.npu import dg_comm
+from tests.npu.dg_comm import paths
 from tests.npu.mega_comm_profile import Profile
 from tests.npu.mega_comm_topology import inventory
 
@@ -161,7 +162,8 @@ def execute(binary: Path, folder: Path, mode: str, profile: bool) -> None:
             "torch.distributed.run",
             "--standalone",
             "--nproc-per-node=8",
-            str(dg_comm.HERE / "worker.py"),
+            "--module",
+            "tests.npu.dg_comm.worker",
             str(binary),
             str(folder),
         ]
@@ -280,6 +282,9 @@ def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row
             bytes_per_peer=case.size,
             repeats=repeats,
         )
+        if "path" in spec:
+            ident["path"] = spec["path"]
+            ident["ipc_mode"] = spec["ipc_mode"] if spec["ipc_mode"] is not None else ""
         times = []
         overlaps = []
         spans_us = []
@@ -487,6 +492,8 @@ def report(root: Path, peak: float) -> bool:
     planes = compare_planes(results)
     if planes:
         write_csv(root / "combine_planes.csv", planes)
+    if any(r.get("path") for r in results):
+        write_csv(root / "paths.csv", paths.compare(root, results, ports, issues))
     (root / "issues.txt").write_text("".join(msg + "\n" for msg in issues))
     with zipfile.ZipFile(root / "report.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for pattern in (
@@ -496,6 +503,7 @@ def report(root: Path, peak: float) -> bool:
             "*/meta.json",
             "*/plan.txt",
             "*/events.csv",
+            "*/routes.csv",
             "*/run.log",
         ):
             for path in root.glob(pattern):
@@ -520,6 +528,12 @@ def main() -> int:
     )
     parser.add_argument(
         "--engines", nargs="+", choices=sorted(MODES.keys() | DG_MODES.keys())
+    )
+    parser.add_argument(
+        "--paths",
+        nargs="+",
+        choices=list(paths.PORT_COUNTS),
+        help="Match DG MTE and URMA endpoints. Compare IPC modes on switched paths.",
     )
     parser.add_argument(
         "--ccu-layer-index",
@@ -549,7 +563,7 @@ def main() -> int:
         "--rootinfo",
         type=Path,
         default=Path("/etc/hccl_rootinfo.json"),
-        help="Local endpoint inventory for --combine-p1-aivs",
+        help="Local endpoint inventory for --combine-p1-aivs or --paths",
     )
     parser.add_argument(
         "--all-subsets", action="store_true", help="Sweep all subsets of F4..F7"
@@ -577,6 +591,10 @@ def main() -> int:
         return int(not report(args.report.resolve(), args.peak_gb_s))
     dg = args.suite == "dg"
     modes = DG_MODES if dg else MODES
+    if args.paths:
+        args.engines = args.engines or ["mte", "urma"]
+        if not dg or not set(args.engines) <= {"mte", "urma"}:
+            parser.error("--paths requires --suite dg with mte and/or urma")
     args.engines = args.engines or [e for e in modes if e != "hybrid"]
     if not set(args.engines).issubset(modes):
         parser.error(f"--suite {args.suite} accepts --engines {' '.join(modes)}")
@@ -606,6 +624,7 @@ def main() -> int:
         parser.error("iterations must be in 1..4096")
     for values in (
         args.engines,
+        args.paths or [],
         args.active_f,
         args.directions,
         args.mesh_aivs or [],
@@ -619,19 +638,23 @@ def main() -> int:
     if args.combine_p1_aivs:
         args.combine_p1_aivs = sorted(set(args.combine_p1_aivs) | {0})
     cases = plan(args)
+    matrix = paths.matrix(args.engines, args.paths)
     if args.plan_only:
-        print(
-            json.dumps(
-                dict(
-                    suite=args.suite,
-                    engines=args.engines,
-                    cases=[asdict(c) for c in cases],
-                ),
-                indent=2,
-            )
+        preview = dict(
+            suite=args.suite,
+            engines=args.engines,
+            cases=[asdict(c) for c in cases],
         )
+        if args.paths:
+            preview["runs"] = [dict(engine=e, path=p, ipc_mode=m) for e, p, m in matrix]
+        print(json.dumps(preview, indent=2))
         return 0
     planes = combine_planes(args.rootinfo) if args.combine_p1_aivs else None
+    cards = (
+        inventory(json.loads(args.rootinfo.read_bytes()), {}, Counter())[0]
+        if args.paths
+        else []
+    )
     if args.output:
         root = args.output.resolve()
         root.mkdir(parents=True, exist_ok=False)
@@ -639,11 +662,20 @@ def main() -> int:
         Path("build").mkdir(exist_ok=True)
         root = Path(tempfile.mkdtemp(prefix="comm.", dir="build")).resolve()
     print(f"RUN_DIR={root}", flush=True)
-    binary = dg_comm.build(root, args.engines, args.directions) if dg else build(root)
+    binary = (
+        dg_comm.build(
+            root, args.engines, args.directions, matched_paths=bool(args.paths)
+        )
+        if dg
+        else build(root)
+    )
     runs = {"both": [False, True], "only": [True], "off": [False]}[args.profile]
     for profiled in runs:
-        for engine in args.engines:
-            folder = root / f"{engine}-{'profile' if profiled else 'plain'}"
+        for engine, path, ipc_mode in matrix:
+            label = f"{engine}-{path}" if path else engine
+            if ipc_mode is not None:
+                label += f"-ipc{ipc_mode}"
+            folder = root / f"{label}-{'profile' if profiled else 'plain'}"
             folder.mkdir()
             repeats = [c.repeat_count(args.iterations or 0, profiled) for c in cases]
             lines = [
@@ -669,6 +701,12 @@ def main() -> int:
             )
             if planes:
                 meta["combine_planes"] = planes
+            if path:
+                meta.update(
+                    path=path,
+                    ipc_mode=ipc_mode,
+                    endpoints=paths.endpoint_inventory(cards, path),
+                )
             (folder / "meta.json").write_text(json.dumps(meta, indent=2))
             print(f"Starting {folder.name}", flush=True)
             if profiled and not shutil.which("msprof"):

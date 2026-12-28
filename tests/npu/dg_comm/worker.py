@@ -18,6 +18,8 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from tests.npu.dg_comm import paths
+
 TOKENS, TOPK, EXPERTS = 16384, 6, 384
 BLOCK, LOCAL = 256, 96
 ROWS = BLOCK * LOCAL
@@ -189,6 +191,36 @@ def run(build: Path, folder: Path, rank: int) -> None:
     dg = importlib.import_module("afd_deep_gemm")
     if Path(dg._C.__file__).resolve().parent != build / "afd_deep_gemm":
         raise RuntimeError("Wrong DG extension")
+    store = dist.PrefixStore("dg-comm", dist.distributed_c10d._get_default_store())
+    matched = "path" in spec
+    if matched:
+        backend = dist.group.WORLD._get_backend(torch.device("npu"))
+        group = backend.get_hccl_comm_name(rank)
+        layer = 0 if spec["path"] == "mesh" else 1
+        links = paths.select_links(
+            spec, rank, dg._C._comm_candidates(group, rank, layer)
+        )
+        store.set(f"links/{rank}", json.dumps(links))
+        all_links = [
+            row for i in range(WORLD) for row in json.loads(store.get(f"links/{i}"))
+        ]
+        paths.check_pairs(all_links)
+        if not rank:
+            with (folder / "routes.csv").open("w", newline="") as out:
+                route_writer = csv.DictWriter(out, fieldnames=list(all_links[0]))
+                route_writer.writeheader()
+                route_writer.writerows(all_links)
+        orders = [0] * WORLD
+        for link in links:
+            orders[link["peer"]] = link["order"]
+        # Each torchrun worker creates exactly one IPC mapping. Set the
+        # policy before AsyncMegaBuffer registers or maps any peer memory.
+        os.environ.pop("DG_TEST_IPC_MODE", None)
+        if mode == "MTE":
+            os.environ["DG_TEST_IPC_MODE"] = str(spec["ipc_mode"])
+            os.environ["DG_TEST_IPC_LAYER"] = str(layer)
+            for peer, order in enumerate(orders):
+                os.environ[f"DG_TEST_IPC_ORDER_{peer}"] = str(order)
     # Duplex uses the original dual-URMA layout: queues 0..31 for writes,
     # 32..63 for reads. A single-direction case only needs the first bank.
     hybrid = mode == "HYBRID"
@@ -196,7 +228,9 @@ def run(build: Path, folder: Path, rank: int) -> None:
         dist.group.WORLD,
         dispatch_transport="urma" if hybrid else "mte",
         dispatch_dedup=False,
-        combine_transport="urma" if mode == "URMA" or hybrid else "mte",
+        combine_transport="urma"
+        if (mode == "URMA" and not matched) or hybrid
+        else "mte",
         source_order="contiguous",
         dispatch_rows_per_step=2,
         combine_rows_per_step=2,
@@ -210,7 +244,6 @@ def run(build: Path, folder: Path, rank: int) -> None:
         if mode == "CCU_ROWS"
         else None
     )
-    store = dist.PrefixStore("dg-comm", dist.distributed_c10d._get_default_store())
     events = []
 
     def fence(key: str) -> None:
@@ -218,6 +251,27 @@ def run(build: Path, folder: Path, rank: int) -> None:
             store.set(key + "/done", "1")
         else:
             store.wait([key + "/done"], timedelta(seconds=300))
+
+    banks = []
+    if matched and mode == "URMA":
+        active = sorted({r for case in spec["cases"] for r in case["peers"]})
+        for f in active if layer == 0 else [0]:
+            members = (0, f) if layer == 0 else tuple(range(WORLD))
+            if rank not in members:
+                continue
+
+            def exchange_path(
+                port: int, key: int = f, ranks: tuple = members
+            ) -> list[int]:
+                store.set(f"ctp/{key}/{rank}", str(port))
+                return [int(store.get(f"ctp/{key}/{i}")) for i in ranks]
+
+            banks.append(
+                dg._C._comm_path_channels(
+                    owner.endpoint, group, layer, f, orders, exchange_path
+                )
+            )
+        fence("path-ready")
 
     secondary = None
     if "combine_planes" in spec:
@@ -342,6 +396,7 @@ def run(build: Path, folder: Path, rank: int) -> None:
     fence("close")
     # Drop the second registration while the shared window is still live.
     kernels.clear()
+    banks.clear()
     del secondary
     if ccu:
         ccu.close()
