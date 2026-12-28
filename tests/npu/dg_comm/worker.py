@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import csv
 import ctypes as ct
+import hashlib
 import importlib
 import json
 import os
@@ -218,25 +219,53 @@ def run(build: Path, folder: Path, rank: int) -> None:
         else:
             store.wait([key + "/done"], timedelta(seconds=300))
 
+    secondary = None
+    if "combine_planes" in spec:
+        planes = spec["combine_planes"]
+
+        def verify(peer: int, order: int, src: bytes, dst: bytes) -> None:
+            for device, eid in ((rank, src), (peer, dst)):
+                expected = planes[device][order]
+                if hashlib.sha256(eid).hexdigest()[:12] != expected["eid"]:
+                    raise RuntimeError(
+                        f"Rank {device} CTP {order} does not match layer 1 plane "
+                        f"{expected['plane']} in rootinfo. Check device order and EIDs."
+                    )
+
+        def exchange(port: int) -> list[int]:
+            store.set(f"p1/{rank}", str(port))
+            return [int(store.get(f"p1/{i}")) for i in range(WORLD)]
+
+        backend = dist.group.WORLD._get_backend(torch.device("npu"))
+        secondary = dg._C._comm_secondary(
+            owner.endpoint, backend.get_hccl_comm_name(rank), exchange, verify
+        )
+        fence("p1-ready")
+        if not rank:
+            print("Verified switched P2/P1 endpoint pairs on all ranks", flush=True)
+
     kernels = {}
     if not ccu and rank >= 4:
         for case in spec["cases"]:
             direction = case["direction"]
             if rank in case["peers"] and direction not in kernels:
                 kernels[direction] = dg._C._comm_prepare(
-                    owner.endpoint, direction, hybrid
+                    owner.endpoint, direction, hybrid, secondary
                 )
 
-    def issue(direction: str, mesh: int, repeats: int, rows: int = ROWS) -> None:
+    def issue(
+        direction: str, mesh: int, p1: int, repeats: int, rows: int = ROWS
+    ) -> None:
         if ccu:
             ccu.issue(direction == "dispatch", space.offsets["table"], rows, repeats)
         else:
-            kernels[direction](repeats, mesh)
+            kernels[direction](repeats, mesh, p1)
 
     for index, case in enumerate(spec["cases"]):
         peers = case["peers"]
         direction = case["direction"]
         mesh = case.get("mesh_aivs") or 0
+        p1 = case.get("combine_p1_aivs") or 0
         dispatch = direction != "combine"
         combine = direction != "dispatch"
         transfers = (True, False) if direction == "duplex" else (dispatch,)
@@ -264,12 +293,12 @@ def run(build: Path, folder: Path, rank: int) -> None:
             if dispatch:
                 space.blocks(LOCAL // 2)
                 torch.npu.synchronize()
-                issue(direction, mesh, 1, RING)
+                issue(direction, mesh, p1, 1, RING)
                 torch.npu.synchronize()
                 space.check(True, peers, first=True)
                 space.blocks(LOCAL)
                 torch.npu.synchronize()
-            issue(direction, mesh, spec["warmup"])
+            issue(direction, mesh, p1, spec["warmup"])
             torch.npu.synchronize()
         fence(f"{index}/warm")
         for read in transfers:
@@ -285,7 +314,7 @@ def run(build: Path, folder: Path, rank: int) -> None:
             if rank in peers:
                 start_us = time.time_ns() // 1000
                 begin.record()
-                issue(direction, mesh, spec["repeats"][index])
+                issue(direction, mesh, p1, spec["repeats"][index])
                 end.record()
                 end.synchronize()
                 end_us = time.time_ns() // 1000
@@ -299,7 +328,7 @@ def run(build: Path, folder: Path, rank: int) -> None:
         if not rank:
             print(
                 f"PASS {direction} peers={peers} mesh_aivs={case.get('mesh_aivs')} "
-                f"bytes/F={case['size']}",
+                f"combine_p1_aivs={p1} bytes/F={case['size']}",
                 flush=True,
             )
 
@@ -311,6 +340,9 @@ def run(build: Path, folder: Path, rank: int) -> None:
             for peer in range(4, WORLD):
                 writer.writerows(json.loads(store.get(f"events/{peer}")))
     fence("close")
+    # Drop the second registration while the shared window is still live.
+    kernels.clear()
+    del secondary
     if ccu:
         ccu.close()
 

@@ -16,12 +16,13 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from tests.npu import dg_comm
 from tests.npu.mega_comm_profile import Profile
+from tests.npu.mega_comm_topology import inventory
 
 WORLD = 8
 F_RANKS = (4, 5, 6, 7)
@@ -45,6 +46,7 @@ class Case:
     peers: tuple[int, ...]
     size: int
     mesh_aivs: int | None = None
+    combine_p1_aivs: int | None = None
 
     def repeat_count(self, iterations: int, profiled: bool) -> int:
         repeats = iterations or PLAIN_REPEATS
@@ -69,20 +71,52 @@ def plan(args: argparse.Namespace) -> list[Case]:
         groups = itertools.combinations(F_RANKS, width) if args.all_subsets else [peers]
         for group in groups:
             for direction in args.directions:
-                if args.mesh_aivs and direction != "combine":
+                if args.mesh_aivs:
                     row = (
                         sum(ROW_BYTES.values())
                         if direction == "duplex"
                         else ROW_BYTES[direction]
                     )
+                    reads = args.mesh_aivs if direction != "combine" else [None]
+                    writes = args.combine_p1_aivs if direction != "dispatch" else None
                     cases.extend(
-                        Case(direction, group, row * ROUTES_PER_F, m)
-                        for m in args.mesh_aivs
+                        Case(direction, group, row * ROUTES_PER_F, m, w)
+                        for m, w in itertools.product(reads, writes or [None])
                     )
                     continue
                 sizes = args.bytes_per_peer or [ROW_BYTES[direction] * ROUTES_PER_F]
                 cases.extend(Case(direction, group, size) for size in sizes)
     return cases
+
+
+def combine_planes(rootinfo: Path) -> list[list[dict]]:
+    """Resolve the A5 6+2 endpoints without writing raw EIDs to the report."""
+    rows, _ = inventory(json.loads(rootinfo.read_bytes()), {}, Counter())
+    planes = []
+    for rank in range(WORLD):
+        pair = []
+        for plane, count in (("2", 6), ("1", 2)):
+            matches = [
+                r
+                for r in rows
+                if r["physical"] == str(rank)
+                and r["layer"] == "1"
+                and r["plane"] == plane
+                and r["count"] == count
+            ]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Expected one {count}-port layer 1 P{plane} on device {rank}"
+                )
+            pair.append(
+                {k: matches[0][k] for k in ("network", "plane", "eid", "ports")}
+            )
+        if pair[0]["eid"] == pair[1]["eid"] or set(
+            pair[0]["ports"].split()
+        ).intersection(pair[1]["ports"].split()):
+            raise ValueError(f"Overlapping switched endpoints on device {rank}")
+        planes.append(pair)
+    return planes
 
 
 def build(root: Path) -> Path:
@@ -197,7 +231,7 @@ def payloads(entry: dict) -> list[Case]:
     if case.size != ROUTES_PER_F * sum(ROW_BYTES.values()):
         raise ValueError("Invalid duplex payload")
     return [
-        Case(d, case.peers, ROUTES_PER_F * size, case.mesh_aivs)
+        Case(d, case.peers, ROUTES_PER_F * size, case.mesh_aivs, case.combine_p1_aivs)
         for d, size in ROW_BYTES.items()
     ]
 
@@ -235,6 +269,12 @@ def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row
             direction=case.direction,
             mesh_aivs=case.mesh_aivs if case.mesh_aivs is not None else "",
             urma_aivs=READERS - case.mesh_aivs if case.mesh_aivs is not None else "",
+            combine_p1_aivs=case.combine_p1_aivs
+            if case.combine_p1_aivs is not None
+            else "",
+            combine_p2_aivs=READERS - case.combine_p1_aivs
+            if case.combine_p1_aivs is not None
+            else "",
             active_f=width,
             peers="+".join(map(str, case.peers)),
             bytes_per_peer=case.size,
@@ -305,7 +345,7 @@ def compare_hybrid(results: list[Row]) -> list[Row]:
     for row in results:
         if row["requested"] != "HYBRID":
             continue
-        key = row["run"], row["peers"], row["mesh_aivs"]
+        key = row["run"], row["peers"], row["mesh_aivs"], row["combine_p1_aivs"]
         if row["test"] != "duplex":
             solo[key] = row
         elif row["direction"] == "dispatch":
@@ -314,9 +354,9 @@ def compare_hybrid(results: list[Row]) -> list[Row]:
             writes[key] = row
     comparisons = []
     for key, read in reads.items():
-        run, peers, mesh = key
-        one_read = solo.get(key)
-        one_write = solo.get((run, peers, ""))
+        run, peers, mesh, p1 = key
+        one_read = solo.get((run, peers, mesh, ""))
+        one_write = solo.get((run, peers, "", p1))
         if not one_read or not one_write:
             continue
         time_us = float(read["mean_us"])
@@ -328,6 +368,8 @@ def compare_hybrid(results: list[Row]) -> list[Row]:
                 peers=peers,
                 mesh_aivs=mesh,
                 urma_aivs=read["urma_aivs"],
+                combine_p1_aivs=p1,
+                combine_p2_aivs=read["combine_p2_aivs"],
                 dispatch_us=read_us,
                 combine_us=write_us,
                 duplex_us=time_us,
@@ -341,6 +383,42 @@ def compare_hybrid(results: list[Row]) -> list[Row]:
                     one_read["min_overlap_pct"],
                     one_write["min_overlap_pct"],
                     read["min_overlap_pct"],
+                ),
+            )
+        )
+    return comparisons
+
+
+def compare_planes(results: list[Row]) -> list[Row]:
+    """Compare the same payload and read path against all writes on P2."""
+    cases = [
+        r for r in results if r["combine_p1_aivs"] != "" and r["direction"] == "combine"
+    ]
+
+    def key(row: Row) -> tuple:
+        return row["run"], row["peers"], row["test"], row["mesh_aivs"]
+
+    controls = {key(r): r for r in cases if r["combine_p1_aivs"] == 0}
+    comparisons = []
+    for row in cases:
+        baseline = controls[key(row)]
+        t0, t = float(baseline["mean_us"]), float(row["mean_us"])
+        comparisons.append(
+            dict(
+                run=row["run"],
+                peers=row["peers"],
+                test=row["test"],
+                mesh_aivs=row["mesh_aivs"],
+                combine_p1_aivs=row["combine_p1_aivs"],
+                combine_p2_aivs=row["combine_p2_aivs"],
+                p2_only_us=t0,
+                elapsed_us=t,
+                time_saved_pct=round(100 * (1 - t / t0), 2),
+                p2_only_GB_s=baseline["payload_GB_s"],
+                combine_GB_s=row["payload_GB_s"],
+                bandwidth_gain_pct=round(100 * (t0 / t - 1), 2),
+                min_overlap_pct=min(
+                    baseline["min_overlap_pct"], row["min_overlap_pct"]
                 ),
             )
         )
@@ -371,6 +449,8 @@ def report(root: Path, peak: float) -> bool:
                 label = (
                     f" {row['test']} Mesh/CLOS={row['mesh_aivs']}/{row['urma_aivs']}"
                 )
+            if row["combine_p1_aivs"] != "":
+                label += f" P1/P2={row['combine_p1_aivs']}/{row['combine_p2_aivs']}"
             print(
                 f"{row['run']}{label} {row['direction']} F={row['peers']} "
                 f"{row['bytes_per_peer']} B/peer  {row['payload_GB_s']} GB/s  "
@@ -383,7 +463,7 @@ def report(root: Path, peak: float) -> bool:
             ):
                 issues.append(
                     f"{row['run']} case {row['case']}: low F overlap. "
-                    "Increase --iterations"
+                    "Check rank start times and durations in events.csv"
                 )
             if directory.name.endswith("-profile"):
                 expected = (
@@ -404,6 +484,9 @@ def report(root: Path, peak: float) -> bool:
     write_csv(root / "rounds.csv", samples)
     if any(r["requested"] == "HYBRID" for r in results):
         write_csv(root / "hybrid.csv", compare_hybrid(results))
+    planes = compare_planes(results)
+    if planes:
+        write_csv(root / "combine_planes.csv", planes)
     (root / "issues.txt").write_text("".join(msg + "\n" for msg in issues))
     with zipfile.ZipFile(root / "report.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for pattern in (
@@ -456,6 +539,19 @@ def main() -> int:
         help="Hybrid MTE readers per F, rest use switched URMA (default 0 8 16 24 32)",
     )
     parser.add_argument(
+        "--combine-p1-aivs",
+        type=int,
+        nargs="+",
+        choices=range(READERS + 1),
+        help="URMA writers on two-port P1 per F, rest on P2. Adds a P2-only control.",
+    )
+    parser.add_argument(
+        "--rootinfo",
+        type=Path,
+        default=Path("/etc/hccl_rootinfo.json"),
+        help="Local endpoint inventory for --combine-p1-aivs",
+    )
+    parser.add_argument(
         "--all-subsets", action="store_true", help="Sweep all subsets of F4..F7"
     )
     parser.add_argument(
@@ -494,6 +590,10 @@ def main() -> int:
         parser.error("duplex and --mesh-aivs require --suite dg --engines hybrid")
     if hybrid and args.directions == ["combine"] and args.mesh_aivs:
         parser.error("--mesh-aivs needs dispatch or duplex")
+    if args.combine_p1_aivs and (not hybrid or args.directions == ["dispatch"]):
+        parser.error(
+            "--combine-p1-aivs requires --engines hybrid with combine or duplex"
+        )
     if hybrid:
         args.mesh_aivs = args.mesh_aivs or list(MESH_SWEEP)
     if args.ccu_layer_index is not None and not (dg and "ccu" in args.engines):
@@ -509,12 +609,15 @@ def main() -> int:
         args.active_f,
         args.directions,
         args.mesh_aivs or [],
+        args.combine_p1_aivs or [],
         args.bytes_per_peer or [],
     ):
         if len(values) != len(set(values)):
             parser.error("duplicate test parameter")
     if any(not 1 <= b <= MAX_BYTES for b in args.bytes_per_peer or []):
         parser.error("each payload must be between 1 byte and 256 MiB")
+    if args.combine_p1_aivs:
+        args.combine_p1_aivs = sorted(set(args.combine_p1_aivs) | {0})
     cases = plan(args)
     if args.plan_only:
         print(
@@ -528,6 +631,7 @@ def main() -> int:
             )
         )
         return 0
+    planes = combine_planes(args.rootinfo) if args.combine_p1_aivs else None
     if args.output:
         root = args.output.resolve()
         root.mkdir(parents=True, exist_ok=False)
@@ -543,7 +647,8 @@ def main() -> int:
             folder.mkdir()
             repeats = [c.repeat_count(args.iterations or 0, profiled) for c in cases]
             lines = [
-                f"{c.direction} {','.join(map(str, c.peers))} {c.mesh_aivs} {n}"
+                f"{c.direction} {','.join(map(str, c.peers))} "
+                f"{c.mesh_aivs} {c.combine_p1_aivs} {n}"
                 if hybrid
                 else c.command(n)
                 for c, n in zip(cases, repeats, strict=True)
@@ -562,6 +667,8 @@ def main() -> int:
                 repeats=repeats,
                 hccl_buffsize=os.environ.get("HCCL_BUFFSIZE", "1600"),
             )
+            if planes:
+                meta["combine_planes"] = planes
             (folder / "meta.json").write_text(json.dumps(meta, indent=2))
             print(f"Starting {folder.name}", flush=True)
             if profiled and not shutil.which("msprof"):

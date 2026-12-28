@@ -19,6 +19,43 @@ aclrtStream deep_gemm::get_current_npu_stream() {
 namespace deep_gemm {
 using namespace mega_moe::split;
 
+#if __has_include("hybrid_routes.hpp")
+// The default table was registered by AsyncMegaBuffer on the first CTP.
+// Register the same DG window on the other endpoint, with independent
+// listen ports, remote credentials, and one send queue per AIV1.
+static std::shared_ptr<UrmaChannels> secondary_plane(
+        Endpoint& ep, const std::string& group, const UrmaChannels::ExchangePorts& exchange,
+        const pybind11::function& verify) {
+    DJ_HOST_ASSERT(ep.urma_dispatch && ep.urma_combine && ep.channels);
+    HcclComm comm{};
+    DG_HCCL_CHECK(HcclCommGetHandleWithName(group.c_str(), &comm));
+    auto pick = [&](uint32_t peer, const CommLink* paths, uint32_t count) {
+        const CommLink* secondary = nullptr;
+        uint32_t found = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& link = paths[i];
+            if (link.linkAttr.linkProtocol != COMM_PROTOCOL_UBC_CTP)
+                continue;
+            DJ_HOST_ASSERT(link.linkAttr.hop > 1 && found < 2);
+            auto eid = [](const EndpointDesc& desc) {
+                const auto& addr = desc.commAddr;
+                DJ_HOST_ASSERT(addr.type == COMM_ADDR_TYPE_EID || addr.type == COMM_ADDR_TYPE_IP_V6);
+                return pybind11::bytes(reinterpret_cast<const char*>(addr.eid), 16);
+            };
+            // Fail closed on an unexpected graph, including reversed planes.
+            verify(peer, found, eid(link.srcEndpointDesc), eid(link.dstEndpointDesc));
+            if (++found == 2)
+                secondary = &link;
+        }
+        DJ_HOST_ASSERT(secondary != nullptr, "Missing second switched CTP to rank {}", peer);
+        return *secondary;
+    };
+    return std::make_shared<UrmaChannels>(
+        comm, ep.handle.registration->buffer, kBytes, ep.rank, kWorld, kNumAICores,
+        "dg_comm_combine_p1", exchange, pick);
+}
+#endif
+
 static std::string source(const std::string& direction, bool urma, bool hybrid) {
     const bool dispatch = direction != "combine";
     const bool mixed_reads = hybrid && dispatch;
@@ -48,7 +85,8 @@ namespace deep_gemm::mega_moe::async_mega_ffn {{
 #endif
 
 template <CommPath path>
-__global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* channels, uint32_t mesh_aivs) {{
+__global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* channels, uint32_t mesh_aivs,
+                                          __gm__ void* plane1, uint32_t p1_aivs) {{
     asc_init();
     if ASCEND_IS_AIC {{
         return;
@@ -56,13 +94,17 @@ __global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* c
     if (asc_get_sub_block_id() == 1) {{
         const auto core = static_cast<uint32_t>(block_idx);
         const auto base = local_base(sym) + kStart;
+        // Spread P1 writers across both reader groups. At 8/32 every fourth
+        // AIV1 writes via P1. Each core keeps its original rows and queue ID.
+        const bool use_p1 = (core + 1) * p1_aivs / kNumAICores != core * p1_aivs / kNumAICores;
+        auto writes = use_p1 ? plane1 : channels;
 #if DG_COMM_MIXED
         if (core < mesh_aivs)
-            mesh_rows<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, nullptr);
+            mesh_rows<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, writes, nullptr);
         else
-            urma_rows<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, nullptr);
+            urma_rows<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, writes, nullptr);
 #else
-        aiv1_epilogue_comm<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, nullptr);
+        aiv1_epilogue_comm<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, writes, nullptr);
 #endif
     }}
 }}
@@ -74,7 +116,8 @@ static void __instantiate() {{
         dispatch ? "DispatchOnly" : "CombineOnly");
 }
 
-static pybind11::cpp_function prepare(Endpoint& ep, const std::string& direction, bool hybrid) {
+static pybind11::cpp_function prepare(Endpoint& ep, const std::string& direction, bool hybrid,
+                                      const std::shared_ptr<UrmaChannels>& secondary) {
     DJ_HOST_ASSERT(ep.rank >= kAttention && ep.width == 1);
     DJ_HOST_ASSERT(!hybrid || (ep.urma_dispatch && ep.urma_combine));
     const auto kernel = jit->compile("dg_comm_rows", source(direction, ep.channels != nullptr, hybrid));
@@ -83,10 +126,12 @@ static pybind11::cpp_function prepare(Endpoint& ep, const std::string& direction
     // Resolve the JIT cache and stream before the timing events. Retain the
     // root tensor so the mapped peer offsets and queue lease stay live.
     return pybind11::cpp_function([kernel, stream, sym, channels = ep.channels,
-                                   lease = ep.handle.buffer](int repeats, uint32_t mesh_aivs) {
+                                   lease = ep.handle.buffer, secondary](int repeats, uint32_t mesh_aivs, uint32_t p1_aivs) {
         DJ_HOST_ASSERT(lease.defined() && repeats > 0 && mesh_aivs <= kNumAICores);
+        DJ_HOST_ASSERT(p1_aivs <= kNumAICores && (!p1_aivs || secondary));
+        void* plane1 = secondary ? secondary->device_channels : nullptr;
         for (int i = 0; i < repeats; ++i)
-            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, channels, mesh_aivs);
+            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, channels, mesh_aivs, plane1, p1_aivs);
     });
 }
 
@@ -122,6 +167,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_jit::register_python_api(m, jit);
     m.def("_comm_buffer", [](mega_moe::split::Endpoint& ep) { return ep.handle.buffer; });
     m.def("_comm_offsets", &offsets);
+    pybind11::class_<UrmaChannels, std::shared_ptr<UrmaChannels>>(m, "_CommPlane", pybind11::module_local());
+#if __has_include("hybrid_routes.hpp")
+    m.def("_comm_secondary", &secondary_plane);
+#endif
     m.def("_comm_prepare", &prepare);
     m.def("_comm_compile", [](const std::string& version, const std::string& root,
                               const std::string& direction, bool urma, bool hybrid) {

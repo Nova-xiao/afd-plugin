@@ -198,7 +198,7 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
 | `--directions` | Dispatch | Combine |
 |---|---|---|
 | `dispatch` | 逐个比例拉取 FP8 和 scale | 关闭 |
-| `combine` | 关闭 | 全部 32 个 AIV1 用 URMA 写回，每组 F 测一次 |
+| `combine` | 关闭 | 全部 32 个 AIV1 用 URMA 写回，每组 F 按回写比例各测一次 |
 | `duplex` | 逐个比例拉取 FP8 和 scale | 同一批 32 个 AIV1 同时推进 URMA 回写 |
 
 默认三项都测。加 `--plan-only` 可离线检查组合。并发时预填独立的 BF16 输出和回写地址，同一个核函数内每轮先推进读取，再推进回写，每个方向每轮最多两行。读写使用独立的 URMA 队列，某一侧等回执时另一侧可继续。两个方向完成后才结束计时，逐字节校验两个输入缓冲区和 A0 的回写结果。这里不模拟 GEMM 产生输出的节奏。
@@ -207,6 +207,21 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
 - **先看单向。** `report.zip` 内的 `hybrid.csv` 按 F 组合、读核分配和采样模式匹配三组实验。比较 `dispatch_us` 与两端的纯路径结果，再比较 `duplex_us`。只有三项齐全时才生成对应对照行。若只测单项，查看 `summary.csv`。
 - **再看并发。** `serial_over_duplex` 为两次独立耗时之和除以并发耗时，越大表示相对串行节省越多。`duplex_over_slower` 为并发耗时除以两个独立耗时的较大值，接近 1 表示整轮用时接近单独跑较慢的一项。两者都包含投递开销和尾部等待。
 - **带宽口径。** 同一 `duplex` 样本在 `summary.csv` 和 `rounds.csv` 按方向各占一行。分子分别为每张 F 读 123.75 MiB 和写 240 MiB 乘活跃 F 数，分母共用最慢 F 完成双向工作的单次用时。两行耗时只计一次。两项速率按固定字节比变化，代表整轮有效吞吐。判断哪个方向受影响时还要对照独立测试和端口采样。`min_overlap_pct` 仅衡量多张 F 的计时窗口重合程度。
+
+### URMA Combine 双平面回写
+
+在同一个 1A4F 任务中，单独测回写能看到两组端口合用的带宽收益，加入 Dispatch 后再看两项工作能否更早完成。1A1F 作对照。沿用上文八卡独占保护，将 `--` 后的部分替换为以下命令。
+
+```bash
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+  --active-f 1 4 --mesh-aivs 32 16 --combine-p1-aivs 0 4 8 12 32 \
+  --iterations 256 --rounds 3 --profile off --output build/comm-planes
+```
+
+- **分配回写。** `--combine-p1-aivs N` 将每张 F 的 32 个 AIV1 中的 N 个分配给平面 1（两口），其余使用平面 2（六口）。取值 0 到 32。取 8 时，每四个核中有一个走平面 1，按端口数分配负载。取 32 可单独检查两口路径。脚本自动补上 0 作为六口基线。省略参数时沿用原单端点实现。
+- **独立控制读取。** `--mesh-aivs 32 16` 分别测试全 Mesh 读取和一半 Mesh、一半交换网络读取。URMA 读取固定走平面 2。每个核仍处理每块中相同的 8 行，每张 F 回写 240 MiB。只测回写时用 `--directions combine` 并去掉 `--mesh-aivs`。将并发数改为 `--active-f 1 2 3 4` 可覆盖四种并发数。
+- **建链。** 保持设备顺序 0–7。单测用 `/etc/hccl_rootinfo.json`（可用 `--rootinfo` 指定）核对每对 rank 的两条 CTP 链路，两端 EID 须依次匹配平面 2、平面 1，否则报错。两个端点分别注册同一块 DG 通信内存。平面 2 保留原来的读写队列，平面 1 增加 32 条写队列。每个核从所选平面的表中取得队列和远端访问信息。所有比例复用同一批连接，建链时间不计入通信耗时。
+- **判断收益。** 先看 `report.zip` 中 `combine_planes.csv` 的 `combine` 行，再看 `duplex` 行。同一批 F、同一读取比例下，以六口基线为参照。`time_saved_pct` 为耗时降幅，`bandwidth_gain_pct` 为有效回写带宽增幅，正值表示改善。并发组用两方向均完成的时间计速。用 `hybrid.csv` 对照各自的独立耗时，检查 `issues.txt` 和逐轮波动。要验证物理端口流量，在新目录用 `--profile only` 采集 A0 的 RX。
 
 ### HCCL 连续数据对照
 

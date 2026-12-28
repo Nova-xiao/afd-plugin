@@ -29,7 +29,40 @@ def prepare_hybrid(target: Path) -> None:
         f"auto advance_{op} =" in stages for op in ("dispatch_pull", "combine_push")
     ):
         raise RuntimeError("Missing DG communication stages")
+
+    # Keep the reader on the original channel table. A write needs its own
+    # table for BOTH the local SQ/CQ and the remote EID and memory token.
+    def replace_once(text: str, old: str, new: str) -> str:
+        if text.count(old) != 1:
+            raise RuntimeError(f"Review DG hybrid instrumentation at {old!r}")
+        return text.replace(old, new)
+
+    stages = replace_once(
+        stages, "__gm__ void* channels,", "__gm__ void* channels, __gm__ void* writes,"
+    )
+    stages = replace_once(
+        stages, "(wqe_addr), channels, rank_idx,", "(wqe_addr), writes, rank_idx,"
+    )
     (include / "dg_comm_steps.inc").write_text(stages)
+
+    # Only the private build of the benchmark can override CTP selection.
+    # Reuse DG's registration, peer pairing, connection and teardown verbatim.
+    backend = target / "csrc/backends/urma.hpp"
+    code = replace_once(
+        backend.read_text(),
+        "const ExchangePorts& exchange_ports):",
+        "const ExchangePorts& exchange_ports, "
+        "const std::function<CommLink(uint32_t, const CommLink*, uint32_t)>& "
+        "pick = {}):",
+    )
+    backend.write_text(
+        replace_once(
+            code,
+            "peers.push_back(links[link_idx]);",
+            "peers.push_back(pick ? pick(peer_idx, links, num_links) "
+            ": links[link_idx]);",
+        )
+    )
     shutil.copy2(HERE / "hybrid_loop.hpp", include)
     shutil.copy2(HERE / "hybrid_routes.hpp", target / "csrc")
 

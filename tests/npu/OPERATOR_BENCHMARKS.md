@@ -58,6 +58,31 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
   direct UB_MEM link on layer index 0, single-port IPC support in HCCL and
   a switched CTP link on layer index 1. Only the isolated test build requests this mapping.
 
+### URMA Combine across two switch planes
+
+Use the same guard. This sweep compares the six-port P2 control with
+mixed writes and the two-port P1 control. It tests Combine alone and with
+both all-Mesh and half-Mesh Dispatch at the same payload.
+
+```bash
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+  --active-f 1 4 --mesh-aivs 32 16 --combine-p1-aivs 0 4 8 12 32 \
+  --iterations 256 --rounds 3 --profile off --output build/comm-planes
+```
+
+- `--combine-p1-aivs N` assigns N of the 32 writers on each F to P1 and the
+  remainder to P2. Eight writers on P1 match the 2:6 port ratio. The test
+  adds the zero control automatically. Omit the flag for the original
+  single-endpoint test. Use `--directions combine` without `--mesh-aivs`
+  for writes alone.
+- Keep device order 0–7. The test checks both ends of each switched CTP
+  against `/etc/hccl_rootinfo.json` (override with `--rootinfo`). It requires
+  the first CTP to match P2 and the second to match P1.
+- In `report.zip`, read `combine_planes.csv` for the change in write
+  bandwidth and time saved against P2 alone at the same F count and read
+  split. For `duplex`, elapsed time includes both directions. Inspect
+  `issues.txt` and the reservation report before using the comparison.
+
 ### Endpoint audit
 
 Use the same guard with the following command after `--` to audit the
