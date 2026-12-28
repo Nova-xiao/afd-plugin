@@ -211,7 +211,7 @@ def preflight(native):
             f"AFD_DG_COMBINE_TRANSPORT must be one of {spec.COMBINE_TRANSPORTS}",
         )
         check(
-            hasattr(dg._C._AsyncEndpoint, "init_p1"),
+            hasattr(dg._C._AsyncEndpoint, "init_mesh"),
             "Rebuild for AIV routing with bash afd_va035_offline.sh build",
         )
         routes = spec.aiv_routes(dispatch, transport)

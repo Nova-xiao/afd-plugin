@@ -43,13 +43,10 @@ struct Jetty {
     bool has_nop = false;
 
     // Prime stage credits without touching UB; initialize contents separately.
-    __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, uint32_t rank_idx, bool active = true):
+    __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, uint32_t rank_idx):
         state(state), wqe_stages(wqe_stages), rank_idx(rank_idx) {
-        // A Mesh reader reuses the whole scratch range for MTE stages.
-        if constexpr (kNumRanks > 1) {
-            if (active)
-                notify<PIPE_MTE3, PIPE_S, kNumWQEStages>(kWQEDone);
-        }
+        if constexpr (kNumRanks > 1)
+            notify<PIPE_MTE3, PIPE_S, kNumWQEStages>(kWQEDone);
     }
 
     __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, __gm__ void* channels,
@@ -183,10 +180,10 @@ struct Jetty {
     }
 
     // Copy descriptors across at most one SQ wrap, then copy the optional NOP separately.
-    __aicore__ void flush_stage() {
+    __aicore__ void flush_stage(bool release_credit = true) {
         const uint32_t num_wqes = num_written_wqes + has_nop;
         if (num_wqes == 0) {
-            if constexpr (kNumRanks > 1)
+            if (kNumRanks > 1 && release_credit)
                 notify<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
             return;
         }
@@ -212,7 +209,8 @@ struct Jetty {
                                 src + (kNumWQEPerStage - 1) * kNumWQEBBBytes, 1, kNumWQEBBBytes,
                                 static_cast<asc_store_l2_cache_mode>(12), kNumWQEBBBytes, kNumWQEBBBytes);
         }
-        notify<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
+        if (release_credit)
+            notify<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
         stage_idx = (stage_idx + 1) % kNumWQEStages;
         num_written_wqes = 0;
         has_nop = false;

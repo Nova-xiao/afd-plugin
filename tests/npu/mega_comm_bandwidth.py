@@ -265,12 +265,15 @@ def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row
         total = repeats * width * case.size
         ident: Row = dict(
             requested=spec["mode"],
+            dispatch_transport=spec.get("dispatch_transport", ""),
             run=folder.name,
             case=index,
             test=spec["cases"][index]["direction"],
             direction=case.direction,
             mesh_aivs=case.mesh_aivs if case.mesh_aivs is not None else "",
-            urma_aivs=READERS - case.mesh_aivs if case.mesh_aivs is not None else "",
+            switched_aivs=READERS - case.mesh_aivs
+            if case.mesh_aivs is not None
+            else "",
             combine_p1_aivs=case.combine_p1_aivs
             if case.combine_p1_aivs is not None
             else "",
@@ -370,9 +373,10 @@ def compare_hybrid(results: list[Row]) -> list[Row]:
         comparisons.append(
             dict(
                 run=run,
+                dispatch_transport=read["dispatch_transport"],
                 peers=peers,
                 mesh_aivs=mesh,
-                urma_aivs=read["urma_aivs"],
+                switched_aivs=read["switched_aivs"],
                 combine_p1_aivs=p1,
                 combine_p2_aivs=read["combine_p2_aivs"],
                 dispatch_us=read_us,
@@ -411,6 +415,7 @@ def compare_planes(results: list[Row]) -> list[Row]:
         comparisons.append(
             dict(
                 run=row["run"],
+                dispatch_transport=row["dispatch_transport"],
                 peers=row["peers"],
                 test=row["test"],
                 mesh_aivs=row["mesh_aivs"],
@@ -452,7 +457,7 @@ def report(root: Path, peak: float) -> bool:
             label = ""
             if row["mesh_aivs"] != "":
                 label = (
-                    f" {row['test']} Mesh/CLOS={row['mesh_aivs']}/{row['urma_aivs']}"
+                    f" {row['test']} Mesh/P2={row['mesh_aivs']}/{row['switched_aivs']}"
                 )
             if row["combine_p1_aivs"] != "":
                 label += f" P1/P2={row['combine_p1_aivs']}/{row['combine_p2_aivs']}"
@@ -546,11 +551,16 @@ def main() -> int:
     )
     parser.add_argument("--directions", nargs="+", choices=[*ROW_BYTES, "duplex"])
     parser.add_argument(
+        "--dispatch-transport",
+        choices=("mte", "urma"),
+        help="One transport on both links for --engines hybrid (default urma)",
+    )
+    parser.add_argument(
         "--mesh-aivs",
         type=int,
         nargs="+",
         choices=range(READERS + 1),
-        help="Hybrid MTE readers per F, rest use switched URMA (default 0 8 16 24 32)",
+        help="Mesh readers per F, rest use switched P2 (default 0 8 16 24 32)",
     )
     parser.add_argument(
         "--combine-p1-aivs",
@@ -563,7 +573,7 @@ def main() -> int:
         "--rootinfo",
         type=Path,
         default=Path("/etc/hccl_rootinfo.json"),
-        help="Local endpoint inventory for --combine-p1-aivs or --paths",
+        help="Local endpoint inventory for --engines hybrid or --paths",
     )
     parser.add_argument(
         "--all-subsets", action="store_true", help="Sweep all subsets of F4..F7"
@@ -599,6 +609,10 @@ def main() -> int:
     if not set(args.engines).issubset(modes):
         parser.error(f"--suite {args.suite} accepts --engines {' '.join(modes)}")
     hybrid = "hybrid" in args.engines
+    if args.dispatch_transport and not hybrid:
+        parser.error("--dispatch-transport requires --engines hybrid")
+    if hybrid:
+        args.dispatch_transport = args.dispatch_transport or "urma"
     if hybrid and len(args.engines) != 1:
         parser.error("Run --engines hybrid alone. It uses a dedicated Mesh mapping")
     args.directions = args.directions or (
@@ -645,6 +659,8 @@ def main() -> int:
             engines=args.engines,
             cases=[asdict(c) for c in cases],
         )
+        if hybrid:
+            preview["dispatch_transport"] = args.dispatch_transport
         if args.paths:
             preview["runs"] = [dict(engine=e, path=p, ipc_mode=m) for e, p, m in matrix]
         print(json.dumps(preview, indent=2))
@@ -664,7 +680,11 @@ def main() -> int:
     print(f"RUN_DIR={root}", flush=True)
     binary = (
         dg_comm.build(
-            root, args.engines, args.directions, matched_paths=bool(args.paths)
+            root,
+            args.engines,
+            args.directions,
+            matched_paths=bool(args.paths),
+            dispatch_transport=args.dispatch_transport or "urma",
         )
         if dg
         else build(root)
@@ -699,6 +719,11 @@ def main() -> int:
                 repeats=repeats,
                 hccl_buffsize=os.environ.get("HCCL_BUFFSIZE", "1600"),
             )
+            if hybrid:
+                meta.update(
+                    dispatch_transport=args.dispatch_transport,
+                    rootinfo=str(args.rootinfo.resolve()),
+                )
             if planes:
                 meta["combine_planes"] = planes
             if path:

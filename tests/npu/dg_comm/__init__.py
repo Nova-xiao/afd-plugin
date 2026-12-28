@@ -18,30 +18,6 @@ def prepare_paths(target: Path) -> None:
     shutil.copy2(HERE / "matched_routes.hpp", host)
 
 
-def prepare_hybrid(target: Path) -> None:
-    """Instantiate both DG transport specializations inside the test JIT."""
-    include = target / "afd_deep_gemm/include/deep_gemm"
-    code = (include / "async_mega_ffn.hpp").read_text()
-    # The two advance_* closures are local to the FFN function. Reuse their
-    # definitions and initialization verbatim, replacing only the test driver.
-    start = (
-        "template <uint32_t Group, bool kLowLatency, CommPath path = CommPath::Full,"
-    )
-    end = "    if constexpr (path != CommPath::Full) {"
-    if code.count(start) != 1 or code.count(end) != 1:
-        raise RuntimeError("DG communication loop changed. Review the hybrid driver")
-    stages = code[code.index(start) : code.index(end)]
-    if not all(
-        f"auto advance_{op} =" in stages for op in ("dispatch_pull", "combine_push")
-    ):
-        raise RuntimeError("Missing DG communication stages")
-
-    (include / "dg_comm_steps.inc").write_text(stages)
-
-    shutil.copy2(HERE / "hybrid_loop.hpp", include)
-    shutil.copy2(HERE / "hybrid_routes.hpp", target / "csrc")
-
-
 def build(
     root: Path,
     engines: list[str],
@@ -49,6 +25,7 @@ def build(
     *,
     topology: bool = False,
     matched_paths: bool = False,
+    dispatch_transport: str = "urma",
 ) -> Path:
     home = os.environ.get("ASCEND_HOME_PATH")
     if not home:
@@ -66,8 +43,6 @@ def build(
     shutil.copy2(HERE / source, target / "csrc/python_api.cpp")
     if matched_paths:
         prepare_paths(target)
-    elif "hybrid" in engines:
-        prepare_hybrid(target)
     if topology:
         # The host probe exports only graph and bind, without DG device kernels.
         (target / "afd_deep_gemm/__init__.py").write_text("")
@@ -91,7 +66,11 @@ def build(
 
         run([sys.executable, "setup.py", "build_ext", "--inplace"])
         variants = [
-            (d, e == "urma" or e == "hybrid", e == "hybrid")
+            (
+                d,
+                dispatch_transport == "urma" if e == "hybrid" else e == "urma",
+                e == "hybrid",
+            )
             for e in engines
             if e != "ccu"
             for d in directions

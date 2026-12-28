@@ -16,14 +16,16 @@ A 在生成路由表时标记同一 F 上的重复输入。该 token 命中该 F
 
 ## URMA Dispatch 与 Combine
 
-两个方向各选 `mte`（默认）或 `urma`。默认路径由同一个 AIV1 轮流下发拉取和回写，两边有各自的 UB 缓冲，都用 MTE2 读、MTE3 写。每个方向使用 URMA 时，主端点为该方向建立 32 条独立队列。
+两个方向各选 `mte`（默认）或 `urma`。默认路径由同一个 AIV1 轮流下发拉取和回写，两边有各自的 UB 缓冲，都用 MTE2 读、MTE3 写。每个方向使用交换网络 URMA 时，主端点为该方向建立 32 条独立队列。
 
 每张 F 的 32 个 AIV1 仍各自处理原来的行，每个核都做读取和回写。可用两个独立参数选择每个方向的链路，见[单算子实验](SWEEP.md#混合-dispatch-与双平面-combine)。
 
-- `AFD_DG_DISPATCH_MESH_AIVS=16` 让编号 0–15 的 AIV1 从 Mesh 映射地址读，16–31 从六口平面 P2 发起 URMA READ。前者等本核 MTE 搬运完成，后者等本核读取回执。两者为同一个输入块累计进度，AIC 仍等所有核就绪。
+- `AFD_DG_DISPATCH_TRANSPORT` 为全部读核选择 `mte` 或 `urma`。`AFD_DG_DISPATCH_MESH_AIVS=16` 将 0–15 号核分给 Mesh，16–31 号核分给交换网络 P2。两个方向的核数各自独立。
+- MTE 在同一块 GM 上按路径分开注册。Mesh 请求单跳单路径，P2 请求交换网络多路径。读核按物理 A 和槽取地址，控制信息和 MTE 回写保留原映射。若混合读取时两条路径返回同一远端地址，初始化报错。
+- URMA 在每对 A–F 的直连端点上单独建队列。四轮配对覆盖全部 16 对，单对的队列数等于 Mesh 读核数。读核按物理 A 选择队列，同一张 A 的两个槽共用队列并通过偏移区分。P2 的队列可以访问多个 A。
 - `AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_COMBINE_P1_AIVS=8` 让编号 3、7、…、31 的 AIV1 走两口平面 P1，其余 24 个走 P2。P1 额外注册同一块通信内存并创建 32 条队列。每个核使用所选平面的队列、远端地址和访问凭据。读队列始终独立，写入完成后仍按原协议发布进度。
 
-`AFD_DG_DISPATCH_TRANSPORT=urma` 时，未缓存的行按原路由读取 A 槽。每行用两条 URMA READ 分别将 FP8 输入和 MX scale 直接搬到 F 本地 GM 输入环。每个 AIV1 对有数据的 M 块提交带 fence 的 NOP，最多挂起 4 块。收到该块的完成记录后才贡献 `kDispatched`，无行可搬的核直接贡献。AIC 等该块所有核就绪后执行 Linear1。此流水仅覆盖已领取任务，未跨任务预取。A 侧发布、路由元数据和输入环复用条件不变。
+`AFD_DG_DISPATCH_TRANSPORT=urma` 时，未缓存的行按原路由读取 A 槽。每行用两条 URMA READ 分别将 FP8 输入和 MX scale 直接搬到 F 本地 GM 输入环。每个 AIV1 对该 M 块用到的每条队列各提交一个带 fence 的 NOP，最多挂起 4 块。按块记录尚未回执的队列，全部完成后该核只贡献一次 `kDispatched`，无行可搬的核直接贡献。AIC 等该块所有核就绪后执行 Linear1。此流水仅覆盖已领取任务，未跨任务预取。A 侧发布、路由元数据和输入环复用条件不变。
 
 `AFD_DG_COMBINE_TRANSPORT=mte` 保留原有 F 到 A 的 BF16 行回写。设置为 `urma` 后，F 卡的 AIV1 把本地输出环中每行的 GM 地址和目标偏移写成 URMA WRITE 描述符，交给 HCOMM 的 UBC_CTP 通道传输。目标偏移由 A 的槽号、Combine 缓冲区偏移和原始 token/TopK 行号计算。共享专家、归约和完成标志继续走原路径。两种模式都可以独立搭配 `AFD_DG_SOURCE_ORDER`。
 

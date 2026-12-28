@@ -445,23 +445,148 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     asc_sync_data_barrier(DSB_DDR);
 }
 
+#if AFD_DG_URMA_DISPATCH
+// A switched reader has one SQ/CQ for all sources. Direct CTPs have a
+// distinct local EID per A-F pair, so a merged M-block may touch four SQs.
+// Track a logical completion per block and retire it only after every
+// participating queue has acknowledged its own fenced prefix.
+template <bool Direct>
+struct DispatchReader {
+    static constexpr uint32_t kWindow = 4;
+    static constexpr uint32_t kDescriptors = 2 * ceil_div(BLOCK_M, kNumAICores) + 1;
+    static constexpr uint32_t kQueues = Direct ? kAttention : 1;
+    static constexpr uint32_t kRanks = Direct ? 2 : kWorld;
+    using State = urma::State<kRanks>;
+    static constexpr uint32_t kStateBytes = aligned(sizeof(State) * kQueues, urma::kNumWQEBBBytes);
+    static constexpr uint32_t kStride = kDescriptors * urma::kNumWQEBBBytes;
+    static constexpr uint32_t kBytes = kStateBytes + kQueues * kStride;
+    __ubuf__ State* states;
+    __ubuf__ uint8_t* stages;
+    urma::Jetty<kRanks, 1, kDescriptors, kReadDone> queue;
+    uint32_t completions = 0, completed = 0, num_written_wqes = 0;
+    uint32_t active = 0, pending[kWindow]{};
+
+    __aicore__ void select(uint32_t i) {
+        queue.state = states + i;
+        queue.wqe_stages = reinterpret_cast<__ubuf__ uint64_t*>(stages + i * kStride);
+    }
+
+    __aicore__ DispatchReader(__ubuf__ uint8_t* scratch, __gm__ void* channels,
+                             uint32_t rank, uint32_t core, uint32_t members):
+        states(reinterpret_cast<__ubuf__ State*>(scratch)), stages(scratch + kStateBytes),
+        queue(states, reinterpret_cast<__ubuf__ uint64_t*>(stages), Direct ? 1u : rank) {
+        for (uint32_t i = 0; i < kQueues; ++i) {
+            if (Direct && !(members & (1u << i)))
+                continue;
+            select(i);
+            // Mesh tables are indexed by physical A rank. F is local rank 1
+            // and its peer is rank 0 in every two-rank table.
+            if constexpr (Direct)
+                queue.init(reinterpret_cast<__gm__ void*>(asc_load_dev(static_cast<__gm__ uint64_t*>(channels) + i)), core);
+            else
+                queue.init(channels, core + (AFD_DG_URMA_COMBINE ? kNumAICores : 0));
+            const auto q = queue.state;
+            if (q->sq_depth <= kWindow * kDescriptors + 4 || q->cq_depth < kWindow ||
+                q->completed != q->completions) {
+                __asc_aicore::printf("URMA Dispatch invalid queue rank=%u sq=%u cq=%u\n", rank, q->sq_depth, q->cq_depth);
+                trap();
+            }
+        }
+        queue.begin_stage(0);
+    }
+
+    __aicore__ void read(uint32_t peer, uint64_t offset, __gm__ void* dst, uint32_t bytes) {
+        const uint32_t i = Direct ? peer : 0;
+        select(i);
+        const auto q = queue.state;
+        // The rows of different sources may interleave inside the same block.
+        queue.num_written_wqes = q->head - q->committed_head;
+        q->head = queue.read_at(q->head, Direct ? 0 : peer, offset, dst, bytes);
+        active |= 1u << i;
+        ++num_written_wqes;
+    }
+
+    __aicore__ void flush() {
+        pending[completions % kWindow] = active;
+        ++completions;
+        for (uint32_t i = 0; i < kQueues; ++i) {
+            if (!(active & (1u << i)))
+                continue;
+            select(i);
+            const auto q = queue.state;
+            queue.stage_head = q->committed_head;
+            queue.num_written_wqes = q->head - q->committed_head;
+            queue.append_checkpoint(q->head);
+            queue.advance_checkpoint();
+            queue.flush_stage(false);
+        }
+        // One MTE3 credit covers all per-peer descriptor stores for this block.
+        notify<PIPE_MTE3, PIPE_S>(kReadDone);
+    }
+
+    __aicore__ void acquire() {
+        queue.begin_stage(0);
+        num_written_wqes = 0;
+    }
+
+    __aicore__ void commit() {
+        for (uint32_t i = 0; i < kQueues; ++i) {
+            if (active & (1u << i)) {
+                select(i);
+                queue.commit();
+            }
+        }
+        active = 0;
+    }
+
+    __aicore__ uint32_t poll() {
+        if (completed == completions)
+            return completed;
+        auto& mask = pending[completed % kWindow];
+        for (uint32_t i = 0; i < kQueues; ++i) {
+            if (!(mask & (1u << i)))
+                continue;
+            select(i);
+            const uint32_t before = queue.state->completed;
+            if (queue.poll() != before)
+                mask &= ~(1u << i);
+        }
+        if (!mask)
+            ++completed;
+        return completed;
+    }
+};
+#endif
+
 // The communication unit test supplies ready rows and no GEMM producer/consumer.
 // Production launches always instantiate the full pipeline.
-enum class CommPath { Full, DispatchOnly, CombineOnly };
+enum class CommPath { Full, DispatchOnly, CombineOnly, Duplex };
 
-template <uint32_t Group, bool kLowLatency, CommPath path = CommPath::Full, bool kUrmaRead = AFD_DG_URMA_DISPATCH>
+template <uint32_t Group, bool kLowLatency, CommPath path = CommPath::Full, bool kDirect = false>
 __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          float activation_clamp, uint32_t core_idx, layout::SymBuffer sym,
                                          uint32_t selection, uint32_t interleaved, uint64_t step, __gm__ void* channels,
-                                         __gm__ void* writes, __gm__ uint64_t* profile) {
+                                         __gm__ void* writes, __gm__ uint64_t* profile, __gm__ void* read_routes = nullptr) {
+    constexpr bool kUrmaRead = AFD_DG_URMA_DISPATCH;
+    constexpr uint32_t first_stage = !kUrmaRead ? 0 : (kDirect ? 2 : 1);
     constexpr auto& kWorkspace = kF<Group>;
     constexpr uint32_t width = kWorkspace.config.num_ranks;
     GM sources[width];
+    uint32_t attention_mask = 0;
     __gm__ Inbox* inputs[width];
     #pragma unroll
     for (uint32_t m = 0; m < width; ++m) {
         const uint32_t src = member_lane<Group>(selection, m);
-        sources[m] = peer(sym, src / kSlots) + slot_offset(src % kSlots);
+        if constexpr (kDirect) {
+            if (m < member_count<Group>(selection))
+                attention_mask |= 1u << (src / kSlots);
+        }
+        auto base = peer(sym, src / kSlots);
+        if constexpr (!kUrmaRead) {
+            if (read_routes)
+                base = reinterpret_cast<GM>(asc_load_dev(static_cast<__gm__ uint64_t*>(read_routes) + src / kSlots));
+        }
+        sources[m] = base + slot_offset(src % kSlots);
         inputs[m] = inbox<Group>(local_base(sym), src);
     }
     constexpr auto& kConfig = kWorkspace.config;
@@ -479,30 +604,16 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_pull_sf.offset(kNumPullStages), kNumUBAlignmentBytes));
 #if AFD_DG_URMA_DISPATCH
-    // Reuse the MTE pull scratch, separate from epilogue, progress and Combine.
-    // Each remote row consumes two READ descriptors (FP8 and scales).
-    constexpr uint32_t kReadWindow = 4;
-    constexpr uint32_t kReadDescriptors = 2 * ceil_div(BLOCK_M, kNumAICores) + 1;
-    constexpr auto read_state_addr = aligned(ub_pull_token.addr, kNumUBAlignmentBytes);
-    constexpr auto read_wqe_addr = aligned(read_state_addr + sizeof(urma::State<kWorld>), urma::kNumWQEBBBytes);
-    static_assert(read_wqe_addr + kReadDescriptors * urma::kNumWQEBBBytes <= ub_progress_delta.addr);
-#if AFD_DG_DISPATCH_DEDUP
-    // Local cache hits use MTE stages 1 and 2. Stage 0 belongs to the reader.
-    static_assert(read_wqe_addr + kReadDescriptors * urma::kNumWQEBBBytes <= ub_pull_token.offset(1));
-#endif
-    static_assert(kReadWindow <= kConfig.get_num_ring_blocks());
-    const auto reads = reinterpret_cast<__ubuf__ urma::State<kWorld>*>(read_state_addr);
-    urma::Jetty<kWorld, 1, kReadDescriptors, kReadDone> reader(
-        reads, reinterpret_cast<__ubuf__ uint64_t*>(read_wqe_addr), rank_idx, kUrmaRead);
-    if constexpr (kUrmaRead) {
-        reader.init(channels, core_idx + (AFD_DG_URMA_COMBINE ? kNumAICores : 0));
-        if (reads->sq_depth <= kReadWindow * kReadDescriptors + 4 || reads->cq_depth < kReadWindow ||
-            reads->completed != reads->completions) {
-            __asc_aicore::printf("URMA Dispatch invalid queue rank=%u sq=%u cq=%u\n", rank_idx, reads->sq_depth, reads->cq_depth);
-            trap();
-        }
-        reader.begin_stage(reads->head);
-    }
+    using Reader = DispatchReader<kDirect>;
+    constexpr uint32_t kReadWindow = Reader::kWindow;
+    constexpr uint32_t kReadDescriptors = Reader::kDescriptors;
+    constexpr auto read_state_addr = aligned(ub_pull_token.addr, urma::kNumWQEBBBytes);
+    // Reserve separate WQE staging for all four direct peers. Cached MTE
+    // copies retain at least one full stage even with four queues.
+    static_assert(read_state_addr + Reader::kBytes <= ub_pull_token.offset(first_stage));
+    static_assert(first_stage < kNumPullStages && kReadWindow <= kConfig.get_num_ring_blocks());
+    Reader reader(reinterpret_cast<__ubuf__ uint8_t*>(read_state_addr),
+                  kDirect ? read_routes : channels, rank_idx, core_idx, attention_mask);
     uint32_t read_blocks[kReadWindow]{};
 #endif
 #if AFD_DG_URMA_COMBINE
@@ -545,7 +656,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 #if AFD_DG_DISPATCH_DEDUP
     if constexpr (kUrmaRead)
-        notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages - 1>(kPullEmpty, 1);
+        notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages - first_stage>(kPullEmpty, first_stage);
 #endif
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
@@ -611,7 +722,6 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     const auto copy_row = [&](__gm__ float8_e4m3_t* src_data, __gm__ int16_t* src_sf,
                               __gm__ float8_e4m3_t* dst_data, __gm__ int16_t* dst_sf,
                               uint64_t& pull_mark) __aicore__ {
-        constexpr uint32_t first_stage = kUrmaRead ? 1 : 0;
         const uint32_t stage_idx = first_stage + pull.stage_idx;
         pull.stage_idx = (pull.stage_idx + 1) % (kNumPullStages - first_stage);
         wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
@@ -650,15 +760,13 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 #if AFD_DG_URMA_DISPATCH
     constexpr uint32_t cache_sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
     const auto flush_cache_reads = [&]() __aicore__ {
-        reader.append_checkpoint(reads->head);
-        reader.advance_checkpoint();
-        reader.flush_stage();
-        reader.begin_stage(reads->head);
+        reader.flush();
+        reader.acquire();
         reader.commit();
         asc_sync_data_barrier(DSB_DDR);
     };
     const auto retire_cache_read = [&]() __aicore__ {
-        const uint32_t previous = reads->completed;
+        const uint32_t previous = reader.completed;
         comm::wait_until([&]() __aicore__ { return reader.poll() != previous; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
     };
@@ -689,12 +797,12 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 const auto sf = cache_sf + row * kConfig.num_input_sf_pairs;
 #if AFD_DG_URMA_DISPATCH
                 if constexpr (kUrmaRead) {
-                    if (reads->completions - reads->completed >= kReadWindow)
+                    if (reader.completions - reader.completed >= kReadWindow)
                         retire_cache_read();
                     const uint64_t base = slot_offset(lane % kSlots);
-                    reads->head = reader.read_at(reads->head, lane / kSlots,
+                    reader.read(lane / kSlots,
                         base + kA.input.acts.data.offset + token * kHidden, data, kHidden);
-                    reads->head = reader.read_at(reads->head, lane / kSlots,
+                    reader.read(lane / kSlots,
                         base + kA.input.acts.sf.offset + token * cache_sf_bytes, sf, cache_sf_bytes);
                     if (reader.num_written_wqes == kReadDescriptors - 1)
                         flush_cache_reads();
@@ -714,7 +822,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         if constexpr (kUrmaRead) {
             if (reader.num_written_wqes)
                 flush_cache_reads();
-            while (reads->completed != reads->completions)
+            while (reader.completed != reader.completions)
                 retire_cache_read();
         } else
 #endif
@@ -751,10 +859,10 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     const auto advance_dispatch_pull = [&]() __aicore__ {
 #if AFD_DG_URMA_DISPATCH
         if constexpr (kUrmaRead) {
-            // Poll without blocking epilogue or Combine. Each ordered, fenced
-            // completion covers both payloads for one nonempty block on this core.
-            if (reads->completed != reads->completions) {
-                const uint32_t previous = reads->completed;
+            // Poll without blocking epilogue or Combine. Only a complete
+            // block, including both payloads from every source, can publish.
+            if (reader.completed != reader.completions) {
+                const uint32_t previous = reader.completed;
                 auto poll_mark = detail.now();
                 const bool read_done = reader.poll() != previous;
                 detail.lap(poll_mark, FfnDetail::PullPoll);
@@ -768,7 +876,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                     ++read_cq_missing;
                 }
             }
-            if (pull.pool_block_idx == num_routed_m_blocks || reads->completions - reads->completed >= kReadWindow)
+            if (pull.pool_block_idx == num_routed_m_blocks || reader.completions - reader.completed >= kReadWindow)
                 return;
         }
 #endif
@@ -862,9 +970,9 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                     const uint64_t base = slot_offset(lane % kSlots);
                     constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
                     const uint64_t row = src_token_idx;
-                    reads->head = reader.read_at(reads->head, lane / kSlots, base + kA.input.acts.data.offset + row * kConfig.hidden,
+                    reader.read(lane / kSlots, base + kA.input.acts.data.offset + row * kConfig.hidden,
                         dst_data, kConfig.hidden);
-                    reads->head = reader.read_at(reads->head, lane / kSlots, base + kA.input.acts.sf.offset + row * sf_bytes,
+                    reader.read(lane / kSlots, base + kA.input.acts.sf.offset + row * sf_bytes,
                         dst_sf, sf_bytes);
                     detail.lap(pull_mark, FfnDetail::PullRead);
                 } else
@@ -888,13 +996,11 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 #if AFD_DG_URMA_DISPATCH
         if (kUrmaRead && pull.m_idx_in_block >= pull.valid_m) {
             const uint32_t block = num_shared_m_blocks + pull.pool_block_idx;
-            if (reads->head != reads->committed_head) {
-                read_blocks[reads->completions % kReadWindow] = block;
-                reader.append_checkpoint(reads->head);
-                reader.advance_checkpoint();
-                reader.flush_stage();
+            if (reader.num_written_wqes) {
+                read_blocks[reader.completions % kReadWindow] = block;
+                reader.flush();
                 detail.lap(pull_mark, FfnDetail::PullFlush);
-                reader.begin_stage(reads->head);
+                reader.acquire();
                 detail.lap(pull_mark, FfnDetail::PullCredit);
                 reader.commit();
                 detail.lap(pull_mark, FfnDetail::PullCommit);
@@ -1157,7 +1263,11 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             asc_unlock(PIPE_MTE2, stage_idx);
             detail.lap(push_mark, FfnDetail::PushLoad);
 
-            const auto dst = kA.combine_input.get_ptr(width == 1 ? sources[0] : sources[combine_metadata >> 24], static_cast<uint64_t>(combine_m_idx) * kHidden);
+            // A Dispatch mapping must never redirect MTE Combine.
+            const uint32_t member = width == 1 ? 0 : combine_metadata >> 24;
+            const uint32_t lane = member_lane<Group>(selection, member);
+            const auto dst_base = read_routes ? peer(sym, lane / kSlots) + slot_offset(lane % kSlots) : sources[member];
+            const auto dst = kA.combine_input.get_ptr(dst_base, static_cast<uint64_t>(combine_m_idx) * kHidden);
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
             asc_lock(PIPE_MTE3, stage_idx);
@@ -1248,10 +1358,27 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         // Keep the same per-core progress, SQ credits, checkpoints and CQ drains.
         // Kernel completion joins all AIV1s. No task handoff or done tag is needed.
         comm::wait_until([&]() __aicore__ {
-            if constexpr (path == CommPath::DispatchOnly) {
+            if constexpr (path == CommPath::Duplex) {
+                const auto pending = [&]() __aicore__ {
+                    return pull.pool_block_idx < num_routed_m_blocks
+#if AFD_DG_URMA_DISPATCH
+                        || reader.completed != reader.completions
+#endif
+                        ;
+                };
+                if (pending())
+                    advance_dispatch_pull();
+#if AFD_DG_URMA_COMBINE
+                if (push.retired_blocks < num_routed_m_blocks)
+                    advance_combine_push();
+                return !pending() && push.retired_blocks == num_routed_m_blocks;
+#else
+                return false;
+#endif
+            } else if constexpr (path == CommPath::DispatchOnly) {
                 advance_dispatch_pull();
 #if AFD_DG_URMA_DISPATCH
-                if (kUrmaRead && reads->completed != reads->completions)
+                if (kUrmaRead && reader.completed != reader.completions)
                     return false;
 #endif
                 return pull.pool_block_idx == num_routed_m_blocks;
@@ -1284,7 +1411,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 detail.totals[detail.epilogue == 1 ? FfnDetail::Activation : FfnDetail::Linear2] += after_epi - turn;
         }
 #if AFD_DG_URMA_DISPATCH
-        if (pull.pool_block_idx < num_routed_m_blocks || (kUrmaRead && reads->completed != reads->completions))
+        if (pull.pool_block_idx < num_routed_m_blocks || (kUrmaRead && reader.completed != reader.completions))
             advance_dispatch_pull();
 #else
         if (pull.pool_block_idx < num_routed_m_blocks)
@@ -1308,7 +1435,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 #if AFD_DG_URMA_COMBINE
                 if (epi.phase == sched::BlockPhase::kDone && pull.pool_block_idx == num_routed_m_blocks &&
 #if AFD_DG_URMA_DISPATCH
-                    (!kUrmaRead || reads->completed == reads->completions) &&
+                    (!kUrmaRead || reader.completed == reader.completions) &&
 #endif
                     push.pool_block_idx == num_routed_m_blocks && queue->completed != queue->completions) {
                     detail.totals[FfnDetail::DrainOnly] += duration;
@@ -1318,7 +1445,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             }
         }
 #if AFD_DG_URMA_DISPATCH
-        if (pull.pool_block_idx != num_routed_m_blocks || (kUrmaRead && reads->completed != reads->completions))
+        if (pull.pool_block_idx != num_routed_m_blocks || (kUrmaRead && reader.completed != reader.completions))
             return false;
 #endif
 #if AFD_DG_URMA_COMBINE
@@ -1359,11 +1486,33 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     }
 }
 
+// The transport is common to every reader in this launch. Only its
+// endpoint or UB_MEM mapping varies with the AIV1 index.
+template <uint32_t CP, CommPath path>
+__aicore__ inline void run_aiv1(GM buffer, uint32_t count, layout::SymBuffer sym, float clamp,
+                               uint32_t core, uint32_t selection, uint32_t interleaved, uint64_t step,
+                               __gm__ void* channels, __gm__ void* writes, __gm__ uint64_t* profile,
+                               __gm__ void* routes, uint32_t mesh_aivs) {
+#if AFD_DG_URMA_MESH
+    if (core < mesh_aivs) {
+        aiv1_epilogue_comm<CP, false, path, true>(
+            buffer, count, sym.rank_idx, clamp, core, sym, selection, interleaved, step, channels, writes, profile, routes);
+        return;
+    }
+#endif
+#if !AFD_DG_URMA_DISPATCH
+    if (routes && core >= mesh_aivs)
+        routes = static_cast<__gm__ uint64_t*>(routes) + kAttention;
+#endif
+    aiv1_epilogue_comm<CP, false, path>(
+        buffer, count, sym.rank_idx, clamp, core, sym, selection, interleaved, step, channels, writes, profile, routes);
+}
+
 template <uint32_t CP>
 __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ uint64_t* table,
                                                  uint32_t layers, uint64_t step, float clamp,
                                                  __gm__ uint32_t* receipt, uint32_t merge_limit,
-                                                 uint32_t interleaved, __gm__ void* channels, __gm__ void* p1_channels,
+                                                 uint32_t interleaved, __gm__ void* channels, __gm__ void* p1_channels, __gm__ void* dispatch_routes,
                                                  uint32_t mesh_aivs, uint32_t p1_aivs, __gm__ uint64_t* profile) {
     static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
@@ -1413,14 +1562,8 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
         // must take both the queue and its peer credentials from the same bank.
         const bool use_p1 = (core + 1) * p1_aivs / kNumAICores != core * p1_aivs / kNumAICores;
         auto writes = use_p1 ? p1_channels : channels;
-#if AFD_DG_MIXED_DISPATCH
-        if (core < mesh_aivs)
-            aiv1_epilogue_comm<CP, false, CommPath::Full, false>(
-                buffer, count, sym.rank_idx, clamp, core, sym, selection, interleaved, step, channels, writes, profile);
-        else
-#endif
-            aiv1_epilogue_comm<CP, false>(
-                buffer, count, sym.rank_idx, clamp, core, sym, selection, interleaved, step, channels, writes, profile);
+        run_aiv1<CP, CommPath::Full>(buffer, count, sym, clamp, core, selection, interleaved, step,
+                                     channels, writes, profile, dispatch_routes, mesh_aivs);
         if (core == 0) {
             // Input reads and writes to all selected peers have retired. Return each
             // member's original tag, never its group's total or a newer posted tag.

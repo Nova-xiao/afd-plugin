@@ -34,15 +34,17 @@ detects overlapping jobs or loses telemetry.
 Use the same guard and environment. Replace the command after `--` with
 
 ```bash
-python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid --dispatch-transport urma \
   --mesh-aivs 0 8 16 24 32 --active-f 1 2 3 4 --profile off \
   --output build/comm-hybrid
 ```
 
-- Each F uses 32 AIV1s. `--mesh-aivs N` assigns the first N to one-hop
-  UB_MEM reads via MTE. The other 32−N use DG URMA reads over the switch fabric. Both
-  endpoints of the sweep are controls. Any integer from 0 through 32 is
-  valid. Multiple splits run without rebuilding or reconnecting.
+- `--dispatch-transport urma` (default for this test) uses URMA for all
+  readers. Repeat with `--dispatch-transport mte` in a fresh output directory
+  for all-MTE reads. `--mesh-aivs N` assigns the first N readers on each F
+  to Mesh and the remaining 32−N to the P2 switch plane. Compare 0 and 32 with the split
+  at fixed transport. The summary records `dispatch_transport`, `mesh_aivs`
+  and `switched_aivs`. Multiple splits reuse their connections.
 - Run `hybrid` alone. The default matrix includes Dispatch alone, one URMA
   Combine control per peer group and `duplex` for every split. Select
   individual cases with `--directions dispatch` or `--directions duplex`.
@@ -54,9 +56,9 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
   The two rows for a duplex case in `summary.csv` share one event window.
   See [measurement details](../../csrc/npu/deep_gemm/SWEEP.md#mesh-与交换网络混合-dispatch).
 - Use `--profile only` in a fresh directory for UB counters. A configured
-  route alone does not verify physical port traffic. This test requires a
-  direct UB_MEM link on layer index 0, single-port IPC support in HCCL and
-  a switched CTP link on layer index 1. Only the isolated test build requests this mapping.
+  route alone does not verify physical port traffic. The test uses the
+  production reader. MTE needs separate single-path and multipath IPC
+  addresses. URMA uses a separate direct CTP endpoint per A–F pair.
 
 ### URMA Combine across two switch planes
 
@@ -65,7 +67,7 @@ mixed writes and the two-port P1 control. It tests Combine alone and with
 both all-Mesh and half-Mesh Dispatch at the same payload.
 
 ```bash
-python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid --dispatch-transport urma \
   --active-f 1 4 --mesh-aivs 32 16 --combine-p1-aivs 0 4 8 12 32 \
   --iterations 256 --rounds 3 --profile off --output build/comm-planes
 ```
@@ -76,8 +78,8 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
   single-endpoint test. Use `--directions combine` without `--mesh-aivs`
   for writes alone.
 - Keep device order 0–7. The test checks both ends of each switched CTP
-  against `/etc/hccl_rootinfo.json` (override with `--rootinfo`). It requires
-  the first CTP to match P2 and the second to match P1.
+  against `/etc/hccl_rootinfo.json` (override with `--rootinfo`). It matches
+  both endpoint addresses independently of CTP enumeration order.
 - In `report.zip`, read `combine_planes.csv` for the change in write
   bandwidth and time saved against P2 alone at the same F count and read
   split. For `duplex`, elapsed time includes both directions. Inspect

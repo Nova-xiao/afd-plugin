@@ -85,33 +85,37 @@ Python 直接调用 `AsyncMegaBuffer` 和 `precompile_async` 时，可传 `dispa
 
 ## 混合 Dispatch 与双平面 Combine
 
-每张 F 有 32 个 AIV1。两个参数分别决定读取和回写走哪条链路，同一个核可以从 Mesh 读取、向 P1 回写。省略两项时沿用原有传输配置，Native 对照不受影响。
+每张 F 有 32 个 AIV1。两个核数参数分别决定读取和回写走哪条链路，同一个核可以从 Mesh 读取、向 P1 回写。省略两个核数参数时沿用原有传输配置，Native 对照不受影响。
 
 | 运行时参数 | 默认值 | 取值和作用 |
 | --- | --- | --- |
-| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | `auto` 沿用 `AFD_DG_DISPATCH_TRANSPORT`。显式指定 0–32 后，前 N 个核走 Mesh MTE，其余走 URMA P2。0 表示全 URMA，32 表示全 Mesh。 |
+| `AFD_DG_DISPATCH_TRANSPORT` | `mte` | 全部读核统一使用 MTE 或 URMA。 |
+| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | `auto` 沿用原选路。指定 N（0–32）后，前 N 个核走 Mesh，剩余核走交换网络 P2。0 全走 P2，32 全走 Mesh。 |
 | `AFD_DG_COMBINE_P1_AIVS` | `0` | 0 保持原回写路径。1–32 要求 `AFD_DG_COMBINE_TRANSPORT=urma`。N 个核均匀分配到 P1，其余走 P2。8 对应两口和六口的 8/24 分配。 |
 
-显式启用 Mesh 时，通信窗口使用单跳 UB_MEM 映射。显式设置读核数且任一方向使用 URMA，或启用 P1 回写时，从 `/etc/hccl_rootinfo.json`（可用 `AFD_DG_ROOTINFO` 指定）识别 P2 六口端点，启用 P1 时还会核对两口端点。每对 rank 的两端 EID 必须匹配选定平面。拓扑缺失或匹配不唯一会报错。建链配置描述请求的端点，实际端口流量需另采集。
+从 `/etc/hccl_rootinfo.json`（可用 `AFD_DG_ROOTINFO` 指定）匹配交换网络的两端 EID。URMA 使用直连和交换网络两组 UBC_CTP 队列。MTE 通过 UB_MEM 申请 Mesh 单路径与 P2 多路径两组地址。混合 MTE 要求两组地址可区分。用[通信单测](#mesh-与交换网络混合-dispatch)核对实际端口流量。
 
-先按[精度步骤](ASYNC.md#验证混合读取和双平面回写)验证，再执行一次 `bash csrc/npu/deep_gemm/build_sweep.sh`。把输出的 `BS_BUILD` 填入下例。改变比例无需重建扩展。首次切换纯 MTE、纯 URMA 或混合读取时会在计时前准备相应的 FFN 内核。
+先按[精度步骤](ASYNC.md#验证混合读取和双平面回写)验证，再执行一次 `bash csrc/npu/deep_gemm/build_sweep.sh`。把输出的 `BS_BUILD` 填入下例。改变比例无需重建扩展。首次切换传输方式或启用 URMA 直连时会在计时前准备相应的 FFN 内核。
 
 ```bash
 (
     set -e
     export BS_BUILD=/path/from/build_sweep BS_MODES=fanout
     export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_FFN_PROFILE=1
-    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_COMBINE_TRANSPORT=urma
     export AFD_DG_COMBINE_INFLIGHT_GROUPS=1 AFD_DG_DISPATCH_DEDUP=0
-    for pair in auto:0 32:0 32:8 16:0 16:8; do
-        export AFD_DG_DISPATCH_MESH_AIVS="${pair%:*}"
-        export AFD_DG_COMBINE_P1_AIVS="${pair#*:}"
-        bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384 --active-f 1 2 4
+    for transport in urma mte; do
+        export AFD_DG_DISPATCH_TRANSPORT="$transport"
+        for pair in auto:0 0:0 32:0 16:0 16:8; do
+            export AFD_DG_DISPATCH_MESH_AIVS="${pair%:*}"
+            export AFD_DG_COMBINE_P1_AIVS="${pair#*:}"
+            bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384 --active-f 1 2 4
+        done
     done
 )
 ```
 
-`auto:0` 保留旧基线。`32:0`、`32:8`、`16:0`、`16:8` 对应通信单测的四组对照。先固定读核数看回写收益，再固定回写比例看读取收益。对照各次 `stats/fanout.csv` 和 `stats/ffn_pipeline.csv`，同时检查耗时和 AIC 等待。详细打点只采样 0 号 AIV1，混合模式下它走 Mesh。常规 `cp1`、`cp2`、`cp4` 扫描同样支持这两个参数。不同分配比例的归档应分别汇总。
+`auto:0` 保留该传输方式的默认选路。固定回写为 P2，对比 `0:0`、`32:0` 和 `16:0`，再用 `16:8` 单独观察双平面回写收益。核对 `stats/fanout.csv` 和 `stats/ffn_pipeline.csv` 的耗时及 AIC 等待。详细打点只采样 0 号 AIV1，混合读取时该核走 Mesh。常规 `cp1`、`cp2`、`cp4` 同样支持这两个参数。不同分配比例的归档应分别汇总。
 
 ## 调整 URMA Combine 在途组数
 
@@ -213,17 +217,17 @@ python3 -m tests.npu.mega_comm_topology --urma both \
 
 ### Mesh 与交换网络混合 Dispatch
 
-这组单测用于判断同一张 A 供数时，混合读取能否缩短 Dispatch，以及加入 URMA Combine 后收益能否保留。只改独立测试构建，端到端和生产算子继续使用原路径。
+这组单测用于判断同一张 A 供数时，混合读取能否缩短 Dispatch，以及加入 URMA Combine 后收益能否保留。复用正式算子的建链和读写循环。
 
 在仓库根目录加载 `env.sh`，沿用本节的八卡独占保护。将保护命令中 `--` 后的部分替换为下列命令。输出使用新目录。
 
 ```bash
-python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid --dispatch-transport urma \
   --active-f 1 2 3 4 --mesh-aivs 0 8 16 24 32 \
   --profile off --output build/comm-hybrid
 ```
 
-`hybrid` 单独运行。每张 F 固定使用 32 个 AIV1。`--mesh-aivs N` 取 0 到 32 的整数，一次可以传多个值。核号小于 N 的 AIV1 走 MTE 直连，其余走 URMA 交换网络。每个核仍处理每块中自己的 8 行，改变比例只切换读路径，数据量和行号保持不变。所有比例共享同一批连接和已编译的核函数。默认扫描 0、8、16、24、32，两个端点分别为全 URMA 和全 Mesh。
+`hybrid` 表示在同一种传输方式内划分链路。`--dispatch-transport urma`（通信单测默认）和 `--dispatch-transport mte` 分别运行，输出到不同目录。每张 F 的前 N 个 AIV1 走 Mesh，剩余 32−N 个走交换网络 P2。`--mesh-aivs` 默认扫描 0、8、16、24、32。每个核仍负责完整 M 块中的 8 行，所有比例复用启动时建立的连接。核对 `hybrid.csv` 的 `dispatch_transport`、`mesh_aivs` 和 `switched_aivs`。
 
 | `--directions` | Dispatch | Combine |
 |---|---|---|
@@ -231,9 +235,9 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
 | `combine` | 关闭 | 全部 32 个 AIV1 用 URMA 写回，每组 F 按回写比例各测一次 |
 | `duplex` | 逐个比例拉取 FP8 和 scale | 同一批 32 个 AIV1 同时推进 URMA 回写 |
 
-默认三项都测。加 `--plan-only` 可离线检查组合。并发时预填独立的 BF16 输出和回写地址，同一个核函数内每轮先推进读取，再推进回写，每个方向每轮最多两行。读写使用独立的 URMA 队列，某一侧等回执时另一侧可继续。两个方向完成后才结束计时，逐字节校验两个输入缓冲区和 A0 的回写结果。这里不模拟 GEMM 产生输出的节奏。
+默认三项都测。加 `--plan-only` 可离线检查组合。并发时预填独立的 BF16 输出和回写地址，同一个核函数内每轮先推进读取，再推进回写，每个方向每轮最多两行。URMA 读写使用独立队列，MTE 读取使用独立映射。两个方向完成后才结束计时，逐字节校验两个输入缓冲区和 A0 的回写结果。这里不模拟 GEMM 产生输出的节奏。
 
-- **选路。** 测试要求网络层索引 0 有一跳 UB_MEM，指定 `pathMode=1`，并要求索引 1 的首个 UBC_CTP 链路经过交换网络（跳数大于 1）。URMA 仍选 DG 的首个 UBC_CTP 端点，本次八卡环境对应六端口平面。需要支持单路径的 HCCL 头文件和运行时。另起目录用 `--profile only` 查看 `ports.csv` 中 A0 的 TX 和 RX，结合拓扑探测确认物理流量。关闭采样时只报告有效数据带宽。
+- **选路。** URMA Mesh 使用单跳 UBC_CTP，P2 使用交换网络六口端点。MTE Mesh 请求 `pathMode=1`，P2 请求 `pathMode=2`。两条路径返回相同地址时，拆分 MTE 读取会报错。另起目录用 `--profile only` 查看 `ports.csv` 中 A0 的 TX 和 RX，核实实际流量。
 - **先看单向。** `report.zip` 内的 `hybrid.csv` 按 F 组合、读核分配和采样模式匹配三组实验。比较 `dispatch_us` 与两端的纯路径结果，再比较 `duplex_us`。只有三项齐全时才生成对应对照行。若只测单项，查看 `summary.csv`。
 - **再看并发。** `serial_over_duplex` 为两次独立耗时之和除以并发耗时，越大表示相对串行节省越多。`duplex_over_slower` 为并发耗时除以两个独立耗时的较大值，接近 1 表示整轮用时接近单独跑较慢的一项。两者都包含投递开销和尾部等待。
 - **带宽口径。** 同一 `duplex` 样本在 `summary.csv` 和 `rounds.csv` 按方向各占一行。分子分别为每张 F 读 123.75 MiB 和写 240 MiB 乘活跃 F 数，分母共用最慢 F 完成双向工作的单次用时。两行耗时只计一次。两项速率按固定字节比变化，代表整轮有效吞吐。判断哪个方向受影响时还要对照独立测试和端口采样。`min_overlap_pct` 仅衡量多张 F 的计时窗口重合程度。
@@ -243,14 +247,14 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
 在同一个 1A4F 任务中，单独测回写能看到两组端口合用的带宽收益，加入 Dispatch 后再看两项工作能否更早完成。1A1F 作对照。沿用上文八卡独占保护，将 `--` 后的部分替换为以下命令。
 
 ```bash
-python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid --dispatch-transport urma \
   --active-f 1 4 --mesh-aivs 32 16 --combine-p1-aivs 0 4 8 12 32 \
   --iterations 256 --rounds 3 --profile off --output build/comm-planes
 ```
 
 - **分配回写。** `--combine-p1-aivs N` 将每张 F 的 32 个 AIV1 中的 N 个分配给平面 1（两口），其余使用平面 2（六口）。取值 0 到 32。取 8 时，每四个核中有一个走平面 1，按端口数分配负载。取 32 可单独检查两口路径。脚本自动补上 0 作为六口基线。省略参数时沿用原单端点实现。
-- **独立控制读取。** `--mesh-aivs 32 16` 分别测试全 Mesh 读取和一半 Mesh、一半交换网络读取。URMA 读取固定走平面 2。每个核仍处理每块中相同的 8 行，每张 F 回写 240 MiB。只测回写时用 `--directions combine` 并去掉 `--mesh-aivs`。将并发数改为 `--active-f 1 2 3 4` 可覆盖四种并发数。
-- **建链。** 保持设备顺序 0–7。单测用 `/etc/hccl_rootinfo.json`（可用 `--rootinfo` 指定）核对每对 rank 的两条 CTP 链路，两端 EID 须依次匹配平面 2、平面 1，否则报错。两个端点分别注册同一块 DG 通信内存。平面 2 保留原来的读写队列，平面 1 增加 32 条写队列。每个核从所选平面的表中取得队列和远端访问信息。所有比例复用同一批连接，建链时间不计入通信耗时。
+- **独立控制读取。** `--mesh-aivs 32 16` 分别测试全 Mesh 读取和一半 Mesh、一半交换网络读取。两组读核统一使用 `--dispatch-transport` 指定的方式。每个核仍处理每块中相同的 8 行，每张 F 回写 240 MiB。只测回写时用 `--directions combine` 并去掉 `--mesh-aivs`。将并发数改为 `--active-f 1 2 3 4` 可覆盖四种并发数。
+- **建链。** 保持设备顺序 0–7。单测用 `/etc/hccl_rootinfo.json`（可用 `--rootinfo` 指定）核对每对 rank 的两条 CTP 链路，按两端 EID 匹配平面 2、平面 1，与枚举顺序无关。两个端点分别注册同一块 DG 通信内存。平面 2 保留原来的读写队列，平面 1 增加 32 条写队列。每个核从所选平面的表中取得队列和远端访问信息。所有比例复用同一批连接，建链时间不计入通信耗时。
 - **判断收益。** 先看 `report.zip` 中 `combine_planes.csv` 的 `combine` 行，再看 `duplex` 行。同一批 F、同一读取比例下，以六口基线为参照。`time_saved_pct` 为耗时降幅，`bandwidth_gain_pct` 为有效回写带宽增幅，正值表示改善。并发组用两方向均完成的时间计速。用 `hybrid.csv` 对照各自的独立耗时，检查 `issues.txt` 和逐轮波动。要验证物理端口流量，在新目录用 `--profile only` 采集 A0 的 RX。
 
 ### 同一对端点下的 MTE 多路径与 URMA 对照

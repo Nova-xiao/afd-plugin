@@ -218,11 +218,12 @@ Native 各 rank 仍受每卡 MBT 约束。
 
 ## 混合 Dispatch 与双平面 Combine
 
-每张 F 的 32 个 AIV1 分别选择读、写链路。两项配置独立生效。建议先测 `16:8`，即 16 个核从 Mesh 读取，16 个核从 P2 读取，回写时 8 个核使用 P1，24 个核使用 P2。
+每张 F 的 32 个 AIV1 分别选择读、写链路。两项配置独立生效。同一次 Dispatch 的 32 个核统一使用 `AFD_DG_DISPATCH_TRANSPORT`。建议先测 `16:8`，即 16 个核从 Mesh 读取，16 个核从 P2 读取，回写时 8 个核使用 P1，24 个核使用 P2。
 
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | 沿用 `AFD_DG_DISPATCH_TRANSPORT`。指定 0–32 后按核数覆盖原选择。0 全走 URMA P2，32 全走单跳 Mesh MTE，中间值使用两种方式。 |
+| `AFD_DG_DISPATCH_TRANSPORT` | `mte` | 全部读核统一使用 MTE 或 URMA。 |
+| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | `auto` 沿用原选路。指定 N（0–32）后，前 N 个核走 Mesh，剩余核走交换网络 P2。0 全走 P2，32 全走 Mesh。 |
 | `AFD_DG_COMBINE_P1_AIVS` | `0` | 0 保留原路径。设为 1–32 前先启用 URMA Combine。指定数量的 AIV1 走两口平面 P1，其余走六口平面 P2。 |
 
 升级后重建一次 VA035 扩展。请确认容器内能读取 `/etc/hccl_rootinfo.json`，也可将 `AFD_DG_ROOTINFO` 设为容器内的实际路径。开启 P1 时会额外创建 32 条回写队列，两个平面通过不同的 TCPStore 键交换监听端口。切换配置后运行 `full` 完成精度检查和校准，再单独运行 `benchmark`。
@@ -233,20 +234,25 @@ Native 各 rank 仍受每卡 MBT 约束。
     unset DP_INPUT_LENS DP_BATCH_SIZES
     export AFD_MAX_MBT=32768 AFD_MBT=32768 INPUT_LEN=4096
     export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_MERGE_LIMIT=4
-    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_COMBINE_TRANSPORT=urma
     export AFD_DG_FFN_PROFILE=0 AFD_DG_LAYER_TIMING=0 AFD_DG_DISPATCH_DEDUP=0
     export AFD_DG_COMBINE_INFLIGHT_GROUPS=1
     bash afd_va035_offline.sh build
-    for pair in auto:0 32:0 32:8 16:0 16:8; do
-        export AFD_DG_DISPATCH_MESH_AIVS="${pair%:*}"
-        export AFD_DG_COMBINE_P1_AIVS="${pair#*:}"
-        bash afd_va035_offline.sh full
-        bash afd_va035_offline.sh benchmark
+    for transport in urma mte; do
+        export AFD_DG_DISPATCH_TRANSPORT="$transport"
+        for pair in auto:0 0:0 32:0 16:0 16:8; do
+            export AFD_DG_DISPATCH_MESH_AIVS="${pair%:*}"
+            export AFD_DG_COMBINE_P1_AIVS="${pair#*:}"
+            bash afd_va035_offline.sh full
+            bash afd_va035_offline.sh benchmark
+        done
     done
 )
 ```
 
-对照各次 `summary.json` 的 `input_tps`。`auto:0` 是原路径，`32:0` 单独检验显式 Mesh 映射，`32:8` 和 `16:0` 分别检验双平面回写与混合读取，`16:8` 检验组合收益。核对 `dispatch_mesh_aivs`（自动模式记录为 `null`）、`combine_p1_aivs` 和 `dispatch_transport`（混合时为 `hybrid`）。需要诊断时再启用 `AFD_DG_FFN_PROFILE=2`。详细打点采样的 0 号 AIV1 在混合模式下从 Mesh 读取，不能代表 URMA 读核。
+对照各次 `summary.json` 的 `input_tps`。先在同一种传输方式内对比默认选路、全 P2、全 Mesh 和各半分配，再固定读核数比较两种传输方式。`16:8` 对 `16:0` 单独检验双平面回写。核对 `dispatch_transport`（始终为 `mte` 或 `urma`）、`dispatch_mesh_aivs`（自动模式为 `null`）和 `combine_p1_aivs`。详细打点只采样 0 号 AIV1，混合读取时该核走 Mesh。
+
+旧版本的 `16:8` 同时用了 MTE 和 URMA 读取。升级后同一比例会在所选传输方式内分配链路。MTE 要求运行时为两条链路返回独立的 IPC 地址。URMA 要求每对 A–F 都能建立单跳直连。建议先用[通信单测](../../../csrc/npu/deep_gemm/SWEEP.md#mesh-与交换网络混合-dispatch)核对端口流量。
 
 ## 调整 URMA Combine 在途组数
 

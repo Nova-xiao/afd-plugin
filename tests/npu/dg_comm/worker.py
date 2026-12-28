@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import csv
 import ctypes as ct
-import hashlib
 import importlib
 import json
 import os
@@ -221,16 +220,28 @@ def run(build: Path, folder: Path, rank: int) -> None:
             os.environ["DG_TEST_IPC_LAYER"] = str(layer)
             for peer, order in enumerate(orders):
                 os.environ[f"DG_TEST_IPC_ORDER_{peer}"] = str(order)
-    # Duplex uses the original dual-URMA layout: queues 0..31 for writes,
-    # 32..63 for reads. A single-direction case only needs the first bank.
     hybrid = mode == "HYBRID"
-    # The link sweep installs its own mappings and queues, independent of
-    # any production split exported by the enclosing benchmark shell.
     os.environ.pop("AFD_DG_DISPATCH_MESH_AIVS", None)
     os.environ.pop("AFD_DG_COMBINE_P1_AIVS", None)
+    mesh_setup = None
+    p1_setup = 0
+    if hybrid:
+        os.environ["AFD_DG_ROOTINFO"] = spec["rootinfo"]
+        # Register the union of routes in the sweep once. Each timed kernel
+        # then selects the requested number of readers/writers per link.
+        splits = {c["mesh_aivs"] for c in spec["cases"]} - {None}
+        p1_setup = max(c["combine_p1_aivs"] or 0 for c in spec["cases"])
+        if spec["dispatch_transport"] == "urma":
+            mesh_setup = max(splits, default=0)
+        elif splits:
+            mesh_setup = (
+                next(iter(splits)) if len(splits) == 1 else dg._C._comm_readers // 2
+            )
     owner = dg.AsyncMegaBuffer(
         dist.group.WORLD,
-        dispatch_transport="urma" if hybrid else "mte",
+        dispatch_transport=spec["dispatch_transport"] if hybrid else "mte",
+        dispatch_mesh_aivs=mesh_setup,
+        combine_p1_aivs=p1_setup,
         dispatch_dedup=False,
         combine_transport="urma"
         if (mode == "URMA" and not matched) or hybrid
@@ -277,38 +288,13 @@ def run(build: Path, folder: Path, rank: int) -> None:
             )
         fence("path-ready")
 
-    secondary = None
-    if "combine_planes" in spec:
-        planes = spec["combine_planes"]
-
-        def verify(peer: int, order: int, src: bytes, dst: bytes) -> None:
-            for device, eid in ((rank, src), (peer, dst)):
-                expected = planes[device][order]
-                if hashlib.sha256(eid).hexdigest()[:12] != expected["eid"]:
-                    raise RuntimeError(
-                        f"Rank {device} CTP {order} does not match layer 1 plane "
-                        f"{expected['plane']} in rootinfo. Check device order and EIDs."
-                    )
-
-        def exchange(port: int) -> list[int]:
-            store.set(f"p1/{rank}", str(port))
-            return [int(store.get(f"p1/{i}")) for i in range(WORLD)]
-
-        backend = dist.group.WORLD._get_backend(torch.device("npu"))
-        secondary = dg._C._comm_secondary(
-            owner.endpoint, backend.get_hccl_comm_name(rank), exchange, verify
-        )
-        fence("p1-ready")
-        if not rank:
-            print("Verified switched P2/P1 endpoint pairs on all ranks", flush=True)
-
     kernels = {}
     if not ccu and rank >= 4:
         for case in spec["cases"]:
             direction = case["direction"]
             if rank in case["peers"] and direction not in kernels:
                 kernels[direction] = dg._C._comm_prepare(
-                    owner.endpoint, direction, hybrid, secondary
+                    owner.endpoint, direction, hybrid
                 )
 
     def issue(
@@ -398,10 +384,9 @@ def run(build: Path, folder: Path, rank: int) -> None:
             for peer in range(4, WORLD):
                 writer.writerows(json.loads(store.get(f"events/{peer}")))
     fence("close")
-    # Drop the second registration while the shared window is still live.
+    # Drop any matched-path queues before releasing the shared window.
     kernels.clear()
     banks.clear()
-    del secondary
     if ccu:
         ccu.close()
 

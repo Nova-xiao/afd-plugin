@@ -120,7 +120,7 @@ class AivRoutes(NamedTuple):
     p1: int
 
     @property
-    def explicit_ctp(self) -> bool:
+    def explicit_plane(self) -> bool:
         return self.p1 > 0 or (
             self.mesh is not None and (self.mesh < 32 or self.combine == "urma")
         )
@@ -149,7 +149,6 @@ def aiv_routes(
     key = "AFD_DG_DISPATCH_MESH_AIVS"
     if dispatch_mesh_aivs is not None or os.environ.get(key, "auto") != "auto":
         mesh = count(key, dispatch_mesh_aivs, "auto")
-        dispatch = "mte" if mesh == 32 else "urma" if mesh == 0 else "hybrid"
     p1 = count("AFD_DG_COMBINE_P1_AIVS", combine_p1_aivs, "0")
     if p1 and combine != "urma":
         raise ValueError("Positive AFD_DG_COMBINE_P1_AIVS requires URMA Combine")
@@ -158,11 +157,11 @@ def aiv_routes(
 
 def switched_eids(routes: AivRoutes) -> tuple[list[bytes], list[bytes]]:
     """Resolve plane membership by address, independent of rank or link order."""
-    if not routes.explicit_ctp:
+    if not routes.explicit_plane:
         return [], []
     path = Path(os.environ.get("AFD_DG_ROOTINFO", "/etc/hccl_rootinfo.json"))
     root = json.loads(path.read_bytes())
-    # A pure P2 read requires only the six-port endpoints.
+    # Both UB_MEM and UBC_CTP select P2 by its six-port EIDs.
     expected = {"2": 6}
     if routes.p1:
         expected["1"] = 2
@@ -205,7 +204,7 @@ def switched_eids(routes: AivRoutes) -> tuple[list[bytes], list[bytes]]:
             )
     if len(planes["2"]) < ATTENTION + OWNERS:
         raise ValueError(f"Missing DG endpoints in {path}")
-    return planes["2"], planes["1"]
+    return sorted(planes["2"]), sorted(planes["1"])
 
 
 class Inputs(NamedTuple):
@@ -372,13 +371,20 @@ class AsyncMegaBuffer:
         )
         self.endpoint.set_combine_inflight_groups(self.combine_inflight_groups)
         self.endpoint.interleaved = source_order == "interleaved"
-        if routes.dispatch != "mte" or transport == "urma":
+        switched_read = dispatch == "urma" and routes.mesh != 32
+        if switched_read or transport == "urma":
             self.endpoint.init_urma(
                 self._exchange_ports,
-                routes.dispatch != "mte",
+                dispatch == "urma",
                 transport == "urma",
                 p2_eids,
             )
+        if dispatch == "urma" and routes.mesh:
+            self.endpoint.init_mesh(
+                lambda r, port: self._exchange_ports(port, f"mesh/{r}")
+            )
+        elif dispatch == "mte" and routes.mesh is not None:
+            self.endpoint.init_mte(p2_eids if routes.mesh < 32 else [])
         if routes.p1:
             self.endpoint.init_p1(
                 lambda port: self._exchange_ports(port, "p1"), p1_eids, routes.p1

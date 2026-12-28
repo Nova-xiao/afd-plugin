@@ -5,9 +5,7 @@
 #include <pybind11/pybind11.h>
 #include <torch/python.h>
 #include <deep_jit/python_api.hpp>
-#if __has_include("hybrid_routes.hpp")
-#include "hybrid_routes.hpp"
-#elif __has_include("matched_routes.hpp")
+#if __has_include("matched_routes.hpp")
 #include "matched_routes.hpp"
 #endif
 #include "apis/runtime.hpp"
@@ -53,65 +51,16 @@ static std::shared_ptr<UrmaChannels> path_channels(
 }
 #endif
 
-#if __has_include("hybrid_routes.hpp")
-// The default table was registered by AsyncMegaBuffer on the first CTP.
-// Register the same DG window on the other endpoint, with independent
-// listen ports, remote credentials, and one send queue per AIV1.
-static std::shared_ptr<UrmaChannels> secondary_plane(
-        Endpoint& ep, const std::string& group, const UrmaChannels::ExchangePorts& exchange,
-        const pybind11::function& verify) {
-    DJ_HOST_ASSERT(ep.urma_dispatch && ep.urma_combine && ep.channels);
-    HcclComm comm{};
-    DG_HCCL_CHECK(HcclCommGetHandleWithName(group.c_str(), &comm));
-    auto pick = [&](uint32_t peer, const CommLink* paths, uint32_t count) {
-        const CommLink* secondary = nullptr;
-        uint32_t found = 0;
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto& link = paths[i];
-            if (link.linkAttr.linkProtocol != COMM_PROTOCOL_UBC_CTP)
-                continue;
-            DJ_HOST_ASSERT(link.linkAttr.hop > 1 && found < 2);
-            auto eid = [](const EndpointDesc& desc) {
-                const auto& addr = desc.commAddr;
-                DJ_HOST_ASSERT(addr.type == COMM_ADDR_TYPE_EID || addr.type == COMM_ADDR_TYPE_IP_V6);
-                return pybind11::bytes(reinterpret_cast<const char*>(addr.eid), 16);
-            };
-            // Fail closed on an unexpected graph, including reversed planes.
-            verify(peer, found, eid(link.srcEndpointDesc), eid(link.dstEndpointDesc));
-            if (++found == 2)
-                secondary = &link;
-        }
-        DJ_HOST_ASSERT(secondary != nullptr, "Missing second switched CTP to rank {}", peer);
-        return *secondary;
-    };
-    uint32_t *layers = nullptr, count = 0;
-    DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &count));
-    DJ_HOST_ASSERT(count > 1);
-    std::vector<CommLink> selected(kWorld);
-    for (uint32_t peer = 0; peer < kWorld; ++peer) {
-        if (peer == ep.rank) continue;
-        CommLink* links = nullptr;
-        uint32_t n = 0;
-        DG_HCCL_CHECK(HcclRankGraphGetLinks(comm, layers[1], ep.rank, peer, &links, &n));
-        selected[peer] = pick(peer, links, n);
-    }
-    return std::make_shared<UrmaChannels>(
-        comm, ep.handle.registration->buffer, kBytes, ep.rank, kWorld, kNumAICores,
-        "dg_comm_combine_p1", exchange, selected);
-}
-#endif
-
 static std::string source(const std::string& direction, bool urma, bool hybrid) {
     const bool dispatch = direction != "combine";
-    const bool mixed_reads = hybrid && dispatch;
+    const bool writes = direction != "dispatch" && (hybrid || urma);
     DJ_HOST_ASSERT(direction == "combine" || direction == "dispatch" ||
                    (hybrid && direction == "duplex"));
     return fmt::format(R"(
 #define AFD_DG_DISPATCH_DEDUP 0
 #define AFD_DG_URMA_DISPATCH {}
 #define AFD_DG_URMA_COMBINE {}
-#define AFD_DG_MIXED_DISPATCH 0
-#define DG_COMM_MIXED {}
+#define AFD_DG_URMA_MESH {}
 #define AFD_DG_FFN_PROFILE 0
 #define AFD_DG_DISPATCH_ROWS_PER_STEP 2
 #define AFD_DG_COMBINE_ROWS_PER_STEP 2
@@ -119,20 +68,9 @@ static std::string source(const std::string& direction, bool urma, bool hybrid) 
 #include <deep_gemm/async_mega_ffn.hpp>
 
 namespace deep_gemm::mega_moe::async_mega_ffn {{
-#if DG_COMM_MIXED
-#define aiv1_epilogue_comm urma_rows
-#include <deep_gemm/hybrid_loop.hpp>
-#undef aiv1_epilogue_comm
-#undef AFD_DG_URMA_DISPATCH
-#define AFD_DG_URMA_DISPATCH 0
-#define aiv1_epilogue_comm mesh_rows
-#include <deep_gemm/hybrid_loop.hpp>
-#undef aiv1_epilogue_comm
-#endif
-
 template <CommPath path>
 __global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* channels, uint32_t mesh_aivs,
-                                          __gm__ void* plane1, uint32_t p1_aivs) {{
+                                          __gm__ void* plane1, uint32_t p1_aivs, __gm__ void* routes) {{
     asc_init();
     if ASCEND_IS_AIC {{
         return;
@@ -144,40 +82,34 @@ __global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* c
         // AIV1 writes via P1. Each core keeps its original rows and queue ID.
         const bool use_p1 = (core + 1) * p1_aivs / kNumAICores != core * p1_aivs / kNumAICores;
         auto writes = use_p1 ? plane1 : channels;
-#if DG_COMM_MIXED
-        if (core < mesh_aivs)
-            mesh_rows<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, writes, nullptr);
-        else
-            urma_rows<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, writes, nullptr);
-#else
-        aiv1_epilogue_comm<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, writes, nullptr);
-#endif
+        run_aiv1<1, path>(base, kCapacity, sym, 0.0f, core, 0, 0, 0, channels, writes, nullptr,
+                          path == CommPath::CombineOnly ? nullptr : routes, mesh_aivs);
     }}
 }}
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&dg_comm_rows<CommPath::{}>);
 }}
 }}
-)", int(dispatch && urma), int(direction != "dispatch" && urma), int(mixed_reads),
-        dispatch ? "DispatchOnly" : "CombineOnly");
+)", int(dispatch && urma), int(writes), int(hybrid && dispatch && urma),
+        direction == "duplex" ? "Duplex" : dispatch ? "DispatchOnly" : "CombineOnly");
 }
 
-static pybind11::cpp_function prepare(Endpoint& ep, const std::string& direction, bool hybrid,
-                                      const std::shared_ptr<UrmaChannels>& secondary) {
+static pybind11::cpp_function prepare(Endpoint& ep, const std::string& direction, bool hybrid) {
     DJ_HOST_ASSERT(ep.rank >= kAttention && ep.width == 1);
-    DJ_HOST_ASSERT(!hybrid || (ep.urma_dispatch && ep.urma_combine));
-    const auto kernel = jit->compile("dg_comm_rows", source(direction, ep.channels != nullptr, hybrid));
+    DJ_HOST_ASSERT(!hybrid || ep.urma_combine);
+    const bool urma = hybrid ? ep.urma_dispatch : ep.channels != nullptr;
+    const auto kernel = jit->compile("dg_comm_rows", source(direction, urma, hybrid));
     const auto stream = get_current_npu_stream();
     const auto sym = ep.address();
     // Resolve the JIT cache and stream before the timing events. Retain the
     // root tensor so the mapped peer offsets and queue lease stay live.
     return pybind11::cpp_function([kernel, stream, sym, channels = ep.channels,
-                                   lease = ep.handle.buffer, secondary](int repeats, uint32_t mesh_aivs, uint32_t p1_aivs) {
+                                   lease = ep.handle.buffer, plane1 = ep.p1_channels,
+                                   routes = ep.handle.registration->dispatch_routes](int repeats, uint32_t mesh_aivs, uint32_t p1_aivs) {
         DJ_HOST_ASSERT(lease.defined() && repeats > 0 && mesh_aivs <= kNumAICores);
-        DJ_HOST_ASSERT(p1_aivs <= kNumAICores && (!p1_aivs || secondary));
-        void* plane1 = secondary ? secondary->device_channels : nullptr;
+        DJ_HOST_ASSERT(p1_aivs <= kNumAICores && (!p1_aivs || plane1));
         for (int i = 0; i < repeats; ++i)
-            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, channels, mesh_aivs, plane1, p1_aivs);
+            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, channels, mesh_aivs, plane1, p1_aivs, routes);
     });
 }
 
@@ -213,10 +145,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_jit::register_python_api(m, jit);
     m.def("_comm_buffer", [](mega_moe::split::Endpoint& ep) { return ep.handle.buffer; });
     m.def("_comm_offsets", &offsets);
+    m.attr("_comm_readers") = kNumAICores;
     pybind11::class_<UrmaChannels, std::shared_ptr<UrmaChannels>>(m, "_CommPlane", pybind11::module_local());
-#if __has_include("hybrid_routes.hpp")
-    m.def("_comm_secondary", &secondary_plane);
-#elif __has_include("matched_routes.hpp")
+#if __has_include("matched_routes.hpp")
     m.def("_comm_candidates", &matched::candidates);
     m.def("_comm_path_channels", &path_channels);
 #endif

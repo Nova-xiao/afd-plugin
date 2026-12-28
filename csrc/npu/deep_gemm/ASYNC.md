@@ -49,17 +49,20 @@ unset AFD_DG_DISPATCH_TRANSPORT AFD_DG_COMBINE_TRANSPORT
 
 ## 验证混合读取和双平面回写
 
-升级后重新构建一次。以下命令对照相同输入和权重的逐元素结果。先用 `auto 0` 跑原路径，再分别启用双平面回写、混合读取和两者的组合。每轮保留独立的 `cp_metrics.zip`，核对 `equal_summary.json` 中的 `dispatch_mesh_aivs`、`combine_p1_aivs` 和 `dispatch_transport`。
+升级后重新构建一次。以下命令对照相同输入和权重的逐元素结果。对 URMA 和 MTE 各测试默认选路、全 P2、全 Mesh 和拆分读取。固定 16 个 Mesh 读核后加入 P1 回写。每轮保留独立的 `cp_metrics.zip`，核对 `equal_summary.json` 中的 `dispatch_mesh_aivs`、`combine_p1_aivs` 和 `dispatch_transport`。
 
 ```bash
 (
     set -e
-    export AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_COMBINE_TRANSPORT=urma
     bash csrc/npu/deep_gemm/build_async.sh
-    for pair in auto:0 auto:8 16:0 16:8; do
-        export AFD_DG_DISPATCH_MESH_AIVS="${pair%:*}"
-        export AFD_DG_COMBINE_P1_AIVS="${pair#*:}"
-        bash csrc/npu/deep_gemm/compare_cp.sh
+    for transport in urma mte; do
+        export AFD_DG_DISPATCH_TRANSPORT="$transport"
+        for pair in auto:0 0:0 32:0 16:0 16:8; do
+            export AFD_DG_DISPATCH_MESH_AIVS="${pair%:*}"
+            export AFD_DG_COMBINE_P1_AIVS="${pair#*:}"
+            bash csrc/npu/deep_gemm/compare_cp.sh
+        done
     done
 )
 ```

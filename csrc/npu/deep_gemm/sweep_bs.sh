@@ -81,7 +81,7 @@ if [[ $AFD_DG_COMBINE_P1_AIVS != 0 && ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma ]
     exit 2
 fi
 if [[ $AFD_DG_DISPATCH_MESH_AIVS != auto || $AFD_DG_COMBINE_P1_AIVS != 0 ]]; then
-    grep -q '^FFN_AIV_ROUTES_OK' "$root/offline.log" || {
+    grep -q '^FFN_DISPATCH_LINKS_OK' "$root/offline.log" || {
         echo 'Rebuild BS_BUILD with build_sweep.sh for DG AIV routes' >&2
         exit 1
     }

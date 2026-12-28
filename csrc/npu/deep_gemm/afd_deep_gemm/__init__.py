@@ -129,12 +129,12 @@ def precompile_async(
             _ROOT,
             arch,
             attn_ranks_per_dp,
-            routes.dispatch != "mte",
+            routes.dispatch == "urma",
             transport == "urma",
             profile_level(),
             *rows,
             selected_combine_groups(transport, combine_inflight_groups),
             selected_dedup(dispatch_dedup),
-            routes.dispatch == "hybrid",
+            routes.dispatch == "urma" and bool(routes.mesh),
         ).items()
     }

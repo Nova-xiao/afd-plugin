@@ -147,3 +147,6 @@ for DeepSeek V4.1 Flash with split DeepGEMM, two A slots and one FFN stream. The
 do not exercise the VA035 offline worker. The [offline workload controls](../configuration.md#va035-offline-flash-experiment)
 set a common Attention token capacity before DBO and a separate scheduling
 limit per DP. Each stage receives its own ticket after the DBO handoff.
+The [Dispatch link sweep](../../recipe/npu/va035/README.md#混合-dispatch-与双平面-combine)
+selects one transport for all reads and splits the readers between Mesh and
+the P2 switch plane independently of the URMA Combine plane split.

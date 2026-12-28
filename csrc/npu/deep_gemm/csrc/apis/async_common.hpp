@@ -37,6 +37,17 @@ struct Endpoint {
         urma_combine = combine;
     }
 
+    void init_mesh(const std::function<std::vector<uint16_t>(uint32_t, uint16_t)>& exchange) {
+        DJ_HOST_ASSERT(layers.empty() && mesh_aivs && (urma_dispatch || mesh_aivs == kNumAICores));
+        handle.registration->init_mesh_reads(kAttention, mesh_aivs, exchange);
+        urma_dispatch = true;
+    }
+
+    void init_mte(const std::vector<std::string>& eids) {
+        DJ_HOST_ASSERT(layers.empty() && !urma_dispatch && (mesh_aivs == kNumAICores || !eids.empty()));
+        handle.registration->init_mte_reads(kAttention, mesh_aivs > 0, eids);
+    }
+
     void init_p1(const UrmaChannels::ExchangePorts& exchange_ports, const std::vector<std::string>& eids,
                  uint32_t writers) {
         DJ_HOST_ASSERT(urma_combine && channels && !p1_channels && layers.empty());
@@ -73,7 +84,7 @@ struct Endpoint {
     }
 
     Endpoint(uint32_t rank, const std::string& name, float clamp, uint32_t width, uint32_t mesh_readers = 0):
-        rank(rank), width(width), handle(rank, kWorld, name, kBytes, mesh_readers != 0),
+        rank(rank), width(width), handle(rank, kWorld, name, kBytes),
         clamp(static_cast<float>(c10::BFloat16(clamp))), mesh_aivs(mesh_readers) {
         DJ_HOST_ASSERT(mesh_readers <= kNumAICores);
         DJ_HOST_ASSERT(valid_width(width));
