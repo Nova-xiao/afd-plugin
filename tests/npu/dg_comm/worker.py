@@ -188,13 +188,14 @@ def run(build: Path, folder: Path, rank: int) -> None:
     dg = importlib.import_module("afd_deep_gemm")
     if Path(dg._C.__file__).resolve().parent != build / "afd_deep_gemm":
         raise RuntimeError("Wrong DG extension")
-    # Dispatch and Combine run in disjoint windows. Either one-direction DG
-    # specialization indexes the same single bank of 32 Jetties by core ID.
+    # Duplex uses the original dual-URMA layout: queues 0..31 for writes,
+    # 32..63 for reads. A single-direction case only needs the first bank.
+    hybrid = mode == "HYBRID"
     owner = dg.AsyncMegaBuffer(
         dist.group.WORLD,
-        dispatch_transport="mte",
+        dispatch_transport="urma" if hybrid else "mte",
         dispatch_dedup=False,
-        combine_transport="urma" if mode == "URMA" else "mte",
+        combine_transport="urma" if mode == "URMA" or hybrid else "mte",
         source_order="contiguous",
         dispatch_rows_per_step=2,
         combine_rows_per_step=2,
@@ -220,20 +221,26 @@ def run(build: Path, folder: Path, rank: int) -> None:
     kernels = {}
     if not ccu and rank >= 4:
         for case in spec["cases"]:
-            dispatch = case["direction"] == "dispatch"
-            if rank in case["peers"] and dispatch not in kernels:
-                kernels[dispatch] = dg._C._comm_prepare(owner.endpoint, dispatch)
+            direction = case["direction"]
+            if rank in case["peers"] and direction not in kernels:
+                kernels[direction] = dg._C._comm_prepare(
+                    owner.endpoint, direction, hybrid
+                )
 
-    def issue(dispatch: bool, repeats: int, rows: int = ROWS) -> None:
+    def issue(direction: str, mesh: int, repeats: int, rows: int = ROWS) -> None:
         if ccu:
-            ccu.issue(dispatch, space.offsets["table"], rows, repeats)
+            ccu.issue(direction == "dispatch", space.offsets["table"], rows, repeats)
         else:
-            kernels[dispatch](repeats)
+            kernels[direction](repeats, mesh)
 
     for index, case in enumerate(spec["cases"]):
         peers = case["peers"]
-        dispatch = case["direction"] == "dispatch"
-        if case["size"] != ROWS * (DATA + SF if dispatch else BF16):
+        direction = case["direction"]
+        mesh = case.get("mesh_aivs") or 0
+        dispatch = direction != "combine"
+        combine = direction != "dispatch"
+        transfers = (True, False) if direction == "duplex" else (dispatch,)
+        if case["size"] != ROWS * ((DATA + SF) * dispatch + BF16 * combine):
             raise ValueError("Invalid DG payload")
         if ccu and rank in peers:
             space.put(
@@ -249,25 +256,28 @@ def run(build: Path, folder: Path, rank: int) -> None:
 
         # Validate the first ring before the full run overwrites it. This also
         # warms the JIT on each participating rank outside the timed windows.
-        space.clear(dispatch, peers)
+        for read in transfers:
+            space.clear(read, peers)
         torch.npu.synchronize()
         fence(f"{index}/init")
         if rank in peers:
             if dispatch:
                 space.blocks(LOCAL // 2)
                 torch.npu.synchronize()
-                issue(dispatch, 1, RING)
+                issue(direction, mesh, 1, RING)
                 torch.npu.synchronize()
                 space.check(True, peers, first=True)
                 space.blocks(LOCAL)
                 torch.npu.synchronize()
-            issue(dispatch, spec["warmup"])
+            issue(direction, mesh, spec["warmup"])
             torch.npu.synchronize()
         fence(f"{index}/warm")
-        space.check(dispatch, peers)
+        for read in transfers:
+            space.check(read, peers)
         fence(f"{index}/checked")
         for step in range(1, spec["rounds"] + 1):
-            space.clear(dispatch, peers)
+            for read in transfers:
+                space.clear(read, peers)
             torch.npu.synchronize()
             begin = torch.npu.Event(enable_timing=True)
             end = torch.npu.Event(enable_timing=True)
@@ -275,7 +285,7 @@ def run(build: Path, folder: Path, rank: int) -> None:
             if rank in peers:
                 start_us = time.time_ns() // 1000
                 begin.record()
-                issue(dispatch, spec["repeats"][index])
+                issue(direction, mesh, spec["repeats"][index])
                 end.record()
                 end.synchronize()
                 end_us = time.time_ns() // 1000
@@ -283,11 +293,13 @@ def run(build: Path, folder: Path, rank: int) -> None:
                     (index, step, rank, start_us, end_us, begin.elapsed_time(end))
                 )
             fence(f"{index}/{step}/done")
-            space.check(dispatch, peers)
+            for read in transfers:
+                space.check(read, peers)
             fence(f"{index}/{step}/verified")
         if not rank:
             print(
-                f"PASS {case['direction']} peers={peers} bytes/F={case['size']}",
+                f"PASS {direction} peers={peers} mesh_aivs={case.get('mesh_aivs')} "
+                f"bytes/F={case['size']}",
                 flush=True,
             )
 

@@ -29,6 +29,37 @@ Set `RESERVATION` to the agreed window ID and choose fresh output directories.
 Keep the guard report with the results. Discard measurements when the guard
 detects overlapping jobs or loses telemetry.
 
+### Mixed Mesh and switched reads with concurrent URMA writes
+
+Use the same guard and environment. Replace the command after `--` with
+
+```bash
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+  --mesh-aivs 0 8 16 24 32 --active-f 1 2 3 4 --profile off \
+  --output build/comm-hybrid
+```
+
+- Each F uses 32 AIV1s. `--mesh-aivs N` assigns the first N to one-hop
+  UB_MEM reads via MTE. The other 32−N use DG URMA reads over the switch fabric. Both
+  endpoints of the sweep are controls. Any integer from 0 through 32 is
+  valid. Multiple splits run without rebuilding or reconnecting.
+- Run `hybrid` alone. The default matrix includes Dispatch alone, one URMA
+  Combine control per peer group and `duplex` for every split. Select
+  individual cases with `--directions dispatch` or `--directions duplex`.
+  In duplex, all 32 readers also progress writes within the same kernel,
+  with prefilled BF16 output. The run excludes GEMM and activation.
+- Read `hybrid.csv` for matching controls and joint completion times.
+  Both duplex rates use the same elapsed time, including the slower tail.
+  Compare `duplex_us` at the same fanout against both pure-read mappings.
+  The two rows for a duplex case in `summary.csv` share one event window.
+  See [measurement details](../../csrc/npu/deep_gemm/SWEEP.md#mesh-与交换网络混合-dispatch).
+- Use `--profile only` in a fresh directory for UB counters. A configured
+  route alone does not verify physical port traffic. This test requires a
+  direct UB_MEM link on layer index 0, single-port IPC support in HCCL and
+  a switched CTP link on layer index 1. Only the isolated test build requests this mapping.
+
+### Endpoint audit
+
 Use the same guard with the following command after `--` to audit the
 eight-rank endpoint selection. The probe builds an isolated DG host extension
 and opens MTE, URMA and independent CCU channels without model weights.

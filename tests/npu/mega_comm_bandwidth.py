@@ -26,7 +26,9 @@ from tests.npu.mega_comm_profile import Profile
 WORLD = 8
 F_RANKS = (4, 5, 6, 7)
 MODES = {"aiv": "AIV", "ccu": "CCU_SCHED"}
-DG_MODES = {"mte": "MTE", "urma": "URMA", "ccu": "CCU_ROWS"}
+DG_MODES = {"mte": "MTE", "urma": "URMA", "ccu": "CCU_ROWS", "hybrid": "HYBRID"}
+READERS = 32
+MESH_SWEEP = (0, 8, 16, 24, READERS)
 ROUTES_PER_F = 24576
 ROW_BYTES = {"dispatch": 5120 + 160, "combine": 5120 * 2}
 MAX_BYTES = 256 << 20
@@ -42,12 +44,16 @@ class Case:
     direction: str
     peers: tuple[int, ...]
     size: int
+    mesh_aivs: int | None = None
 
     def repeat_count(self, iterations: int, profiled: bool) -> int:
         repeats = iterations or PLAIN_REPEATS
         if profiled and not iterations:
             # Leave enough steady samples for the 50/100 Hz port counters.
-            target = math.ceil(PROFILE_TARGET_BYTES / (self.size * len(self.peers)))
+            size = self.size
+            if self.direction == "duplex":
+                size = ROUTES_PER_F * ROW_BYTES["dispatch"]
+            target = math.ceil(PROFILE_TARGET_BYTES / (size * len(self.peers)))
             repeats = min(MAX_REPEATS, max(repeats, target))
         return repeats
 
@@ -63,6 +69,17 @@ def plan(args: argparse.Namespace) -> list[Case]:
         groups = itertools.combinations(F_RANKS, width) if args.all_subsets else [peers]
         for group in groups:
             for direction in args.directions:
+                if args.mesh_aivs and direction != "combine":
+                    row = (
+                        sum(ROW_BYTES.values())
+                        if direction == "duplex"
+                        else ROW_BYTES[direction]
+                    )
+                    cases.extend(
+                        Case(direction, group, row * ROUTES_PER_F, m)
+                        for m in args.mesh_aivs
+                    )
+                    continue
                 sizes = args.bytes_per_peer or [ROW_BYTES[direction] * ROUTES_PER_F]
                 cases.extend(Case(direction, group, size) for size in sizes)
     return cases
@@ -171,6 +188,20 @@ def write_csv(path: Path, rows: list[Row]) -> None:
         writer.writerows(rows)
 
 
+def payloads(entry: dict) -> list[Case]:
+    # A duplex launch has one measured duration. Keep each direction's own
+    # bytes and port counters, never charge the sum to a single direction.
+    case = Case(**entry)
+    if case.direction != "duplex":
+        return [case]
+    if case.size != ROUTES_PER_F * sum(ROW_BYTES.values()):
+        raise ValueError("Invalid duplex payload")
+    return [
+        Case(d, case.peers, ROUTES_PER_F * size, case.mesh_aivs)
+        for d, size in ROW_BYTES.items()
+    ]
+
+
 def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row]]:
     spec = json.loads((folder / "meta.json").read_text())
     profile = Profile(folder / "trace")
@@ -188,8 +219,11 @@ def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row
     results: list[Row] = []
     ports: list[Row] = []
     samples: list[Row] = []
-    for index, entry in enumerate(spec["cases"]):
-        case = Case(**entry)
+    for index, case in (
+        (i, payload)
+        for i, entry in enumerate(spec["cases"])
+        for payload in payloads(entry)
+    ):
         width = len(case.peers)
         repeats = spec["repeats"][index]
         total = repeats * width * case.size
@@ -197,7 +231,10 @@ def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row
             requested=spec["mode"],
             run=folder.name,
             case=index,
+            test=spec["cases"][index]["direction"],
             direction=case.direction,
+            mesh_aivs=case.mesh_aivs if case.mesh_aivs is not None else "",
+            urma_aivs=READERS - case.mesh_aivs if case.mesh_aivs is not None else "",
             active_f=width,
             peers="+".join(map(str, case.peers)),
             bytes_per_peer=case.size,
@@ -260,6 +297,56 @@ def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row
     return results, ports, samples
 
 
+def compare_hybrid(results: list[Row]) -> list[Row]:
+    """Pair the same peers and split within one profiled or plain run."""
+    solo = {}
+    reads = {}
+    writes = {}
+    for row in results:
+        if row["requested"] != "HYBRID":
+            continue
+        key = row["run"], row["peers"], row["mesh_aivs"]
+        if row["test"] != "duplex":
+            solo[key] = row
+        elif row["direction"] == "dispatch":
+            reads[key] = row
+        else:
+            writes[key] = row
+    comparisons = []
+    for key, read in reads.items():
+        run, peers, mesh = key
+        one_read = solo.get(key)
+        one_write = solo.get((run, peers, ""))
+        if not one_read or not one_write:
+            continue
+        time_us = float(read["mean_us"])
+        read_us = float(one_read["mean_us"])
+        write_us = float(one_write["mean_us"])
+        comparisons.append(
+            dict(
+                run=run,
+                peers=peers,
+                mesh_aivs=mesh,
+                urma_aivs=read["urma_aivs"],
+                dispatch_us=read_us,
+                combine_us=write_us,
+                duplex_us=time_us,
+                dispatch_GB_s=one_read["payload_GB_s"],
+                combine_GB_s=one_write["payload_GB_s"],
+                duplex_dispatch_GB_s=read["payload_GB_s"],
+                duplex_combine_GB_s=writes[key]["payload_GB_s"],
+                serial_over_duplex=round((read_us + write_us) / time_us, 4),
+                duplex_over_slower=round(time_us / max(read_us, write_us), 4),
+                min_overlap_pct=min(
+                    one_read["min_overlap_pct"],
+                    one_write["min_overlap_pct"],
+                    read["min_overlap_pct"],
+                ),
+            )
+        )
+    return comparisons
+
+
 def report(root: Path, peak: float) -> bool:
     results: list[Row] = []
     ports: list[Row] = []
@@ -279,8 +366,13 @@ def report(root: Path, peak: float) -> bool:
         ports.extend(detail)
         samples.extend(rounds)
         for row in rows:
+            label = ""
+            if row["mesh_aivs"] != "":
+                label = (
+                    f" {row['test']} Mesh/CLOS={row['mesh_aivs']}/{row['urma_aivs']}"
+                )
             print(
-                f"{row['run']} {row['direction']} F={row['peers']} "
+                f"{row['run']}{label} {row['direction']} F={row['peers']} "
                 f"{row['bytes_per_peer']} B/peer  {row['payload_GB_s']} GB/s  "
                 f"observed={row['observed']}  A0 UB={row['a0_ub_GB_s'] or 'n/a'} GB/s",
                 flush=True,
@@ -310,6 +402,8 @@ def report(root: Path, peak: float) -> bool:
     write_csv(root / "summary.csv", results)
     write_csv(root / "ports.csv", ports)
     write_csv(root / "rounds.csv", samples)
+    if any(r["requested"] == "HYBRID" for r in results):
+        write_csv(root / "hybrid.csv", compare_hybrid(results))
     (root / "issues.txt").write_text("".join(msg + "\n" for msg in issues))
     with zipfile.ZipFile(root / "report.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for pattern in (
@@ -353,8 +447,13 @@ def main() -> int:
     parser.add_argument(
         "--active-f", nargs="+", type=int, choices=range(1, 5), default=[1, 2, 3, 4]
     )
+    parser.add_argument("--directions", nargs="+", choices=[*ROW_BYTES, "duplex"])
     parser.add_argument(
-        "--directions", nargs="+", choices=ROW_BYTES, default=list(ROW_BYTES)
+        "--mesh-aivs",
+        type=int,
+        nargs="+",
+        choices=range(READERS + 1),
+        help="Hybrid MTE readers per F, rest use switched URMA (default 0 8 16 24 32)",
     )
     parser.add_argument(
         "--all-subsets", action="store_true", help="Sweep all subsets of F4..F7"
@@ -382,9 +481,21 @@ def main() -> int:
         return int(not report(args.report.resolve(), args.peak_gb_s))
     dg = args.suite == "dg"
     modes = DG_MODES if dg else MODES
-    args.engines = args.engines or list(modes)
+    args.engines = args.engines or [e for e in modes if e != "hybrid"]
     if not set(args.engines).issubset(modes):
         parser.error(f"--suite {args.suite} accepts --engines {' '.join(modes)}")
+    hybrid = "hybrid" in args.engines
+    if hybrid and len(args.engines) != 1:
+        parser.error("Run --engines hybrid alone. It uses a dedicated Mesh mapping")
+    args.directions = args.directions or (
+        ["dispatch", "combine", "duplex"] if hybrid else list(ROW_BYTES)
+    )
+    if not hybrid and ("duplex" in args.directions or args.mesh_aivs):
+        parser.error("duplex and --mesh-aivs require --suite dg --engines hybrid")
+    if hybrid and args.directions == ["combine"] and args.mesh_aivs:
+        parser.error("--mesh-aivs needs dispatch or duplex")
+    if hybrid:
+        args.mesh_aivs = args.mesh_aivs or list(MESH_SWEEP)
     if args.ccu_layer_index is not None and not (dg and "ccu" in args.engines):
         parser.error("--ccu-layer-index requires --suite dg with ccu")
     if dg and args.bytes_per_peer:
@@ -397,6 +508,7 @@ def main() -> int:
         args.engines,
         args.active_f,
         args.directions,
+        args.mesh_aivs or [],
         args.bytes_per_peer or [],
     ):
         if len(values) != len(set(values)):
@@ -430,7 +542,12 @@ def main() -> int:
             folder = root / f"{engine}-{'profile' if profiled else 'plain'}"
             folder.mkdir()
             repeats = [c.repeat_count(args.iterations or 0, profiled) for c in cases]
-            lines = [c.command(n) for c, n in zip(cases, repeats, strict=True)]
+            lines = [
+                f"{c.direction} {','.join(map(str, c.peers))} {c.mesh_aivs} {n}"
+                if hybrid
+                else c.command(n)
+                for c, n in zip(cases, repeats, strict=True)
+            ]
             (folder / "plan.txt").write_text(
                 f"{args.warmup} {args.rounds}\n" + "\n".join(lines) + "\n"
             )

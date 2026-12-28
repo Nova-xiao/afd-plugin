@@ -5,6 +5,9 @@
 #include <pybind11/pybind11.h>
 #include <torch/python.h>
 #include <deep_jit/python_api.hpp>
+#if __has_include("hybrid_routes.hpp")
+#include "hybrid_routes.hpp"
+#endif
 #include "apis/runtime.hpp"
 #include "apis/mega_moe.hpp"
 #include "apis/async_mega.hpp"
@@ -16,11 +19,16 @@ aclrtStream deep_gemm::get_current_npu_stream() {
 namespace deep_gemm {
 using namespace mega_moe::split;
 
-static std::string source(bool dispatch, bool urma) {
+static std::string source(const std::string& direction, bool urma, bool hybrid) {
+    const bool dispatch = direction != "combine";
+    const bool mixed_reads = hybrid && dispatch;
+    DJ_HOST_ASSERT(direction == "combine" || direction == "dispatch" ||
+                   (hybrid && direction == "duplex"));
     return fmt::format(R"(
 #define AFD_DG_DISPATCH_DEDUP 0
 #define AFD_DG_URMA_DISPATCH {}
 #define AFD_DG_URMA_COMBINE {}
+#define DG_COMM_MIXED {}
 #define AFD_DG_FFN_PROFILE 0
 #define AFD_DG_DISPATCH_ROWS_PER_STEP 2
 #define AFD_DG_COMBINE_ROWS_PER_STEP 2
@@ -28,36 +36,57 @@ static std::string source(bool dispatch, bool urma) {
 #include <deep_gemm/async_mega_ffn.hpp>
 
 namespace deep_gemm::mega_moe::async_mega_ffn {{
+#if DG_COMM_MIXED
+#define aiv1_epilogue_comm urma_rows
+#include <deep_gemm/hybrid_loop.hpp>
+#undef aiv1_epilogue_comm
+#undef AFD_DG_URMA_DISPATCH
+#define AFD_DG_URMA_DISPATCH 0
+#define aiv1_epilogue_comm mesh_rows
+#include <deep_gemm/hybrid_loop.hpp>
+#undef aiv1_epilogue_comm
+#endif
+
 template <CommPath path>
-__global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* channels) {{
+__global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* channels, uint32_t mesh_aivs) {{
     asc_init();
     if ASCEND_IS_AIC {{
         return;
     }}
     if (asc_get_sub_block_id() == 1) {{
-        aiv1_epilogue_comm<1, false, path>(local_base(sym) + kStart, kCapacity, sym.rank_idx,
-            0.0f, static_cast<uint32_t>(block_idx), sym, 0, 0, 0, channels, nullptr);
+        const auto core = static_cast<uint32_t>(block_idx);
+        const auto base = local_base(sym) + kStart;
+#if DG_COMM_MIXED
+        if (core < mesh_aivs)
+            mesh_rows<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, nullptr);
+        else
+            urma_rows<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, nullptr);
+#else
+        aiv1_epilogue_comm<1, false, path>(base, kCapacity, sym.rank_idx, 0.0f, core, sym, 0, 0, 0, channels, nullptr);
+#endif
     }}
 }}
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&dg_comm_rows<CommPath::{}>);
 }}
 }}
-)", int(dispatch && urma), int(!dispatch && urma), dispatch ? "DispatchOnly" : "CombineOnly");
+)", int(dispatch && urma), int(direction != "dispatch" && urma), int(mixed_reads),
+        dispatch ? "DispatchOnly" : "CombineOnly");
 }
 
-static pybind11::cpp_function prepare(Endpoint& ep, bool dispatch) {
+static pybind11::cpp_function prepare(Endpoint& ep, const std::string& direction, bool hybrid) {
     DJ_HOST_ASSERT(ep.rank >= kAttention && ep.width == 1);
-    const auto kernel = jit->compile("dg_comm_rows", source(dispatch, ep.channels != nullptr));
+    DJ_HOST_ASSERT(!hybrid || (ep.urma_dispatch && ep.urma_combine));
+    const auto kernel = jit->compile("dg_comm_rows", source(direction, ep.channels != nullptr, hybrid));
     const auto stream = get_current_npu_stream();
     const auto sym = ep.address();
     // Resolve the JIT cache and stream before the timing events. Retain the
     // root tensor so the mapped peer offsets and queue lease stay live.
     return pybind11::cpp_function([kernel, stream, sym, channels = ep.channels,
-                                   lease = ep.handle.buffer](int repeats) {
-        DJ_HOST_ASSERT(lease.defined() && repeats > 0);
+                                   lease = ep.handle.buffer](int repeats, uint32_t mesh_aivs) {
+        DJ_HOST_ASSERT(lease.defined() && repeats > 0 && mesh_aivs <= kNumAICores);
         for (int i = 0; i < repeats; ++i)
-            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, channels);
+            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, channels, mesh_aivs);
     });
 }
 
@@ -94,8 +123,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("_comm_buffer", [](mega_moe::split::Endpoint& ep) { return ep.handle.buffer; });
     m.def("_comm_offsets", &offsets);
     m.def("_comm_prepare", &prepare);
-    m.def("_comm_compile", [](const std::string& version, const std::string& root, bool dispatch, bool urma) {
+    m.def("_comm_compile", [](const std::string& version, const std::string& root,
+                              const std::string& direction, bool urma, bool hybrid) {
         auto compiler = make_jit(version, root, 3510);
-        return compiler->compile_without_load("dg_comm_rows", source(dispatch, urma)).string();
+        return compiler->compile_without_load("dg_comm_rows", source(direction, urma, hybrid)).string();
     });
 }
