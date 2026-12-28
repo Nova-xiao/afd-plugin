@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 // Intentionally included twice, once per read transport. The generated prefix
 // opens the original function with its complete local DG state and closures.
-#include "dg_comm_steps.inc"
+#include <deep_gemm/dg_comm_steps.inc>
     static_assert(path == CommPath::DispatchOnly && width == 1 && !kProfile && !AFD_DG_DISPATCH_DEDUP);
     comm::wait_until([&]() __aicore__ {
         const auto pending = [&]() __aicore__ {
