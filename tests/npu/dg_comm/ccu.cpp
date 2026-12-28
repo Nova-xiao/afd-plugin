@@ -18,7 +18,7 @@
 namespace {
 constexpr unsigned world = 8;
 constexpr unsigned lanes = 32;
-constexpr unsigned words = 6;
+constexpr unsigned words = 8;
 
 #define CHECK(expr) do { int rc = (expr); if (rc) { \
     std::fprintf(stderr, "DG CCU %s rc=%d\n", #expr, rc); return rc; } } while (0)
@@ -31,7 +31,7 @@ CcuResult transfer(CcuKernelArg arg) {
     namespace ccu = hcomm::ccu;
     constexpr unsigned groups = dispatch ? 4 : 2;
     const auto channel = *static_cast<const ChannelHandle*>(arg);
-    ccu::Variable cursor, left, local_key, remote_key, data_bytes, sf_bytes;
+    ccu::Variable cursor, left, local_key, remote_key, data_bytes, sf_bytes, delta, pair_bytes;
     ccu::Array<ccu::Variable> pairs(32);
     ccu::LocalAddr local;
     ccu::RemoteAddr remote;
@@ -42,13 +42,16 @@ CcuResult transfer(CcuKernelArg arg) {
     EMIT(ccu::LoadArg(remote_key, 3));
     EMIT(ccu::LoadArg(data_bytes, 4));
     EMIT(ccu::LoadArg(sf_bytes, 5));
+    // A5 CCU V1 supports variable-variable add only; pass all-ones as -1.
+    EMIT(ccu::LoadArg(delta, 6));
+    EMIT(ccu::LoadArg(pair_bytes, 7));
     local.token = local_key;
     remote.token = remote_key;
     CCU_WHILE(left != 0) {
         for (unsigned g = 0; g < groups; ++g) {
             // Pairs are in local, remote order, including the separate SF read.
             EMIT(ccu::Load(cursor, pairs, 32));
-            cursor += uint16_t{32 * sizeof(uint64_t)};
+            cursor += pair_bytes;
             for (unsigned i = 0; i < 16; ++i) {
                 local.addr = pairs[2 * i];
                 remote.addr = pairs[2 * i + 1];
@@ -62,7 +65,7 @@ CcuResult transfer(CcuKernelArg arg) {
         }
         for (auto& event : done)
             EMIT(ccu::EventWait(event, 0xffff));
-        left -= uint16_t{1};
+        left += delta;
     }
     return CCU_SUCCESS;
 }
@@ -182,7 +185,7 @@ extern "C" int DgCommIssue(Service* svc, int dispatch, uint64_t table, uint32_t 
         size > svc->bytes || table > svc->bytes - size)
         return -1;
     uint64_t packet[words] = {svc->base + table, rows / lanes, svc->key, svc->remote_key,
-                              dispatch ? 5120u : 10240u, 160};
+                              dispatch ? 5120u : 10240u, 160, ~uint64_t{0}, 32u * sizeof(uint64_t)};
     for (unsigned i = 0; i < repeats; ++i)
         CHECK(HcommCcuKernelLaunch(svc->thread, dispatch ? svc->read : svc->write, packet, words));
     return 0;
@@ -199,7 +202,10 @@ extern "C" int DgCommRoute(Service* svc, unsigned x, unsigned* layer, unsigned* 
     *order = svc->order[x - 4];
     const auto& a = svc->source[x - 4].commAddr;
     const auto& b = svc->target[x - 4].commAddr;
-    if (a.type != COMM_ADDR_TYPE_EID || b.type != COMM_ADDR_TYPE_EID)
+    const auto is_eid = [](CommAddrType type) {
+        return type == COMM_ADDR_TYPE_EID || type == COMM_ADDR_TYPE_IP_V6;
+    };
+    if (!is_eid(a.type) || !is_eid(b.type))
         return -2;
     std::memcpy(src, a.eid, COMM_ADDR_EID_LEN);
     std::memcpy(dst, b.eid, COMM_ADDR_EID_LEN);

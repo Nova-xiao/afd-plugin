@@ -23,7 +23,10 @@ namespace {
 constexpr uint32_t kRanks = 8;
 
 std::string eid(const EndpointDesc& ep) {
-    if (ep.commAddr.type != COMM_ADDR_TYPE_EID) return {};
+    // Rank-graph link descriptors carry the same 16-byte A5 EID with the
+    // generic IPv6 address type instead of COMM_ADDR_TYPE_EID.
+    if (ep.commAddr.type != COMM_ADDR_TYPE_EID && ep.commAddr.type != COMM_ADDR_TYPE_IP_V6)
+        return {};
     constexpr char hex[] = "0123456789abcdef";
     std::string value;
     for (uint8_t b : ep.commAddr.eid) {
