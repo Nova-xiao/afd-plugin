@@ -26,6 +26,11 @@ if [[ $mode != native-* ]]; then
         echo 'AFD_DG_FFN_PROFILE must be 0, 1 or 2' >&2
         exit 2
     fi
+    export AFD_DG_SEND_BUCKET="${AFD_DG_SEND_BUCKET-0}"
+    if [[ ! $AFD_DG_SEND_BUCKET =~ ^[01]$ ]]; then
+        echo 'AFD_DG_SEND_BUCKET must be 0 or 1' >&2
+        exit 2
+    fi
     export AFD_DG_DISPATCH_DEDUP="${AFD_DG_DISPATCH_DEDUP-0}"
     if [[ ! $AFD_DG_DISPATCH_DEDUP =~ ^[01]$ ]]; then
         echo 'AFD_DG_DISPATCH_DEDUP must be 0 or 1' >&2
@@ -58,6 +63,7 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_DG_DISPATCH_MESH_AIVS="${AFD_DG_DISPATCH_MESH_AIVS:-auto}" \
         -e AFD_DG_COMBINE_P1_AIVS="${AFD_DG_COMBINE_P1_AIVS:-0}" \
         -e AFD_DG_ROOTINFO="${AFD_DG_ROOTINFO:-/etc/hccl_rootinfo.json}" \
+        -e AFD_DG_SEND_BUCKET="${AFD_DG_SEND_BUCKET:-0}" \
         -e AFD_DG_DISPATCH_DEDUP="${AFD_DG_DISPATCH_DEDUP:-0}" \
         -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
         -e AFD_DG_DISPATCH_ROWS_PER_STEP="${AFD_DG_DISPATCH_ROWS_PER_STEP:-2}" \

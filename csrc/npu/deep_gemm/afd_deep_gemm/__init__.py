@@ -30,6 +30,7 @@ from .mega.async_mega import (
     selected_combine_groups,
     selected_dedup,
     selected_dispatch,
+    selected_send_bucket,
     selected_transport,
 )
 from .mega.async_mega_ffn import async_mega_ffn
@@ -102,6 +103,7 @@ def precompile_async(
     attn_ranks_per_dp: int = 1,
     dispatch_transport: str | None = None,
     dispatch_dedup: bool | None = None,
+    send_bucket: bool | None = None,
     combine_transport: str | None = None,
     dispatch_rows_per_step: int | None = None,
     combine_rows_per_step: int | None = None,
@@ -136,5 +138,6 @@ def precompile_async(
             selected_combine_groups(transport, combine_inflight_groups),
             selected_dedup(dispatch_dedup),
             routes.dispatch == "urma" and bool(routes.mesh),
+            selected_send_bucket(send_bucket),
         ).items()
     }

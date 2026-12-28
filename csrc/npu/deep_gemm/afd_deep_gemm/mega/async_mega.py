@@ -87,18 +87,28 @@ def selected_combine_groups(
     )
 
 
-def selected_dedup(
-    override: bool | None = None, *, collective: bool = False
-) -> bool | None:
+def _selected_flag(name: str, override: bool | None, collective: bool) -> bool | None:
     if override is None:
-        raw = os.environ.get("AFD_DG_DISPATCH_DEDUP", "0")
+        raw = os.environ.get(name, "0")
         if raw in ("0", "1"):
             return raw == "1"
     elif isinstance(override, bool):
         return override
     if collective:
         return None
-    raise ValueError("AFD_DG_DISPATCH_DEDUP must be 0 or 1")
+    raise ValueError(f"{name} must be 0 or 1")
+
+
+def selected_dedup(
+    override: bool | None = None, *, collective: bool = False
+) -> bool | None:
+    return _selected_flag("AFD_DG_DISPATCH_DEDUP", override, collective)
+
+
+def selected_send_bucket(
+    override: bool | None = None, *, collective: bool = False
+) -> bool | None:
+    return _selected_flag("AFD_DG_SEND_BUCKET", override, collective)
 
 
 def selected_dispatch(override: str | None) -> str:
@@ -254,6 +264,7 @@ class AsyncMegaBuffer:
         source_order: str | None = None,
         dispatch_transport: str | None = None,
         dispatch_dedup: bool | None = None,
+        send_bucket: bool | None = None,
         combine_transport: str | None = None,
         dispatch_rows_per_step: int | None = None,
         combine_rows_per_step: int | None = None,
@@ -273,6 +284,7 @@ class AsyncMegaBuffer:
             source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "contiguous")
         dispatch = selected_dispatch(dispatch_transport)
         dedup = selected_dedup(dispatch_dedup, collective=True)
+        bucket = selected_send_bucket(send_bucket, collective=True)
         transport = selected_transport(combine_transport)
         self.ffn_profile = profile_level(collective=True)
         self.dispatch_rows_per_step, self.combine_rows_per_step = comm_rows_per_step(
@@ -316,6 +328,7 @@ class AsyncMegaBuffer:
             self.combine_inflight_groups,
             0 if route_error else (1 if routes.mesh is None else 2 + routes.mesh),
             1 + routes.p1,
+            0 if bucket is None else 1 + int(bucket),
             *inventory.encode("ascii"),
         ]
         self.union_store = union_store
@@ -340,10 +353,16 @@ class AsyncMegaBuffer:
             raise ValueError(
                 f"Invalid DG communication routes: {route_error}"
             ) from route_error
-        if dedup is None or 0 in config or any(item != config for item in agreed):
+        if (
+            dedup is None
+            or bucket is None
+            or 0 in config
+            or any(item != config for item in agreed)
+        ):
             raise ValueError(
                 "Ranks must agree on AFD_DG_FFN_PROFILE (0/1/2), "
-                "AFD_DG_DISPATCH_DEDUP (0/1), attn_ranks_per_dp (1/2/4), "
+                "AFD_DG_DISPATCH_DEDUP and AFD_DG_SEND_BUCKET (0/1), "
+                "attn_ranks_per_dp (1/2/4), "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
                 "AFD_DG_DISPATCH_MESH_AIVS, AFD_DG_COMBINE_P1_AIVS, endpoints, "
                 f"AFD_DG_DISPATCH_TRANSPORT {DISPATCH_TRANSPORTS}, "
@@ -357,6 +376,7 @@ class AsyncMegaBuffer:
         self.dispatch_mesh_aivs = routes.mesh
         self.combine_p1_aivs = routes.p1
         self.dispatch_dedup = dedup
+        self.send_bucket = bucket
         self.combine_transport = transport
         self.attn_ranks_per_dp = width
         self.dp_size = ATTENTION // width
@@ -366,6 +386,7 @@ class AsyncMegaBuffer:
             self.rank, name, clamp, width, routes.mesh or 0
         )
         self.endpoint.set_dispatch_dedup(dedup)
+        self.endpoint.set_send_bucket(bucket)
         self.endpoint.set_comm_rows(
             self.dispatch_rows_per_step, self.combine_rows_per_step
         )

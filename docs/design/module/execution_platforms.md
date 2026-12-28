@@ -377,6 +377,10 @@ implementations with one batch in flight.
 The VA035 offline connector builds the three asynchronous kernels from a private
 copy sized for one DBO slot. Native gate and mHC continue to use the image package.
 
+With optional A.Send bucketing, AIVs scan disjoint token ranges and use the
+acquired slot's return area for counts and offsets until publication.
+The FFN reads the same expert records and optional deduplication lists.
+
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
 the four compact dispatch and combine operators built for Ascend 910C.
 Attention owns shared experts and FFN owns routed experts.

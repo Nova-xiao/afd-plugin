@@ -193,6 +193,11 @@ def preflight(native):
             hasattr(dg._C._AsyncEndpoint, "set_dispatch_dedup"),
             "Missing Dispatch dedup. Rerun bash afd_va035_offline.sh build",
         )
+        check(
+            hasattr(dg._C._AsyncEndpoint, "set_send_bucket"),
+            "Missing Send bucketing. Rerun bash afd_va035_offline.sh build",
+        )
+        bucket = spec.selected_send_bucket()
         dedup = spec.selected_dedup()
         dispatch_rows, combine_rows = spec.comm_rows_per_step()
         check(
@@ -253,6 +258,8 @@ def preflight(native):
             routes.p1,
             "dispatch_dedup",
             dedup,
+            "send_bucket",
+            bucket,
             "dispatch_transport",
             dispatch,
             "combine_transport",
@@ -352,6 +359,8 @@ def preflight(native):
             dispatch_mesh_aivs=routes.mesh,
             combine_p1_aivs=routes.p1,
             dispatch_dedup=dedup,
+            send_bucket=bucket,
+            send_bucket_min_tokens=dg._C._async_send_bucket_min_tokens,
             dispatch_transport=dispatch,
             combine_transport=transport,
             ffn_profile=profiling,
@@ -588,6 +597,7 @@ def record_benchmark(results, native, reports):
                     dispatch_mesh_aivs=data.get("dispatch_mesh_aivs"),
                     combine_p1_aivs=data.get("combine_p1_aivs", 0),
                     dispatch_dedup=data.get("dispatch_dedup", False),
+                    send_bucket=data.get("send_bucket", False),
                     dispatch_transport=data.get("dispatch_transport", "mte"),
                     transport=data["combine_transport"],
                     segment=segment,
@@ -651,6 +661,7 @@ def summary(mode, native, signature):
             "dispatch_mesh_aivs",
             "combine_p1_aivs",
             "dispatch_dedup",
+            "send_bucket",
         ):
             results[key] = results["dg_build"][key]
             check(all(f[key] == results[key] for f in ffn), f"FFN {key} mismatch")
@@ -672,6 +683,9 @@ def summary(mode, native, signature):
             all(f["merge_limit"] == results["merge_limit"] for f in ffn),
             "FFN merge limit mismatch",
         )
+        # Each F observes every original A ticket. Count it once, before merging.
+        send_rows = [row[3] for row in ffn[0]["receipts"] if row[0]]
+        bucket_min = results["dg_build"]["send_bucket_min_tokens"]
         results["merge_all_phases"] = [dg_merge_stats(f) for f in ffn]
         results["F_free_GiB"] = [round(r["memory"]["free"] / GIB, 2) for r in ffn]
         results["F_idle_polls"] = [f["idle_polls"] for f in ffn]
@@ -691,6 +705,12 @@ def summary(mode, native, signature):
                     start = sum(r[phase]["first_task"] for r in reports)
                     stop = sum(r[phase]["end_task"] for r in reports)
                     intervals[phase] = (start, stop)
+                    results[phase + "_send_bucket"] = {
+                        "tickets": stop - start,
+                        "bucketed": sum(n >= bucket_min for n in send_rows[start:stop])
+                        if results["send_bucket"]
+                        else 0,
+                    }
                     results[phase + "_merge"] = [
                         dg_merge_stats(f, start, stop) for f in ffn
                     ]
@@ -721,6 +741,7 @@ def summary(mode, native, signature):
                     dispatch_mesh_aivs=results["dispatch_mesh_aivs"],
                     combine_p1_aivs=results["combine_p1_aivs"],
                     dispatch_dedup=results["dispatch_dedup"],
+                    send_bucket=results["send_bucket"],
                     dispatch_transport=results["dispatch_transport"],
                     combine_transport=results["combine_transport"],
                 )

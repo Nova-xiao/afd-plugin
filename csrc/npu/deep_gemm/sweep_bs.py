@@ -404,6 +404,7 @@ def run(args):
             bench = FanoutSweep(dg, rank, 1)
         else:
             bench = SplitSweep(dg, rank, int(args.mode[2:]))
+        send_bucket = not native and getattr(bench.case.buf, "send_bucket", False)
         report = dict(
             mode=args.mode,
             ffn_profile=not native and bench.case.buf.ffn_profile,
@@ -420,6 +421,10 @@ def run(args):
             dispatch_mesh_aivs=None if native else bench.case.buf.dispatch_mesh_aivs,
             combine_p1_aivs=0 if native else bench.case.buf.combine_p1_aivs,
             dispatch_dedup=False if native else bench.case.buf.dispatch_dedup,
+            send_bucket=send_bucket,
+            send_bucket_min_tokens=dg._C._async_send_bucket_min_tokens
+            if send_bucket
+            else None,
             dispatch_transport="mte" if native else bench.case.buf.dispatch_transport,
             combine_transport=("urma" if urma else "mte")
             if native

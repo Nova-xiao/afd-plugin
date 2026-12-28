@@ -174,6 +174,7 @@ def standalone(
             dispatch_mesh_aivs=connector.dispatch_mesh_aivs,
             combine_p1_aivs=connector.combine_p1_aivs,
             dispatch_dedup=connector.dispatch_dedup,
+            send_bucket=connector.send_bucket,
             dispatch_transport=connector.dispatch_transport,
             combine_transport=connector.combine_transport,
             idle_polls=idle,

@@ -33,6 +33,33 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 汇总只需要标准库。可依次传入初测与复测的多个归档，须恰好包含一套完整的 EP4 参考。重复模式按有效样本数加权合并，per_run.csv 记录各作业独立统计。summary.csv 的稳定性标志按所有轮次的极差计算，另列两次作业均值的差异及末次作业自身是否稳定。
 
+## A 侧路由分桶
+
+`AFD_DG_SEND_BUCKET` 默认 `0`，设为 `1` 后仅在每个 A 槽实际输入至少 5120 行时启用[路由分桶](README.md#a-侧路由分桶)。按上节重建一次并填入 `BS_BUILD`。下例对每组 Dispatch 和去重配置各跑一对开关对照，固定 URMA Combine。也可独立改为 MTE Combine。
+
+```bash
+(
+    set -e
+    export BS_BUILD=/path/from/build_sweep BS_MODES="ep4 cp1"
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_FFN_PROFILE=0
+    for dispatch in mte urma; do
+        export AFD_DG_DISPATCH_TRANSPORT="$dispatch"
+        for dedup in 0 1; do
+            export AFD_DG_DISPATCH_DEDUP="$dedup"
+            for bucket in 0 1; do
+                AFD_DG_SEND_BUCKET="$bucket" bash csrc/npu/deep_gemm/sweep_bs.sh \
+                    --rows 4096 5120 16384 32768
+            done
+        done
+    done
+)
+```
+
+在各次运行的 `stats/summary.csv` 中对比相同行数的 `cp1`。先核对 EP4 精度对照，再看 `send_ms` 和整层 `card_ns_route`。`send_bucket` 记录开关，`send_bucket_active` 按行数和门限判断本次路径。4096 行验证回退，5120 行验证门限。CP2、CP4 也按单张 A 的行数判断，Native 始终关闭。
+
+若需核对去重清单，设置 `export AFD_DG_SEND_BUCKET=1` 后执行下节的 `fanout` 用例。该计时窗口排除了 A.Send，用于验证节省的读取行数。
+
 ## Dispatch 输入去重
 
 先执行上面的 `build_sweep.sh` 重建一次，再填入输出的 `BS_BUILD`。固定 URMA Combine，分别对照 MTE 和 URMA Dispatch。默认 `AFD_DG_DISPATCH_DEDUP=0`，设为 `1` 后同一张 F 只从同一个 A 槽拉取一次该 token 的输入和 scale。每次切换在计时前预编译对应的 Send 和 FFN。

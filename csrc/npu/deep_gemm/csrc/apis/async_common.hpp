@@ -19,6 +19,7 @@ struct Endpoint {
     uint32_t dispatch_rows = 2, combine_rows = 2, combine_groups = 1;
     bool interleaved = false;
     bool dispatch_dedup = false;
+    bool send_bucket = false;
     void* channels = nullptr;
     void* p1_channels = nullptr;
     uint32_t mesh_aivs = 0, p1_aivs = 0;
@@ -56,6 +57,11 @@ struct Endpoint {
         p1_channels = handle.registration->urma_p1->device_channels;
         DJ_HOST_ASSERT(p1_channels);
         p1_aivs = writers;
+    }
+
+    void set_send_bucket(bool enabled) {
+        DJ_HOST_ASSERT(layers.empty());
+        send_bucket = enabled;
     }
 
     void set_dispatch_dedup(bool enabled) {

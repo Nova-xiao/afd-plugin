@@ -167,6 +167,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
                 self.dispatch_mesh_aivs = self.buffer.dispatch_mesh_aivs
                 self.combine_p1_aivs = self.buffer.combine_p1_aivs
                 self.dispatch_dedup = self.buffer.dispatch_dedup
+                self.send_bucket = self.buffer.send_bucket
                 self.dispatch_transport = self.buffer.dispatch_transport
                 self.combine_transport = self.buffer.combine_transport
                 if not self.attention:

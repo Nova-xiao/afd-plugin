@@ -205,6 +205,7 @@ def report(path, out, prior):
             r.get("dispatch_mesh_aivs", None),
             r.get("combine_p1_aivs", 0),
             r.get("dispatch_dedup", False),
+            r.get("send_bucket", False),
             r.get("dispatch_transport", "mte"),
             r.get("combine_transport", "mte"),
         )
@@ -213,7 +214,7 @@ def report(path, out, prior):
     }
     check(
         len(variants) == 1,
-        "mixed DG source orders, rows, windows, AIV splits, dedup or transports",
+        "mixed DG scheduling, transport, dedup or Send bucket settings",
     )
     (
         source_order,
@@ -223,6 +224,7 @@ def report(path, out, prior):
         dispatch_mesh_aivs,
         combine_p1_aivs,
         dedup,
+        bucket,
         dispatch_transport,
         combine_transport,
     ) = variants.pop()
@@ -269,6 +271,7 @@ def report(path, out, prior):
             item["dg_dispatch_mesh_aivs"] = dispatch_mesh_aivs
             item["dg_combine_p1_aivs"] = combine_p1_aivs
             item["dg_dispatch_dedup"] = dedup
+            item["dg_send_bucket"] = bucket
             item["dg_dispatch_transport"] = dispatch_transport
             item["dg_combine_transport"] = combine_transport
         save(out / f"{name}.csv", items)

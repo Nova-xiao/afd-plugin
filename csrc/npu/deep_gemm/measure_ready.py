@@ -311,6 +311,7 @@ def worker(args: argparse.Namespace) -> None:
             dispatch_mesh_aivs=case.buf.dispatch_mesh_aivs,
             combine_p1_aivs=case.buf.combine_p1_aivs,
             dispatch_dedup=case.buf.dispatch_dedup,
+            send_bucket=case.buf.send_bucket,
             dispatch_transport=case.buf.dispatch_transport,
             combine_transport=case.buf.combine_transport,
             extension=dg._C.__file__,
@@ -349,6 +350,7 @@ def summary(args: argparse.Namespace) -> None:
         "dispatch_mesh_aivs": reports[0].get("dispatch_mesh_aivs", None),
         "combine_p1_aivs": reports[0].get("combine_p1_aivs", 0),
         "dispatch_dedup": reports[0].get("dispatch_dedup", False),
+        "send_bucket": reports[0].get("send_bucket", False),
         "dispatch_transport": reports[0].get("dispatch_transport", "mte"),
         "combine_transport": reports[0].get("combine_transport", "mte"),
         "cases": {},
@@ -409,6 +411,7 @@ def summary(args: argparse.Namespace) -> None:
                                     dispatch_mesh_aivs=result["dispatch_mesh_aivs"],
                                     combine_p1_aivs=result["combine_p1_aivs"],
                                     dispatch_dedup=result["dispatch_dedup"],
+                                    send_bucket=result["send_bucket"],
                                     dispatch_transport=result["dispatch_transport"],
                                     combine_inflight_groups=result[
                                         "combine_inflight_groups"

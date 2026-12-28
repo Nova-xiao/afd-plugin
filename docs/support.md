@@ -87,6 +87,9 @@ test and the VA035 split recipe with independent MTE or URMA choices for Dispatc
 Combine. The [experimental Dispatch split](../recipe/npu/va035/README.md#混合-dispatch-与双平面-combine)
 uses one transport across Mesh and the P2 switch plane. MTE requires distinct IPC mappings
 and URMA requires direct endpoints for each A–F pair. Device validation is pending.
+The standalone DG sweep and split recipe also offer experimental
+[A.Send route bucketing](../recipe/npu/va035/README.md#a-侧路由分桶)
+for slots of at least 5120 tokens. A5 validation is pending.
 Both benchmark modes optionally report the two 20-layer
 segments. Native EP8 defaults to image DG and offers an experimental bundled
 URMA Combine baseline. Use uninstrumented runs for throughput comparisons.

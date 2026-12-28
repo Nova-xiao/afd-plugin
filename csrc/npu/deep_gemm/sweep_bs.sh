@@ -87,6 +87,18 @@ if [[ $AFD_DG_DISPATCH_MESH_AIVS != auto || $AFD_DG_COMBINE_P1_AIVS != 0 ]]; the
     }
 fi
 echo "Dispatch Mesh AIVs=$AFD_DG_DISPATCH_MESH_AIVS Combine P1 AIVs=$AFD_DG_COMBINE_P1_AIVS"
+export AFD_DG_SEND_BUCKET="${AFD_DG_SEND_BUCKET-0}"
+if [[ ! $AFD_DG_SEND_BUCKET =~ ^[01]$ ]]; then
+    echo 'AFD_DG_SEND_BUCKET must be 0 or 1' >&2
+    exit 2
+fi
+if [[ $AFD_DG_SEND_BUCKET == 1 ]]; then
+    grep -q '^ATTN_SEND_BUCKET_OK' "$root/offline.log" || {
+        echo 'Rebuild BS_BUILD with build_sweep.sh for Send bucketing' >&2
+        exit 1
+    }
+fi
+echo "Send bucket=$AFD_DG_SEND_BUCKET"
 grep -q '^FFN_DISPATCH_DEDUP_OK' "$root/offline.log" || {
     echo 'Rebuild BS_BUILD with build_sweep.sh for Dispatch dedup support' >&2
     exit 1
