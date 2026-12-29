@@ -84,10 +84,10 @@ qualification of this integration is pending. CP2 and CP4 remain operator tests.
 Earlier validation results on other revisions do not cover this path.
 Optional FFN pipeline counters cover the standalone DG sweep, the CP4 ready
 test and the VA035 split recipe with independent MTE or URMA choices for Dispatch and
-Combine. The [experimental Dispatch split](../recipe/npu/va035/README.md#混合-dispatch-与双平面-combine)
-uses paired single-path and multi-path UB_MEM mappings for MTE. URMA uses
-direct Mesh and switched P2 endpoints. [Physical port checks](../csrc/npu/deep_gemm/SWEEP.md#物理端口验证)
-are optional. A5 validation of the paired mappings is pending.
+Combine. The [experimental route split](../recipe/npu/va035/README.md#urma-三路分流与-mte-双路配置)
+uses paired single-path and multi-path UB_MEM mappings for MTE. URMA can mix
+direct Mesh and switched P1/P2 endpoints independently for reads and writes. [Physical port checks](../csrc/npu/deep_gemm/SWEEP.md#物理端口验证)
+are optional. The three-way URMA split awaits A5 validation.
 The standalone DG sweep and split recipe also offer experimental
 [A.Send route bucketing](../recipe/npu/va035/README.md#a-侧路由分桶)
 for slots of at least 5120 tokens. A5 validation is pending.

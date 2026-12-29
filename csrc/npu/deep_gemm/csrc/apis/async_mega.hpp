@@ -8,6 +8,7 @@ namespace deep_gemm::mega_moe::split {
 
 static void register_apis(py::module_& m) {
     m.attr("_async_paired_mte") = true;
+    m.attr("_async_three_routes") = true;
     py::class_<Endpoint>(m, "_AsyncEndpoint", py::module_local())
         .def(py::init<uint32_t, const std::string&, float, uint32_t>())
         .def(py::init<uint32_t, const std::string&, float, uint32_t, uint32_t>())
@@ -41,14 +42,14 @@ static void register_apis(py::module_& m) {
     m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width,
                                    bool dispatch, bool combine, uint32_t profile, uint32_t dispatch_rows,
                                    uint32_t combine_rows, uint32_t combine_groups, bool dedup, bool mesh_urma,
-                                   bool bucket) {
+                                   bool bucket, bool mesh_write) {
         DJ_HOST_ASSERT(arch > 0 && valid_width(width));
         auto compiler = make_jit(version, root, arch);
         py::dict entries;
         for (const auto& [name, code] : {
                 std::pair{"async_attn_send", async_attn_send_source(width, dedup, bucket)},
                 std::pair{"async_mega_ffn", async_mega_ffn_source(width, dispatch, combine, profile, dispatch_rows,
-                                                                   combine_rows, combine_groups, dedup, mesh_urma)},
+                                                                   combine_rows, combine_groups, dedup, mesh_urma, mesh_write)},
                 std::pair{"async_attn_recv", async_attn_recv_source(width)}}) {
             try {
                 entries[name] = compiler->compile_without_load(name, code).string();

@@ -128,6 +128,8 @@ class AivRoutes(NamedTuple):
     combine: str
     mesh: int | None
     p1: int
+    dispatch_p1: int = 0
+    combine_mesh: int = 0
 
     @property
     def paired_mte(self) -> bool:
@@ -135,9 +137,17 @@ class AivRoutes(NamedTuple):
 
     @property
     def explicit_plane(self) -> bool:
-        return self.p1 > 0 or (
-            self.mesh is not None
-            and ((self.dispatch == "urma" and self.mesh < 32) or self.combine == "urma")
+        return (
+            self.p1 > 0
+            or self.dispatch_p1 > 0
+            or self.combine_mesh > 0
+            or (
+                self.mesh is not None
+                and (
+                    (self.dispatch == "urma" and self.mesh < 32)
+                    or self.combine == "urma"
+                )
+            )
         )
 
 
@@ -146,6 +156,8 @@ def aiv_routes(
     combine: str,
     dispatch_mesh_aivs: int | None = None,
     combine_p1_aivs: int | None = None,
+    dispatch_p1_aivs: int | None = None,
+    combine_mesh_aivs: int | None = None,
 ) -> AivRoutes:
     """Resolve the optional Dispatch override and the independent writer split."""
 
@@ -165,9 +177,15 @@ def aiv_routes(
     if dispatch_mesh_aivs is not None or os.environ.get(key, "auto") != "auto":
         mesh = count(key, dispatch_mesh_aivs, "auto")
     p1 = count("AFD_DG_COMBINE_P1_AIVS", combine_p1_aivs, "0")
-    if p1 and combine != "urma":
-        raise ValueError("Positive AFD_DG_COMBINE_P1_AIVS requires URMA Combine")
-    return AivRoutes(dispatch, combine, mesh, p1)
+    read_p1 = count("AFD_DG_DISPATCH_P1_AIVS", dispatch_p1_aivs, "0")
+    write_mesh = count("AFD_DG_COMBINE_MESH_AIVS", combine_mesh_aivs, "0")
+    if (p1 or write_mesh) and combine != "urma":
+        raise ValueError("P1 or Mesh writers require URMA Combine")
+    if read_p1 and dispatch != "urma":
+        raise ValueError("P1 readers require URMA Dispatch")
+    if (mesh or 0) + read_p1 > 32 or write_mesh + p1 > 32:
+        raise ValueError("Mesh + P1 must be at most 32 AIV1s in each direction")
+    return AivRoutes(dispatch, combine, mesh, p1, read_p1, write_mesh)
 
 
 def switched_eids(routes: AivRoutes) -> tuple[list[bytes], list[bytes]]:
@@ -178,7 +196,7 @@ def switched_eids(routes: AivRoutes) -> tuple[list[bytes], list[bytes]]:
     root = json.loads(path.read_bytes())
     # Only UBC_CTP selects P2 by EID. Paired UB_MEM uses pathMode.
     expected = {"2": 6}
-    if routes.p1:
+    if routes.p1 or routes.dispatch_p1:
         expected["1"] = 2
     planes: dict[str, list[bytes]] = {"1": [], "2": []}
     for card in root["rank_list"]:
@@ -276,6 +294,8 @@ class AsyncMegaBuffer:
         combine_inflight_groups: int | None = None,
         dispatch_mesh_aivs: int | None = None,
         combine_p1_aivs: int | None = None,
+        dispatch_p1_aivs: int | None = None,
+        combine_mesh_aivs: int | None = None,
     ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
             raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
@@ -303,7 +323,12 @@ class AsyncMegaBuffer:
         route_error = None
         try:
             routes = aiv_routes(
-                dispatch, transport, dispatch_mesh_aivs, combine_p1_aivs
+                dispatch,
+                transport,
+                dispatch_mesh_aivs,
+                combine_p1_aivs,
+                dispatch_p1_aivs,
+                combine_mesh_aivs,
             )
             p2_eids, p1_eids = switched_eids(routes)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -333,6 +358,8 @@ class AsyncMegaBuffer:
             self.combine_inflight_groups,
             0 if route_error else (1 if routes.mesh is None else 2 + routes.mesh),
             1 + routes.p1,
+            1 + routes.dispatch_p1,
+            1 + routes.combine_mesh,
             0 if bucket is None else 1 + int(bucket),
             *inventory.encode("ascii"),
         ]
@@ -369,7 +396,8 @@ class AsyncMegaBuffer:
                 "AFD_DG_DISPATCH_DEDUP and AFD_DG_SEND_BUCKET (0/1), "
                 "attn_ranks_per_dp (1/2/4), "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
-                "AFD_DG_DISPATCH_MESH_AIVS, AFD_DG_COMBINE_P1_AIVS, endpoints, "
+                "AFD_DG_DISPATCH_MESH_AIVS, AFD_DG_DISPATCH_P1_AIVS, "
+                "AFD_DG_COMBINE_MESH_AIVS, AFD_DG_COMBINE_P1_AIVS, endpoints, "
                 f"AFD_DG_DISPATCH_TRANSPORT {DISPATCH_TRANSPORTS}, "
                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
                 "AFD_DG_DISPATCH_ROWS_PER_STEP and AFD_DG_COMBINE_ROWS_PER_STEP "
@@ -380,6 +408,8 @@ class AsyncMegaBuffer:
         self.dispatch_transport = routes.dispatch
         self.dispatch_mesh_aivs = routes.mesh
         self.combine_p1_aivs = routes.p1
+        self.dispatch_p1_aivs = routes.dispatch_p1
+        self.combine_mesh_aivs = routes.combine_mesh
         self.dispatch_dedup = dedup
         self.send_bucket = bucket
         self.combine_transport = transport
@@ -405,13 +435,19 @@ class AsyncMegaBuffer:
                 transport == "urma",
                 p2_eids,
             )
-        if dispatch == "urma" and routes.mesh:
+        mesh_readers = (routes.mesh or 0) if dispatch == "urma" else 0
+        if mesh_readers or routes.combine_mesh:
             self.endpoint.init_mesh(
-                lambda r, port: self._exchange_ports(port, f"mesh/{r}")
+                lambda r, port: self._exchange_ports(port, f"mesh/{r}"),
+                mesh_readers,
+                routes.combine_mesh,
             )
-        if routes.p1:
+        if routes.p1 or routes.dispatch_p1:
             self.endpoint.init_p1(
-                lambda port: self._exchange_ports(port, "p1"), p1_eids, routes.p1
+                lambda port: self._exchange_ports(port, "p1"),
+                p1_eids,
+                routes.p1,
+                routes.dispatch_p1,
             )
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]

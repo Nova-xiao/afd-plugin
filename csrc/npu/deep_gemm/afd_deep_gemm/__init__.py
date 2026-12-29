@@ -110,6 +110,8 @@ def precompile_async(
     combine_inflight_groups: int | None = None,
     dispatch_mesh_aivs: int | None = None,
     combine_p1_aivs: int | None = None,
+    dispatch_p1_aivs: int | None = None,
+    combine_mesh_aivs: int | None = None,
 ) -> dict[str, Path]:
     """Build the 4A4F kernels without creating a process group or loading an ELF."""
     rows = comm_rows_per_step(dispatch_rows_per_step, combine_rows_per_step)
@@ -123,7 +125,14 @@ def precompile_async(
         raise ValueError(
             f"AFD_DG_COMBINE_TRANSPORT must be one of {COMBINE_TRANSPORTS}"
         )
-    routes = aiv_routes(dispatch, transport, dispatch_mesh_aivs, combine_p1_aivs)
+    routes = aiv_routes(
+        dispatch,
+        transport,
+        dispatch_mesh_aivs,
+        combine_p1_aivs,
+        dispatch_p1_aivs,
+        combine_mesh_aivs,
+    )
     return {
         name: Path(entry)
         for name, entry in _C._precompile_async(
@@ -139,5 +148,6 @@ def precompile_async(
             selected_dedup(dispatch_dedup),
             routes.dispatch == "urma" and bool(routes.mesh),
             selected_send_bucket(send_bucket),
+            bool(routes.combine_mesh),
         ).items()
     }

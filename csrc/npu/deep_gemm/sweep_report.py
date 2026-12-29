@@ -266,6 +266,8 @@ def report(paths, out):
             rank.get("combine_inflight_groups", 1),
             rank.get("dispatch_mesh_aivs", None),
             rank.get("combine_p1_aivs", 0),
+            rank.get("dispatch_p1_aivs", 0),
+            rank.get("combine_mesh_aivs", 0),
             rank.get("dispatch_dedup", False),
             rank.get("send_bucket", False),
             rank.get("send_bucket_min_tokens"),
@@ -289,12 +291,14 @@ def report(paths, out):
         combine_groups,
         dispatch_mesh_aivs,
         combine_p1_aivs,
+        dispatch_p1_aivs,
+        combine_mesh_aivs,
         dedup,
         bucket,
         bucket_min,
     ) = next(
         iter(variants),
-        ("native", "mte", "native", False, 2, 2, 1, None, 0, False, False, None),
+        ("native", "mte", "native", False, 2, 2, 1, None, 0, 0, 0, False, False, None),
     )
     ep8 = {
         rank.get("combine_transport", "native")
@@ -313,6 +317,10 @@ def report(paths, out):
         dispatch_mesh_aivs,
         "Combine P1 AIVs",
         combine_p1_aivs,
+        "Dispatch P1 AIVs",
+        dispatch_p1_aivs,
+        "Combine Mesh AIVs",
+        combine_mesh_aivs,
         "Dispatch dedup",
         dedup,
         "Send bucket",
@@ -370,6 +378,8 @@ def report(paths, out):
                                     combine_inflight_groups=combine_groups,
                                     dispatch_mesh_aivs=dispatch_mesh_aivs,
                                     combine_p1_aivs=combine_p1_aivs,
+                                    dispatch_p1_aivs=dispatch_p1_aivs,
+                                    combine_mesh_aivs=combine_mesh_aivs,
                                     dispatch_dedup=dedup,
                                     send_bucket=bucket,
                                     dispatch_transport=dispatch,
@@ -403,6 +413,8 @@ def report(paths, out):
             record["source_order"] = order if split else "native"
             record["dispatch_mesh_aivs"] = dispatch_mesh_aivs if split else None
             record["combine_p1_aivs"] = combine_p1_aivs if split else 0
+            record["dispatch_p1_aivs"] = dispatch_p1_aivs if split else 0
+            record["combine_mesh_aivs"] = combine_mesh_aivs if split else 0
             record["dispatch_dedup"] = dedup if split else False
             record["send_bucket"] = bucket if split else False
             record["send_bucket_active"] = (
@@ -440,6 +452,8 @@ def report(paths, out):
                         combine_inflight_groups=combine_groups,
                         dispatch_mesh_aivs=dispatch_mesh_aivs,
                         combine_p1_aivs=combine_p1_aivs,
+                        dispatch_p1_aivs=dispatch_p1_aivs,
+                        combine_mesh_aivs=combine_mesh_aivs,
                         dispatch_dedup=dedup,
                         send_bucket=bucket,
                         dispatch_transport=dispatch,
@@ -476,6 +490,8 @@ def report(paths, out):
                     combine_inflight_groups=combine_groups,
                     dispatch_mesh_aivs=dispatch_mesh_aivs,
                     combine_p1_aivs=combine_p1_aivs,
+                    dispatch_p1_aivs=dispatch_p1_aivs,
+                    combine_mesh_aivs=combine_mesh_aivs,
                     dispatch_dedup=dedup,
                     send_bucket=bucket,
                     dispatch_transport=dispatch,

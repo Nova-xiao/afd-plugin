@@ -28,21 +28,21 @@ A 在生成路由表时标记同一 F 上的重复输入。原路径由命中该
 
 两个方向各选 `mte`（默认）或 `urma`。默认路径由同一个 AIV1 轮流下发拉取和回写，两边有各自的 UB 缓冲，都用 MTE2 读、MTE3 写。每个方向使用交换网络 URMA 时，主端点为该方向建立 32 条独立队列。
 
-每张 F 的 32 个 AIV1 各自处理固定的行，每个核都做读取和回写。见[单算子实验](SWEEP.md#混合-dispatch-与双平面-combine)。
+每张 F 的 32 个 AIV1 各自处理固定的行，每个核都做读取和回写。见[单算子实验](SWEEP.md#urma-三路分流与-mte-双路配置)。
 
-- `AFD_DG_DISPATCH_TRANSPORT` 为全部读核选择 `mte` 或 `urma`。`AFD_DG_DISPATCH_MESH_AIVS=auto` 保留原选路。显式填 0–32 后，MTE 在两个核域平分主路核数，奇数时第一个域多分一个。设 16 时，0–7、16–23 号核走单路径，其余走多路径。URMA 仍按前 16 核 Mesh、后 16 核 P2 分配。
+- `AFD_DG_DISPATCH_TRANSPORT` 为全部读核选择 `mte` 或 `urma`。`AFD_DG_DISPATCH_MESH_AIVS=auto` 保留原选路。显式填 0–32 后，MTE 在两个核域平分主路核数，奇数时第一个域多分一个。设 16 时，0–7、16–23 号核走单路径，其余走多路径。URMA 先分配 Mesh 读核，再分配 `AFD_DG_DISPATCH_P1_AIVS` 个 P1 读核，剩余走 P2。
 - MTE 双路沿用 [lqy16 的成对建联方案](https://github.com/lqy16/afd-urma-a5-handoff/blob/55dc4a62844cb06087df28e79f449710cbcbe5ae/docs/megaffn-optimizations/mte.md)。每个 rank 注册一次窗口，在同一次 `HcclChannelAcquire` 提交 7 个主描述符和 4 个跨角色备用描述符。同一对描述符共用第 1 层 UB_MEM 端点、内存句柄和标签。F 侧 `pathMode` 依次为 1、2，A 侧为 1、1。两条通道句柄必须不同，F 侧两个远端地址必须不同且非空。
 - 控制消息始终走主地址。双路 MTE 读写时，每个核沿同一映射拉取并回写。切换到 URMA Combine 后，回写独立选平面。MTE 多路径采用硬件选路，实际 Mesh、P1、P2 流量见[物理端口验证](SWEEP.md#物理端口验证)。
-- URMA 在每对 A–F 的直连端点上单独建队列。四轮配对覆盖全部 16 对，单对的队列数等于 Mesh 读核数。读核按物理 A 选择队列，同一张 A 的两个槽共用队列并通过偏移区分。P2 的队列可以访问多个 A。
-- `AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_COMBINE_P1_AIVS=8` 让编号 3、7、…、31 的 AIV1 走两口平面 P1，其余 24 个走 P2。P1 额外注册同一块通信内存并创建 32 条队列。每个核使用所选平面的队列、远端地址和访问凭据。读队列始终独立，写入完成后仍按原协议发布进度。
+- URMA 在每对 A–F 的直连端点上单独建队列。四轮配对覆盖全部 16 对，每对的队列数为 Mesh 读核数加写核数，两个方向分别使用独立的提交和完成队列。每个核按物理 A 选择队列，同一张 A 的两个槽共用队列并通过偏移区分。P1、P2 的队列都能访问多个 A。
+- `AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_COMBINE_P1_AIVS=8` 让编号 3、7、…、31 的 AIV1 走两口平面 P1，其余 24 个走 P2。设置 `AFD_DG_COMBINE_MESH_AIVS` 后，前 N 核写 Mesh，再从余下的核中均匀选择 P1 写核。每个核使用所选平面的队列、远端地址和访问凭据。读队列始终独立，写入完成后仍按原协议发布进度。
 
 `AFD_DG_DISPATCH_TRANSPORT=urma` 时，未缓存的行按原路由读取 A 槽。每行用两条 URMA READ 分别将 FP8 输入和 MX scale 直接搬到 F 本地 GM 输入环。每个 AIV1 对该 M 块用到的每条队列各提交一个带 fence 的 NOP，最多挂起 4 块。按块记录尚未回执的队列，全部完成后该核只贡献一次 `kDispatched`，无行可搬的核直接贡献。AIC 等该块所有核就绪后执行 Linear1。此流水仅覆盖已领取任务，未跨任务预取。A 侧发布、路由元数据和输入环复用条件不变。
 
 `AFD_DG_COMBINE_TRANSPORT=mte` 保留原有 F 到 A 的 BF16 行回写。设置为 `urma` 后，F 卡的 AIV1 把本地输出环中每行的 GM 地址和目标偏移写成 URMA WRITE 描述符，交给 HCOMM 的 UBC_CTP 通道传输。目标偏移由 A 的槽号、Combine 缓冲区偏移和原始 token/TopK 行号计算。共享专家、归约和完成标志继续走原路径。两种模式都可以独立搭配 `AFD_DG_SOURCE_ORDER`。
 
 - 任一方向开启 URMA 时，八个端点在原有对称区上额外注册 URMA 内存。无需再分配一份专家输出，通信队列本身会占用额外资源。
-- 回写时每个 M 块提交一次描述符。每 16 个 M 块以及最后一组，用带 fence 的 NOP 确认先前的 WRITE 已完成。等完成记录期间，AIV1 仍可推进输入读取和激活计算。本核在该组无数据且此前的回写已全部确认时可直接报告完成。
-- `AFD_DG_COMBINE_INFLIGHT_GROUPS` 控制每条回写队列的在途组数。默认 1，设为 2 或 3 时可以在等待前一组回执期间继续发下一组。每次按序确认一组，只释放这一组的输出地址。详见[在途组数实验](SWEEP.md#调整-urma-combine-在途组数)。
+- 回写时每个 M 块提交一次描述符。每 16 个 M 块以及最后一组，用带 fence 的 NOP 确认先前的 WRITE 已完成。Mesh 回写对该组涉及的每张 A 各发一个 NOP，即使最后一块只写一张 A，也要等全组的目标卡全部回执。等完成记录期间，AIV1 仍可推进输入读取和激活计算。本核在该组无数据且此前的回写已全部确认时可直接报告完成。
+- `AFD_DG_COMBINE_INFLIGHT_GROUPS` 控制每个 AIV1 的在途回写组数。默认 1，设为 2 或 3 时可以在等待前一组回执期间继续发下一组。每次按序确认一组，只释放这一组的输出地址。详见[在途组数实验](SWEEP.md#调整-urma-combine-在途组数)。
 - 确认后发布 `kCombineSent`，允许 AIC 复用本地输出环。全部核完成最后一组后再向对应的 A 槽写 `done`。通道建立失败、完成记录报错或超时均按失败处理，不自动切回 MTE。
 
 队列实现来自 [DeepGEMM-Ascend fd5d22d 的 comm/urma.hpp](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7/deep_gemm/include/deep_gemm/comm/urma.hpp)，沿用目录内 MIT 许可。本分支新增异步 FFN 接入和完成错误检查。见[单算子对照](SWEEP.md)和[端到端对照](../../../recipe/npu/va035/README.md#urma-dispatch-与-combine-对照)。

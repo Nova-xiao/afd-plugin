@@ -80,23 +80,36 @@ case "$AFD_DG_SOURCE_ORDER" in
     *) echo "Expected contiguous or interleaved" >&2; exit 2 ;;
 esac
 export AFD_DG_DISPATCH_MESH_AIVS="${AFD_DG_DISPATCH_MESH_AIVS-auto}"
+export AFD_DG_DISPATCH_P1_AIVS="${AFD_DG_DISPATCH_P1_AIVS-0}"
+export AFD_DG_COMBINE_MESH_AIVS="${AFD_DG_COMBINE_MESH_AIVS-0}"
 export AFD_DG_COMBINE_P1_AIVS="${AFD_DG_COMBINE_P1_AIVS-0}"
-if [[ ! $AFD_DG_DISPATCH_MESH_AIVS =~ ^(auto|[0-9]|[12][0-9]|3[0-2])$ ||
-      ! $AFD_DG_COMBINE_P1_AIVS =~ ^([0-9]|[12][0-9]|3[0-2])$ ]]; then
-    echo 'Dispatch Mesh and Combine P1 require 0..32 AIVs. Dispatch also accepts auto.' >&2
+mesh_readers=$AFD_DG_DISPATCH_MESH_AIVS
+if [[ $mesh_readers == auto ]]; then mesh_readers=0; fi
+for count in "$mesh_readers" "$AFD_DG_DISPATCH_P1_AIVS" "$AFD_DG_COMBINE_MESH_AIVS" "$AFD_DG_COMBINE_P1_AIVS"; do
+    if [[ ! $count =~ ^([0-9]|[12][0-9]|3[0-2])$ ]]; then
+        echo 'Expected 0..32 AIV1s per link. Dispatch Mesh also accepts auto.' >&2
+        exit 2
+    fi
+done
+if (( mesh_readers + AFD_DG_DISPATCH_P1_AIVS > 32 || AFD_DG_COMBINE_MESH_AIVS + AFD_DG_COMBINE_P1_AIVS > 32 )); then
+    echo 'Mesh + P1 must not exceed 32 AIV1s in either direction' >&2
     exit 2
 fi
-if [[ $AFD_DG_COMBINE_P1_AIVS != 0 && ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma ]]; then
-    echo 'Positive AFD_DG_COMBINE_P1_AIVS requires AFD_DG_COMBINE_TRANSPORT=urma' >&2
+if [[ $AFD_DG_DISPATCH_P1_AIVS != 0 && ${AFD_DG_DISPATCH_TRANSPORT:-mte} != urma ]]; then
+    echo 'P1 readers require AFD_DG_DISPATCH_TRANSPORT=urma' >&2
     exit 2
 fi
-if [[ $AFD_DG_DISPATCH_MESH_AIVS != auto || $AFD_DG_COMBINE_P1_AIVS != 0 ]]; then
-    grep -q '^FFN_PAIRED_MTE_OK' "$root/offline.log" || {
+if [[ ( $AFD_DG_COMBINE_P1_AIVS != 0 || $AFD_DG_COMBINE_MESH_AIVS != 0 ) && ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma ]]; then
+    echo 'Mesh/P1 writers require AFD_DG_COMBINE_TRANSPORT=urma' >&2
+    exit 2
+fi
+if [[ $AFD_DG_DISPATCH_MESH_AIVS != auto || $AFD_DG_COMBINE_P1_AIVS != 0 || $AFD_DG_DISPATCH_P1_AIVS != 0 || $AFD_DG_COMBINE_MESH_AIVS != 0 ]]; then
+    grep -q '^FFN_THREE_ROUTES_OK' "$root/offline.log" || {
         echo 'Rebuild BS_BUILD with build_sweep.sh for DG AIV routes' >&2
         exit 1
     }
 fi
-echo "Dispatch Mesh AIVs=$AFD_DG_DISPATCH_MESH_AIVS Combine P1 AIVs=$AFD_DG_COMBINE_P1_AIVS"
+echo "Mesh/P1 AIV1s: Dispatch=$AFD_DG_DISPATCH_MESH_AIVS/$AFD_DG_DISPATCH_P1_AIVS Combine=$AFD_DG_COMBINE_MESH_AIVS/$AFD_DG_COMBINE_P1_AIVS"
 export AFD_DG_SEND_BUCKET="${AFD_DG_SEND_BUCKET-0}"
 if [[ ! $AFD_DG_SEND_BUCKET =~ ^[01]$ ]]; then
     echo 'AFD_DG_SEND_BUCKET must be 0 or 1' >&2

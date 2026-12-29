@@ -431,6 +431,8 @@ def run(args):
             else bench.case.buf.combine_inflight_groups,
             dispatch_mesh_aivs=None if native else bench.case.buf.dispatch_mesh_aivs,
             combine_p1_aivs=0 if native else bench.case.buf.combine_p1_aivs,
+            dispatch_p1_aivs=0 if native else bench.case.buf.dispatch_p1_aivs,
+            combine_mesh_aivs=0 if native else bench.case.buf.combine_mesh_aivs,
             dispatch_dedup=False if native else bench.case.buf.dispatch_dedup,
             send_bucket=send_bucket,
             send_bucket_min_tokens=dg._C._async_send_bucket_min_tokens
@@ -461,6 +463,9 @@ def run(args):
                         "shape",
                         report["dispatch_transport"],
                         report["combine_transport"],
+                        dispatch_p1=report["dispatch_p1_aivs"],
+                        combine_mesh=report["combine_mesh_aivs"],
+                        combine_p1=report["combine_p1_aivs"],
                     )
                     audit.start()
                 sync()

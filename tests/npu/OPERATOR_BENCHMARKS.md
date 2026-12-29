@@ -41,8 +41,8 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid --dispatch-
 
 - `--dispatch-transport urma` (default for this test) uses URMA for all
   readers. Repeat with `--dispatch-transport mte` in a fresh output directory
-  for all-MTE reads. URMA assigns the first N AIV1s to Mesh and the rest
-  to P2. MTE distributes the N single-path cores across two 16-core
+  for all-MTE reads. URMA assigns the first N AIV1s to Mesh, the next
+  `--dispatch-p1-aivs` cores to P1 (default zero), and the rest to P2. MTE distributes the N single-path cores across two 16-core
   domains, with the extra core in the first domain for odd N. The
   remaining cores use multi-path. MTE requests both mappings in one
   acquire and leaves physical port selection to the device.
@@ -71,9 +71,10 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
 the timed rounds. Each case in `port_flits.csv` reports Mesh, P1 and P2
 deltas. `report.zip` contains per-port shares in `port_flits_by_port.csv`
 and raw snapshots under `flits/`. For equal-row
-isolated reads check F RX, for writes check F TX. The test flags a Mesh
-share outside N/32 ±5 percentage points, a missing side of a split or
-unavailable counters. Duplex shares are observational. See the
+isolated reads check F RX, for writes check F TX. The test checks the
+Mesh share for MTE and each of the three shares for URMA. It flags deviations
+above five percentage points from N/32, missing traffic on an assigned
+path and unavailable counters. Duplex shares are observational. See the
 [physical port checks](../../csrc/npu/deep_gemm/SWEEP.md#物理端口验证)
 for device mapping and permissions. Use `--profile only` in a separate
 run for msprof time series in `ports.csv`.
@@ -84,7 +85,30 @@ registration. Compare `*/ipc/mappings.csv` in `report.zip` with the per-F
 port counters. See [IPC diagnostics](../../csrc/npu/deep_gemm/SWEEP.md#ipc-映射诊断)
 for the equivalent split-operator run and status definitions.
 
-### URMA Combine across### URMA Combine across two switch planes
+### Three-way URMA Dispatch and Combine
+
+Use the same guard. Each F uses the same 32 AIV1s for both directions.
+Choose the Mesh and P1 counts independently per direction. The sum must
+be at most 32. All remaining cores use P2. This example reads with 12/6/14
+and writes with 11/5/16 cores in Mesh/P1/P2 order.
+
+```bash
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+  --dispatch-transport urma --combine-transport urma --active-f 1 2 3 4 \
+  --dispatch-mesh-aivs 12 --dispatch-p1-aivs 6 \
+  --combine-mesh-aivs 11 --combine-p1-aivs 5 --profile off --check-ports \
+  --output build/comm-urma-three
+```
+
+The default matrix runs isolated reads, isolated writes and duplex cases.
+For `--directions dispatch` omit the write options. For `--directions combine`
+omit the read options. The test adds a P2-only write control. Use
+`--plan-only` to inspect the matrix without a device. See the
+[operator sweep](../../csrc/npu/deep_gemm/SWEEP.md#urma-三路分流与-mte-双路配置)
+and [end-to-end recipe](../../recipe/npu/va035/README.md#urma-三路分流与-mte-双路配置)
+for the equivalent environment variables.
+
+### URMA Combine across two switch planes
 
 Use the same guard. This sweep compares the six-port P2 control with
 mixed writes and the two-port P1 control. It tests Combine alone and with

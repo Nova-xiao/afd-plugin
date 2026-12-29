@@ -149,8 +149,9 @@ set a common Attention token capacity before DBO and a separate scheduling
 limit per DP. Each stage receives its own ticket after the DBO handoff.
 [A.Send route bucketing](../../recipe/npu/va035/README.md#a-侧路由分桶)
 is opt-in and works with either transport and with Dispatch deduplication.
-The [Dispatch link sweep](../../recipe/npu/va035/README.md#混合-dispatch-与双平面-combine)
+The [link sweep](../../recipe/npu/va035/README.md#urma-三路分流与-mte-双路配置)
 selects one transport for all reads. MTE distributes single-path and
 multi-path mappings within each core domain. When both directions use
-MTE, writes follow the same mapping. URMA splits reads between Mesh and
-P2 and controls the Combine plane split independently.
+MTE, writes follow the same mapping. URMA assigns the same 32 AIV1s to Mesh, P1 and
+P2 independently for Dispatch and Combine. Each direction specifies two
+counts (Mesh and P1). The remaining cores use P2.

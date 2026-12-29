@@ -13,8 +13,8 @@ export BS_BUILD=${BS_BUILD:?Set BS_BUILD to the 64K build_sweep.sh directory}
 export DG_JIT_CACHE_DIR
 DG_JIT_CACHE_DIR=$(sed -n 's/^OFFLINE_CACHE=//p' "$BS_BUILD/offline.log")
 test -d "$DG_JIT_CACHE_DIR"
-if [[ ${AFD_DG_DISPATCH_MESH_AIVS-auto} != auto || ${AFD_DG_COMBINE_P1_AIVS-0} != 0 ]]; then
-    grep -q '^FFN_PAIRED_MTE_OK' "$BS_BUILD/offline.log" || {
+if [[ ${AFD_DG_DISPATCH_MESH_AIVS-auto} != auto || ${AFD_DG_COMBINE_P1_AIVS-0} != 0 || ${AFD_DG_DISPATCH_P1_AIVS-0} != 0 || ${AFD_DG_COMBINE_MESH_AIVS-0} != 0 ]]; then
+    grep -q '^FFN_THREE_ROUTES_OK' "$BS_BUILD/offline.log" || {
         echo 'Rebuild BS_BUILD with build_sweep.sh for DG AIV routes' >&2
         exit 1
     }

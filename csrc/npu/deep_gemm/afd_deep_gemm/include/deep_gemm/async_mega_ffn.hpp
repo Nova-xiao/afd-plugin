@@ -558,11 +558,154 @@ struct DispatchReader {
 };
 #endif
 
+#if AFD_DG_URMA_COMBINE
+// A switched SQ can address every A. On Mesh each A has its own SQ, so a
+// logical group is complete only after its last destination acknowledges it.
+template <bool Direct>
+struct CombineWriter {
+    static constexpr uint32_t kWindow = AFD_DG_COMBINE_INFLIGHT_GROUPS;
+    static constexpr uint32_t kRows = ceil_div(BLOCK_M, kNumAICores);
+    static constexpr uint32_t kQueues = Direct ? kAttention : 1;
+    static constexpr uint32_t kRanks = Direct ? 2 : kWorld;
+    using State = urma::State<kRanks>;
+    static constexpr uint32_t kStateBytes = aligned(sizeof(State) * kQueues, urma::kNumWQEBBBytes);
+    static constexpr uint32_t kStride = (kRows + 1) * urma::kNumWQEBBBytes;
+    static constexpr uint32_t kBytes = kStateBytes + kQueues * kStride;
+    __ubuf__ State* states;
+    __ubuf__ uint8_t* stages;
+    urma::Jetty<kRanks, 1, kRows + 1, kCommDone> queue;
+    uint32_t active = 0, group = 0, submitted = 0, retired = 0;
+    uint32_t pending[kWindow]{};
+
+    __aicore__ void select(uint32_t i) {
+        queue.state = states + i;
+        queue.wqe_stages = reinterpret_cast<__ubuf__ uint64_t*>(stages + i * kStride);
+    }
+
+    __aicore__ CombineWriter(__ubuf__ uint8_t* scratch, __gm__ void* channels,
+                            uint32_t rank, uint32_t core, uint32_t members):
+        states(reinterpret_cast<__ubuf__ State*>(scratch)), stages(scratch + kStateBytes),
+        queue(states, reinterpret_cast<__ubuf__ uint64_t*>(stages), Direct ? 1u : rank) {
+        for (uint32_t i = 0; i < kQueues; ++i) {
+            if (Direct && !(members & (1u << i)))
+                continue;
+            select(i);
+            if constexpr (Direct)
+                queue.init(reinterpret_cast<__gm__ void*>(asc_load_dev(static_cast<__gm__ uint64_t*>(channels) + i)), core);
+            else
+                queue.init(channels, core);
+            const auto q = queue.state;
+            if (q->sq_depth <= kWindow * (kNumCompletionMBlocks * kRows + 1) + 4 ||
+                q->cq_depth < kWindow || q->completed != q->completions) {
+                __asc_aicore::printf("URMA Combine invalid queue rank=%u sq=%u cq=%u groups=%u\n",
+                                     rank, q->sq_depth, q->cq_depth, kWindow);
+                trap();
+            }
+        }
+        acquire();
+    }
+
+    __aicore__ uint32_t outstanding() const {
+        if constexpr (Direct)
+            return submitted - retired;
+        return states->completions - states->completed;
+    }
+
+    __aicore__ void write(uint32_t peer, uint64_t offset, __gm__ const void* src, uint32_t bytes) {
+        if constexpr (Direct) {
+            select(peer);
+            active |= 1u << peer;
+            queue.num_written_wqes = queue.state->head - queue.state->committed_head;
+        }
+        const auto q = queue.state;
+        q->head = queue.write_at(q->head, Direct ? 0 : peer, offset, src, bytes);
+    }
+
+    // Return true only for an empty group with no older group in flight.
+    __aicore__ bool flush(bool checkpoint) {
+        if constexpr (!Direct) {
+            const bool idle = states->head == states->start_head;
+            if (checkpoint && !idle) {
+                queue.append_checkpoint(states->head);
+                queue.advance_checkpoint();
+            }
+            queue.flush_stage();
+            return checkpoint && idle;
+        } else {
+            group |= active;
+            const bool idle = !group && !outstanding();
+            if (checkpoint && !idle) {
+                // Include peers last written in earlier blocks of this group.
+                // An empty mask behind older writes still retires in FIFO order.
+                pending[submitted % kWindow] = group;
+                ++submitted;
+                active = group;
+                group = 0;
+            }
+            for (uint32_t i = 0; i < kQueues; ++i) {
+                if (!(active & (1u << i)))
+                    continue;
+                select(i);
+                const auto q = queue.state;
+                queue.stage_head = q->committed_head;
+                queue.num_written_wqes = q->head - q->committed_head;
+                if (checkpoint) {
+                    queue.append_checkpoint(q->head);
+                    queue.advance_checkpoint();
+                }
+                queue.flush_stage(false);
+            }
+            notify<PIPE_MTE3, PIPE_S>(kCommDone);
+            return checkpoint && idle;
+        }
+    }
+
+    __aicore__ void acquire() {
+        queue.begin_stage(Direct ? 0u : states->head);
+    }
+
+    __aicore__ void commit() {
+        if constexpr (!Direct) {
+            queue.commit();
+        } else {
+            for (uint32_t i = 0; i < kQueues; ++i) {
+                if (active & (1u << i)) {
+                    select(i);
+                    queue.commit();
+                }
+            }
+            active = 0;
+        }
+    }
+
+    __aicore__ bool poll() {
+        if constexpr (!Direct) {
+            const uint32_t before = states->completed;
+            return queue.poll() != before;
+        } else {
+            auto& mask = pending[retired % kWindow];
+            for (uint32_t i = 0; i < kQueues; ++i) {
+                if (!(mask & (1u << i)))
+                    continue;
+                select(i);
+                const uint32_t before = queue.state->completed;
+                if (queue.poll() != before)
+                    mask &= ~(1u << i);
+            }
+            if (mask)
+                return false;
+            ++retired;
+            return true;
+        }
+    }
+};
+#endif
+
 // The communication unit test supplies ready rows and no GEMM producer/consumer.
 // Production launches always instantiate the full pipeline.
 enum class CommPath { Full, DispatchOnly, CombineOnly, Duplex };
 
-template <uint32_t Group, bool kLowLatency, CommPath path = CommPath::Full, bool kDirect = false>
+template <uint32_t Group, bool kLowLatency, CommPath path = CommPath::Full, bool kDirect = false, bool kDirectWrite = false>
 __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          float activation_clamp, uint32_t core_idx, layout::SymBuffer sym,
                                          uint32_t selection, uint32_t interleaved, uint64_t step, __gm__ void* channels,
@@ -577,7 +720,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     #pragma unroll
     for (uint32_t m = 0; m < width; ++m) {
         const uint32_t src = member_lane<Group>(selection, m);
-        if constexpr (kDirect) {
+        if constexpr (kDirect || kDirectWrite) {
             if (m < member_count<Group>(selection))
                 attention_mask |= 1u << (src / kSlots);
         }
@@ -617,29 +760,12 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     uint32_t read_blocks[kReadWindow]{};
 #endif
 #if AFD_DG_URMA_COMBINE
-    // One queue per AIV1. Reuse the MTE push scratch for queue state and
-    // up to eight row WRITEs plus one fenced NOP. The BF16 payload stays in GM.
-    using QueueState = urma::State<kWorld>;
-    constexpr uint32_t rows_per_core = ceil_div(BLOCK_M, kNumAICores);
-    constexpr uint32_t wqes_per_stage = rows_per_core + 1;
-    constexpr auto state_addr = aligned(ub_progress_delta.offset(1), kNumUBAlignmentBytes);
-    constexpr auto wqe_addr = aligned(state_addr + sizeof(QueueState), urma::kNumWQEBBBytes);
-    static_assert(wqe_addr + wqes_per_stage * urma::kNumWQEBBBytes <= UBSizeBytes);
-    const auto queue = reinterpret_cast<__ubuf__ QueueState*>(state_addr);
-    urma::Jetty<kWorld, 1, wqes_per_stage, kCommDone> jetty(
-        queue, reinterpret_cast<__ubuf__ uint64_t*>(wqe_addr), writes, rank_idx, core_idx);
-    // The window includes the group being filled. Reserve one fenced NOP per
-    // group, plus the SQ guard used by Jetty::transfer_at.
-    constexpr uint32_t kWriteWindow = AFD_DG_COMBINE_INFLIGHT_GROUPS;
-    constexpr uint32_t kGroupWqes = kNumCompletionMBlocks * rows_per_core + 1;
+    using Writer = CombineWriter<kDirectWrite>;
+    constexpr uint32_t kWriteWindow = Writer::kWindow;
     static_assert(kWriteWindow >= 1 && kWriteWindow * kNumCompletionMBlocks <= kConfig.get_num_ring_blocks());
-    if (queue->sq_depth <= kWriteWindow * kGroupWqes + 4 || queue->cq_depth < kWriteWindow ||
-        queue->completed != queue->completions) {
-        __asc_aicore::printf("URMA Combine invalid queue rank=%u sq=%u cq=%u groups=%u\n",
-                             rank_idx, queue->sq_depth, queue->cq_depth, kWriteWindow);
-        trap();
-    }
-    jetty.begin_stage(queue->head);
+    constexpr auto state_addr = aligned(ub_progress_delta.offset(1), urma::kNumWQEBBBytes);
+    static_assert(state_addr + Writer::kBytes <= UBSizeBytes);
+    Writer writer(reinterpret_cast<__ubuf__ uint8_t*>(state_addr), writes, rank_idx, core_idx, attention_mask);
 #else
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
     constexpr uint32_t num_push_stages = (UBSizeBytes - ub_push_token.addr) / ub_push_token.size_per_stage();
@@ -1171,10 +1297,9 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 #if AFD_DG_URMA_COMBINE
         // Each CQE frees only the oldest group. Jetty::poll advances the SQ
         // tail to that NOP, even if later groups have already been submitted.
-        const uint32_t completed = queue->completed;
-        if (completed != queue->completions) {
+        if (writer.outstanding()) {
             auto poll_mark = detail.now();
-            const bool write_done = jetty.poll() != completed;
+            const bool write_done = writer.poll();
             detail.lap(poll_mark, FfnDetail::PushPoll);
             if constexpr (kDetail) {
                 if (detail.enabled) {
@@ -1204,7 +1329,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                     }
                 }
             } else {
-                const bool full = queue->completions - completed >= kWriteWindow;
+                const bool full = writer.outstanding() >= kWriteWindow;
                 if constexpr (kProfile) {
                     ++cq_missing;
                     write_window_full += full && push.pool_block_idx < num_routed_m_blocks;
@@ -1249,7 +1374,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             constexpr uint32_t row_bytes = kHidden * sizeof(bfloat16_t);
             const uint64_t dst_offset = slot_offset(lane % kSlots) + kA.combine_input.offset +
                                         static_cast<uint64_t>(combine_m_idx) * row_bytes;
-            queue->head = jetty.write_at(queue->head, lane / kSlots, dst_offset, src, row_bytes);
+            writer.write(lane / kSlots, dst_offset, src, row_bytes);
             detail.lap(push_mark, FfnDetail::PushWrite);
 #else
             const uint32_t stage_idx = push.stage_idx;
@@ -1288,26 +1413,19 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                                      (!kLowLatency && push.pool_block_idx == num_routed_m_blocks));
 #if AFD_DG_URMA_COMBINE
             static_assert(!kLowLatency && !kHasSharedExperts);
-            // An empty group behind an outstanding write still needs an
-            // ordered checkpoint. Only an idle SQ may retire it immediately.
-            if (checkpoint && queue->head != queue->start_head) {
-                jetty.append_checkpoint(queue->head);
-                jetty.advance_checkpoint();
-                if constexpr (kProfile) {
-                    const uint32_t pending = queue->completions - queue->completed;
-                    if (pending > peak_write_groups)
-                        peak_write_groups = pending;
-                }
-            } else if (checkpoint) {
+            if (writer.flush(checkpoint)) {
                 push.retired_blocks = push.pool_block_idx;
                 publish_block_progress(layout::kCombineSent, push.retired_blocks - 1);
             }
-            jetty.flush_stage();
+            if constexpr (kProfile) {
+                if (checkpoint && writer.outstanding() > peak_write_groups)
+                    peak_write_groups = writer.outstanding();
+            }
             detail.lap(push_mark, FfnDetail::PushFlush);
             // The single stage's MTE3 -> S credit retires all SQ stores before the doorbell.
-            jetty.begin_stage(queue->head);
+            writer.acquire();
             detail.lap(push_mark, FfnDetail::PushCredit);
-            jetty.commit();
+            writer.commit();
             detail.lap(push_mark, FfnDetail::PushCommit);
             asc_sync_data_barrier(DSB_DDR);
             detail.lap(push_mark, FfnDetail::PushBarrier);
@@ -1440,7 +1558,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 #if AFD_DG_URMA_DISPATCH
                     (!kUrmaRead || reader.completed == reader.completions) &&
 #endif
-                    push.pool_block_idx == num_routed_m_blocks && queue->completed != queue->completions) {
+                    push.pool_block_idx == num_routed_m_blocks && writer.outstanding()) {
                     detail.totals[FfnDetail::DrainOnly] += duration;
                     ++detail.totals[FfnDetail::DrainTurns];
                 }
@@ -1499,14 +1617,14 @@ __aicore__ inline bool mte_mesh_reader(uint32_t core, uint32_t mesh_aivs) {
 
 // The transport is common to every reader in this launch. Only its
 // endpoint or UB_MEM mapping varies with the AIV1 index.
-template <uint32_t CP, CommPath path>
-__aicore__ inline void run_aiv1(GM buffer, uint32_t count, layout::SymBuffer sym, float clamp,
+template <uint32_t CP, CommPath path, bool DirectWrite>
+__aicore__ inline void run_reader(GM buffer, uint32_t count, layout::SymBuffer sym, float clamp,
                                uint32_t core, uint32_t selection, uint32_t interleaved, uint64_t step,
                                __gm__ void* channels, __gm__ void* writes, __gm__ uint64_t* profile,
                                __gm__ void* routes, uint32_t mesh_aivs) {
 #if AFD_DG_URMA_MESH
     if (core < mesh_aivs) {
-        aiv1_epilogue_comm<CP, false, path, true>(
+        aiv1_epilogue_comm<CP, false, path, true, DirectWrite>(
             buffer, count, sym.rank_idx, clamp, core, sym, selection, interleaved, step, channels, writes, profile, routes);
         return;
     }
@@ -1515,8 +1633,33 @@ __aicore__ inline void run_aiv1(GM buffer, uint32_t count, layout::SymBuffer sym
     if (routes && !mte_mesh_reader(core, mesh_aivs))
         routes = static_cast<__gm__ uint64_t*>(routes) + kAttention;
 #endif
-    aiv1_epilogue_comm<CP, false, path>(
+    aiv1_epilogue_comm<CP, false, path, false, DirectWrite>(
         buffer, count, sym.rank_idx, clamp, core, sym, selection, interleaved, step, channels, writes, profile, routes);
+}
+
+// Read and write routing are independent. Keep the original evenly spaced
+// P1 writers when Mesh is disabled and stripe the remaining writers otherwise.
+template <uint32_t CP, CommPath path>
+__aicore__ inline void run_aiv1(GM buffer, uint32_t count, layout::SymBuffer sym, float clamp,
+                                uint32_t core, uint32_t selection, uint32_t interleaved, uint64_t step,
+                                __gm__ void* channels, __gm__ void* p1, __gm__ uint64_t* profile,
+                                __gm__ void* routes, __gm__ void* write_routes, uint32_t mesh_aivs,
+                                uint32_t p1_aivs, uint32_t p1_readers, uint32_t mesh_writers) {
+    auto reads = core >= mesh_aivs && core < mesh_aivs + p1_readers ? p1 : channels;
+#if AFD_DG_URMA_MESH_WRITE
+    if (core < mesh_writers) {
+        run_reader<CP, path, true>(buffer, count, sym, clamp, core, selection, interleaved, step,
+                                   reads, write_routes, profile, routes, mesh_aivs);
+        return;
+    }
+#endif
+    const uint32_t local = core - mesh_writers;
+    // A full-Mesh write split has already returned. Keep the original
+    // constant divisor for kernels without a Mesh write path.
+    const uint32_t n = AFD_DG_URMA_MESH_WRITE ? kNumAICores - mesh_writers : kNumAICores;
+    const bool use_p1 = p1_aivs && (local + 1) * p1_aivs / n != local * p1_aivs / n;
+    run_reader<CP, path, false>(buffer, count, sym, clamp, core, selection, interleaved, step,
+                                reads, use_p1 ? p1 : channels, profile, routes, mesh_aivs);
 }
 
 template <uint32_t CP>
@@ -1524,7 +1667,8 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
                                                  uint32_t layers, uint64_t step, float clamp,
                                                  __gm__ uint32_t* receipt, uint32_t merge_limit,
                                                  uint32_t interleaved, __gm__ void* channels, __gm__ void* p1_channels, __gm__ void* dispatch_routes,
-                                                 uint32_t mesh_aivs, uint32_t p1_aivs, __gm__ uint64_t* profile) {
+                                                 __gm__ void* write_routes, uint32_t mesh_aivs, uint32_t p1_aivs,
+                                                 uint32_t p1_readers, uint32_t mesh_writers, __gm__ uint64_t* profile) {
     static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
     const auto core = static_cast<uint32_t>(block_idx);
@@ -1569,12 +1713,9 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
             }
         }
     } else {
-        // Keep row ownership and progress accounting unchanged. Each writer
-        // must take both the queue and its peer credentials from the same bank.
-        const bool use_p1 = (core + 1) * p1_aivs / kNumAICores != core * p1_aivs / kNumAICores;
-        auto writes = use_p1 ? p1_channels : channels;
         run_aiv1<CP, CommPath::Full>(buffer, count, sym, clamp, core, selection, interleaved, step,
-                                     channels, writes, profile, dispatch_routes, mesh_aivs);
+                                     channels, p1_channels, profile, dispatch_routes, write_routes,
+                                     mesh_aivs, p1_aivs, p1_readers, mesh_writers);
         if (core == 0) {
             // Input reads and writes to all selected peers have retired. Return each
             // member's original tag, never its group's total or a newer posted tag.

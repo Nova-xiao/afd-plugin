@@ -306,6 +306,8 @@ def run(args):
             combine_inflight_groups=bench.case.buf.combine_inflight_groups,
             dispatch_mesh_aivs=bench.case.buf.dispatch_mesh_aivs,
             combine_p1_aivs=bench.case.buf.combine_p1_aivs,
+            dispatch_p1_aivs=bench.case.buf.dispatch_p1_aivs,
+            combine_mesh_aivs=bench.case.buf.combine_mesh_aivs,
             dispatch_dedup=bench.case.buf.dispatch_dedup,
             send_bucket=getattr(bench.case.buf, "send_bucket", False),
             dispatch_transport=bench.case.buf.dispatch_transport,

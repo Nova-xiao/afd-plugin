@@ -16,14 +16,27 @@ if [[ $mode != native-* ]]; then
         exit 2
     fi
     export AFD_DG_DISPATCH_MESH_AIVS="${AFD_DG_DISPATCH_MESH_AIVS-auto}"
+    export AFD_DG_DISPATCH_P1_AIVS="${AFD_DG_DISPATCH_P1_AIVS-0}"
+    export AFD_DG_COMBINE_MESH_AIVS="${AFD_DG_COMBINE_MESH_AIVS-0}"
     export AFD_DG_COMBINE_P1_AIVS="${AFD_DG_COMBINE_P1_AIVS-0}"
-    if [[ ! $AFD_DG_DISPATCH_MESH_AIVS =~ ^(auto|[0-9]|[12][0-9]|3[0-2])$ ||
-          ! $AFD_DG_COMBINE_P1_AIVS =~ ^([0-9]|[12][0-9]|3[0-2])$ ]]; then
-        echo 'Dispatch Mesh and Combine P1 require 0..32 AIVs. Dispatch also accepts auto.' >&2
+    mesh_readers=$AFD_DG_DISPATCH_MESH_AIVS
+    if [[ $mesh_readers == auto ]]; then mesh_readers=0; fi
+    for count in "$mesh_readers" "$AFD_DG_DISPATCH_P1_AIVS" "$AFD_DG_COMBINE_MESH_AIVS" "$AFD_DG_COMBINE_P1_AIVS"; do
+        if [[ ! $count =~ ^([0-9]|[12][0-9]|3[0-2])$ ]]; then
+            echo 'Expected 0..32 AIV1s per link. Dispatch Mesh also accepts auto.' >&2
+            exit 2
+        fi
+    done
+    if (( mesh_readers + AFD_DG_DISPATCH_P1_AIVS > 32 || AFD_DG_COMBINE_MESH_AIVS + AFD_DG_COMBINE_P1_AIVS > 32 )); then
+        echo 'Mesh + P1 must not exceed 32 AIV1s in either direction' >&2
         exit 2
     fi
-    if [[ $AFD_DG_COMBINE_P1_AIVS != 0 && ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma ]]; then
-        echo 'Positive AFD_DG_COMBINE_P1_AIVS requires AFD_DG_COMBINE_TRANSPORT=urma' >&2
+    if [[ $AFD_DG_DISPATCH_P1_AIVS != 0 && ${AFD_DG_DISPATCH_TRANSPORT:-mte} != urma ]]; then
+        echo 'P1 readers require AFD_DG_DISPATCH_TRANSPORT=urma' >&2
+        exit 2
+    fi
+    if [[ ( $AFD_DG_COMBINE_P1_AIVS != 0 || $AFD_DG_COMBINE_MESH_AIVS != 0 ) && ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma ]]; then
+        echo 'Mesh/P1 writers require AFD_DG_COMBINE_TRANSPORT=urma' >&2
         exit 2
     fi
     export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE-0}"
@@ -66,6 +79,8 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_DG_LAYER_TIMING="${AFD_DG_LAYER_TIMING:-0}" \
         -e NATIVE_DG_COMBINE_TRANSPORT="${NATIVE_DG_COMBINE_TRANSPORT:-mte}" \
         -e AFD_DG_DISPATCH_MESH_AIVS="${AFD_DG_DISPATCH_MESH_AIVS:-auto}" \
+        -e AFD_DG_DISPATCH_P1_AIVS="${AFD_DG_DISPATCH_P1_AIVS:-0}" \
+        -e AFD_DG_COMBINE_MESH_AIVS="${AFD_DG_COMBINE_MESH_AIVS:-0}" \
         -e AFD_DG_COMBINE_P1_AIVS="${AFD_DG_COMBINE_P1_AIVS:-0}" \
         -e AFD_DG_PORT_CHECK="${AFD_DG_PORT_CHECK:-0}" \
         -e AFD_DG_PORT_DEVICES="${AFD_DG_PORT_DEVICES:-}" \

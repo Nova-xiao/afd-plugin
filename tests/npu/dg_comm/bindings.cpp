@@ -61,6 +61,7 @@ static std::string source(const std::string& direction, bool urma, bool hybrid, 
 #define AFD_DG_URMA_DISPATCH {}
 #define AFD_DG_URMA_COMBINE {}
 #define AFD_DG_URMA_MESH {}
+#define AFD_DG_URMA_MESH_WRITE {}
 #define AFD_DG_FFN_PROFILE 0
 #define AFD_DG_DISPATCH_ROWS_PER_STEP 2
 #define AFD_DG_COMBINE_ROWS_PER_STEP 2
@@ -70,7 +71,8 @@ static std::string source(const std::string& direction, bool urma, bool hybrid, 
 namespace deep_gemm::mega_moe::async_mega_ffn {{
 template <CommPath path>
 __global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* channels, uint32_t mesh_aivs,
-                                          __gm__ void* plane1, uint32_t p1_aivs, __gm__ void* routes) {{
+                                          __gm__ void* plane1, uint32_t p1_aivs, __gm__ void* routes,
+                                          __gm__ void* write_routes, uint32_t p1_readers, uint32_t mesh_writers) {{
     asc_init();
     if ASCEND_IS_AIC {{
         return;
@@ -78,19 +80,16 @@ __global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* c
     if (asc_get_sub_block_id() == 1) {{
         const auto core = static_cast<uint32_t>(block_idx);
         const auto base = local_base(sym) + kStart;
-        // Spread P1 writers across both reader groups. At 8/32 every fourth
-        // AIV1 writes via P1. Each core keeps its original rows and queue ID.
-        const bool use_p1 = (core + 1) * p1_aivs / kNumAICores != core * p1_aivs / kNumAICores;
-        auto writes = use_p1 ? plane1 : channels;
-        run_aiv1<1, path>(base, kCapacity, sym, 0.0f, core, 0, 0, 0, channels, writes, nullptr,
-                          path == CommPath::CombineOnly && AFD_DG_URMA_COMBINE ? nullptr : routes, mesh_aivs);
+        run_aiv1<1, path>(base, kCapacity, sym, 0.0f, core, 0, 0, 0, channels, plane1, nullptr,
+                          path == CommPath::CombineOnly && AFD_DG_URMA_COMBINE ? nullptr : routes,
+                          write_routes, mesh_aivs, p1_aivs, p1_readers, mesh_writers);
     }}
 }}
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&dg_comm_rows<CommPath::{}>);
 }}
 }}
-)", int(dispatch && urma), int(writes), int(hybrid && dispatch && urma),
+)", int(dispatch && urma), int(writes), int(hybrid && dispatch && urma), int(hybrid && writes),
         direction == "duplex" ? "Duplex" : dispatch ? "DispatchOnly" : "CombineOnly");
 }
 
@@ -104,11 +103,17 @@ static pybind11::cpp_function prepare(Endpoint& ep, const std::string& direction
     // root tensor so the mapped peer offsets and queue lease stay live.
     return pybind11::cpp_function([kernel, stream, sym, channels = ep.channels,
                                    lease = ep.handle.buffer, plane1 = ep.p1_channels,
-                                   routes = ep.handle.registration->dispatch_routes](int repeats, uint32_t mesh_aivs, uint32_t p1_aivs) {
-        DJ_HOST_ASSERT(lease.defined() && repeats > 0 && mesh_aivs <= kNumAICores);
-        DJ_HOST_ASSERT(p1_aivs <= kNumAICores && (!p1_aivs || plane1));
+                                   routes = ep.handle.registration->dispatch_routes,
+                                   write_routes = ep.handle.registration->combine_routes,
+                                   max_mesh = ep.mesh_aivs, max_writers = ep.mesh_writers,
+                                   max_p1 = ep.p1_aivs, max_readers = ep.p1_readers](
+                                   int repeats, uint32_t mesh_aivs, uint32_t p1_aivs,
+                                   uint32_t p1_readers, uint32_t mesh_writers) {
+        DJ_HOST_ASSERT(lease.defined() && repeats > 0 && mesh_aivs <= max_mesh && mesh_writers <= max_writers);
+        DJ_HOST_ASSERT(p1_aivs <= max_p1 && p1_readers <= max_readers);
         for (int i = 0; i < repeats; ++i)
-            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, channels, mesh_aivs, plane1, p1_aivs, routes);
+            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, channels, mesh_aivs,
+                        plane1, p1_aivs, routes, write_routes, p1_readers, mesh_writers);
     });
 }
 

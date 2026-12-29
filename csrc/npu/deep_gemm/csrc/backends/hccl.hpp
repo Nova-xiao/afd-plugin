@@ -37,8 +37,9 @@ public:
     std::unique_ptr<UrmaChannels> urma;
     std::unique_ptr<UrmaChannels> urma_p1;
     // Each direct edge has its own local EID and remote registration.
-    std::vector<std::unique_ptr<UrmaChannels>> mesh_reads;
+    std::vector<std::unique_ptr<UrmaChannels>> mesh_channels;
     void* dispatch_routes = nullptr;
+    void* combine_routes = nullptr;
 
 private:
     std::string group_name;
@@ -69,14 +70,14 @@ public:
                                                secondary ? memory_tag + "_p1" : memory_tag, exchange_ports, links);
     }
 
-    void init_mesh_reads(uint32_t attention, uint32_t readers,
+    void init_mesh_channels(uint32_t attention, uint32_t readers, uint32_t writers,
                          const std::function<std::vector<uint16_t>(uint32_t, uint16_t)>& exchange) {
-        DJ_HOST_ASSERT(mesh_reads.empty() && attention * 2 == num_ranks && readers > 0);
+        DJ_HOST_ASSERT(mesh_channels.empty() && attention * 2 == num_ranks && readers + writers > 0);
         uint32_t* layers = nullptr;
         uint32_t count = 0;
         DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &count));
         DJ_HOST_ASSERT(count >= 2);
-        std::vector<uint64_t> routes(attention);
+        std::vector<uint64_t> routes(attention), writes(attention);
         const uint32_t local = rank_idx < attention ? 0 : 1;
         // A_i pairs with F_(i+r) in round r. All ranks enter one port
         // exchange per round, including when using the union TCPStore.
@@ -101,13 +102,19 @@ public:
                 return std::vector<uint16_t>{all[a], all[f]};
             };
             const auto tag = memory_tag + "_mesh_" + std::to_string(a) + "_" + std::to_string(f);
-            mesh_reads.push_back(std::make_unique<UrmaChannels>(
-                comm, buffer, num_bytes, local, 2, readers, tag, ports, pair));
-            if (local)
-                routes[a] = reinterpret_cast<uint64_t>(mesh_reads.back()->device_channels);
+            mesh_channels.push_back(std::make_unique<UrmaChannels>(
+                comm, buffer, num_bytes, local, 2, readers + writers, tag, ports, pair));
+            if (local) {
+                // Each two-rank table contains only this A-F pair. Keep separate SQ/CQs
+                // for READ and WRITE, including when both use the same AIV1.
+                routes[a] = reinterpret_cast<uint64_t>(mesh_channels.back()->device_channels);
+                writes[a] = routes[a] + readers * sizeof(uint64_t);
+            }
         }
-        if (local)
-            upload_routes(routes);
+        if (local && readers)
+            upload_routes(routes, dispatch_routes);
+        if (local && writers)
+            upload_routes(writes, combine_routes);
     }
 
     // The pooled registration owns both aliases. Each F lease gets its own
@@ -118,7 +125,7 @@ public:
             return;
         std::vector<uint64_t> routes(peer_ptrs.begin(), peer_ptrs.begin() + paired_attention);
         routes.insert(routes.end(), alternate.begin(), alternate.begin() + paired_attention);
-        upload_routes(routes);
+        upload_routes(routes, dispatch_routes);
     }
 
     static std::shared_ptr<HCCLSymmetricBuffer> acquire(
@@ -161,7 +168,10 @@ public:
             if (symmetric_buffer->dispatch_routes)
                 aclrtFree(symmetric_buffer->dispatch_routes);
             symmetric_buffer->dispatch_routes = nullptr;
-            symmetric_buffer->mesh_reads.clear();
+            if (symmetric_buffer->combine_routes)
+                aclrtFree(symmetric_buffer->combine_routes);
+            symmetric_buffer->combine_routes = nullptr;
+            symmetric_buffer->mesh_channels.clear();
             symmetric_buffer->urma_p1.reset();
             symmetric_buffer->urma.reset();
             symmetric_buffer->leased = false;
@@ -197,11 +207,11 @@ private:
         peer_ptrs = map_peers();
     }
 
-    void upload_routes(const std::vector<uint64_t>& routes) {
-        DJ_HOST_ASSERT(!dispatch_routes);
+    static void upload_routes(const std::vector<uint64_t>& routes, void*& table) {
+        DJ_HOST_ASSERT(!table);
         const size_t size = routes.size() * sizeof(uint64_t);
-        DJ_ACL_CHECK(aclrtMalloc(&dispatch_routes, size, ACL_MEM_MALLOC_HUGE_FIRST));
-        DJ_ACL_CHECK(aclrtMemcpy(dispatch_routes, size, routes.data(), size, ACL_MEMCPY_HOST_TO_DEVICE));
+        DJ_ACL_CHECK(aclrtMalloc(&table, size, ACL_MEM_MALLOC_HUGE_FIRST));
+        DJ_ACL_CHECK(aclrtMemcpy(table, size, routes.data(), size, ACL_MEMCPY_HOST_TO_DEVICE));
     }
 
     // Control always uses the primary mapping. Paired MTE data can use either alias.

@@ -217,7 +217,7 @@ def preflight(native):
             f"AFD_DG_COMBINE_TRANSPORT must be one of {spec.COMBINE_TRANSPORTS}",
         )
         check(
-            getattr(dg._C, "_async_paired_mte", False),
+            getattr(dg._C, "_async_three_routes", False),
             "Rebuild for AIV routing with bash afd_va035_offline.sh build",
         )
         routes = spec.aiv_routes(dispatch, transport)
@@ -257,6 +257,10 @@ def preflight(native):
             routes.mesh,
             "combine_p1_aivs",
             routes.p1,
+            "dispatch_p1_aivs",
+            routes.dispatch_p1,
+            "combine_mesh_aivs",
+            routes.combine_mesh,
             "dispatch_dedup",
             dedup,
             "send_bucket",
@@ -363,6 +367,8 @@ def preflight(native):
             if routes.paired_mte
             else None,
             combine_p1_aivs=routes.p1,
+            dispatch_p1_aivs=routes.dispatch_p1,
+            combine_mesh_aivs=routes.combine_mesh,
             dispatch_dedup=dedup,
             send_bucket=bucket,
             send_bucket_min_tokens=dg._C._async_send_bucket_min_tokens,
@@ -601,6 +607,8 @@ def record_benchmark(results, native, reports):
                     combine_inflight_groups=data.get("combine_inflight_groups"),
                     dispatch_mesh_aivs=data.get("dispatch_mesh_aivs"),
                     combine_p1_aivs=data.get("combine_p1_aivs", 0),
+                    dispatch_p1_aivs=data.get("dispatch_p1_aivs", 0),
+                    combine_mesh_aivs=data.get("combine_mesh_aivs", 0),
                     dispatch_dedup=data.get("dispatch_dedup", False),
                     send_bucket=data.get("send_bucket", False),
                     dispatch_transport=data.get("dispatch_transport", "mte"),
@@ -665,6 +673,8 @@ def summary(mode, native, signature):
             "combine_inflight_groups",
             "dispatch_mesh_aivs",
             "combine_p1_aivs",
+            "dispatch_p1_aivs",
+            "combine_mesh_aivs",
             "dispatch_dedup",
             "send_bucket",
         ):
@@ -745,6 +755,8 @@ def summary(mode, native, signature):
                     combine_inflight_groups=results["combine_inflight_groups"],
                     dispatch_mesh_aivs=results["dispatch_mesh_aivs"],
                     combine_p1_aivs=results["combine_p1_aivs"],
+                    dispatch_p1_aivs=results["dispatch_p1_aivs"],
+                    combine_mesh_aivs=results["combine_mesh_aivs"],
                     dispatch_dedup=results["dispatch_dedup"],
                     send_bucket=results["send_bucket"],
                     dispatch_transport=results["dispatch_transport"],

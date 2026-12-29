@@ -23,6 +23,7 @@ struct Endpoint {
     void* channels = nullptr;
     void* p1_channels = nullptr;
     uint32_t mesh_aivs = 0, p1_aivs = 0;
+    uint32_t p1_readers = 0, mesh_writers = 0;
     bool urma_dispatch = false;
     bool urma_combine = false;
 
@@ -38,20 +39,27 @@ struct Endpoint {
         urma_combine = combine;
     }
 
-    void init_mesh(const std::function<std::vector<uint16_t>(uint32_t, uint16_t)>& exchange) {
-        DJ_HOST_ASSERT(layers.empty() && mesh_aivs && (urma_dispatch || mesh_aivs == kNumAICores));
-        handle.registration->init_mesh_reads(kAttention, mesh_aivs, exchange);
-        urma_dispatch = true;
+    void init_mesh(const std::function<std::vector<uint16_t>(uint32_t, uint16_t)>& exchange,
+                   uint32_t readers, uint32_t writers) {
+        DJ_HOST_ASSERT(layers.empty() && writers <= kNumAICores && (!writers || urma_combine));
+        DJ_HOST_ASSERT(!readers || (readers == mesh_aivs && (urma_dispatch || readers == kNumAICores)));
+        if (readers)
+            urma_dispatch = true;
+        handle.registration->init_mesh_channels(kAttention, readers, writers, exchange);
+        mesh_writers = writers;
     }
 
     void init_p1(const UrmaChannels::ExchangePorts& exchange_ports, const std::vector<std::string>& eids,
-                 uint32_t writers) {
-        DJ_HOST_ASSERT(urma_combine && channels && !p1_channels && layers.empty());
-        DJ_HOST_ASSERT(writers > 0 && writers <= kNumAICores);
-        handle.registration->init_urma(kNumAICores, exchange_ports, eids, true);
+                 uint32_t writers, uint32_t readers) {
+        DJ_HOST_ASSERT(channels && !p1_channels && layers.empty() && (writers || readers));
+        DJ_HOST_ASSERT(!writers || (urma_combine && writers <= kNumAICores - mesh_writers));
+        DJ_HOST_ASSERT(!readers || (urma_dispatch && readers <= kNumAICores - mesh_aivs));
+        // Use the same core offsets as P2. With Combine enabled, reads start at 32.
+        handle.registration->init_urma(kNumAICores * (urma_combine + (readers != 0)), exchange_ports, eids, true);
         p1_channels = handle.registration->urma_p1->device_channels;
         DJ_HOST_ASSERT(p1_channels);
         p1_aivs = writers;
+        p1_readers = readers;
     }
 
     void set_send_bucket(bool enabled) {

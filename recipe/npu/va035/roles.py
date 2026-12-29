@@ -136,6 +136,9 @@ def standalone(
                 "serve",
                 connector.dispatch_transport,
                 connector.combine_transport,
+                dispatch_p1=connector.dispatch_p1_aivs,
+                combine_mesh=connector.combine_mesh_aivs,
+                combine_p1=connector.combine_p1_aivs,
             )
             audit.start()
         connector.serve(verify_idle=smoke or full)
@@ -190,6 +193,8 @@ def standalone(
             combine_inflight_groups=connector.combine_inflight_groups,
             dispatch_mesh_aivs=connector.dispatch_mesh_aivs,
             combine_p1_aivs=connector.combine_p1_aivs,
+            dispatch_p1_aivs=connector.dispatch_p1_aivs,
+            combine_mesh_aivs=connector.combine_mesh_aivs,
             dispatch_dedup=connector.dispatch_dedup,
             send_bucket=connector.send_bucket,
             dispatch_transport=connector.dispatch_transport,

@@ -47,15 +47,20 @@ unset AFD_DG_DISPATCH_TRANSPORT AFD_DG_COMBINE_TRANSPORT
 
 检查 `cp_metrics.zip` 各组的 `equal_summary.json`，确认 `dispatch_transport=urma` 和 `combine_transport=urma` 并通过与原版的逐元素比对。先验证单方向，再验证双向。64K 压测与 VA035 使用各自独立的构建。
 
-## 验证混合读取和双平面回写
+## 验证 URMA 三路分流与 MTE 双路配置
 
-升级后重新构建一次。以下命令对照相同输入和权重的逐元素结果。分别验证默认、0、32 和 16 个主路核，再固定 16 个主路核并启用 P1 回写。MTE 的 0 和 32 对应全多路径和全单路径，URMA 对应全 P2 和全 Mesh。每轮保留独立的 `cp_metrics.zip`，核对 `equal_summary.json` 中的 `dispatch_mesh_aivs`、`combine_p1_aivs` 和 `dispatch_transport`。
+升级后重新构建一次。以下命令对照相同输入和权重的逐元素结果。先测试三路 URMA 读写，再分别验证默认、0、32 和 16 个主路核，再固定 16 个主路核并启用 P1 回写。MTE 的 0 和 32 对应全多路径和全单路径，URMA 对应全 P2 和全 Mesh。每轮保留独立的 `cp_metrics.zip`，核对 `equal_summary.json` 中的四个核数参数和传输方式。
 
 ```bash
 (
     set -e
     export AFD_DG_COMBINE_TRANSPORT=urma
     bash csrc/npu/deep_gemm/build_async.sh
+    export AFD_DG_DISPATCH_TRANSPORT=urma AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_DISPATCH_MESH_AIVS=12 AFD_DG_DISPATCH_P1_AIVS=6
+    export AFD_DG_COMBINE_MESH_AIVS=11 AFD_DG_COMBINE_P1_AIVS=5
+    bash csrc/npu/deep_gemm/compare_cp.sh
+    export AFD_DG_DISPATCH_P1_AIVS=0 AFD_DG_COMBINE_MESH_AIVS=0
     # Exercise paired MTE reads and writes with an odd split.
     AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_COMBINE_TRANSPORT=mte \
         AFD_DG_DISPATCH_MESH_AIVS=9 AFD_DG_COMBINE_P1_AIVS=0 \
@@ -71,7 +76,7 @@ unset AFD_DG_DISPATCH_TRANSPORT AFD_DG_COMBINE_TRANSPORT
 )
 ```
 
-Python 的 `AsyncMegaBuffer` 和 `precompile_async` 接受同名小写参数 `dispatch_mesh_aivs` 和 `combine_p1_aivs`。传整数覆盖环境变量，省略时读取环境配置。八个 rank 在创建窗口前核对配置。比例在创建通信上下文时确定，切换时重新启动进程即可。[参数及性能对照](SWEEP.md#混合-dispatch-与双平面-combine)。
+Python 的 `AsyncMegaBuffer` 和 `precompile_async` 接受同名小写参数 `dispatch_mesh_aivs`、`dispatch_p1_aivs`、`combine_mesh_aivs` 和 `combine_p1_aivs`。传整数覆盖环境变量，省略时读取环境配置。八个 rank 在创建窗口前核对配置。比例在创建通信上下文时确定，切换时重新启动进程即可。[参数及性能对照](SWEEP.md#urma-三路分流与-mte-双路配置)。
 
 ## 运行时切换来源顺序
 

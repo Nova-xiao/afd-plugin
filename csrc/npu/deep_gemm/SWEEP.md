@@ -110,21 +110,39 @@ Python 直接调用 `AsyncMegaBuffer` 和 `precompile_async` 时，可传 `dispa
 
 对照 `stats/fanout.csv` 的 `dispatch_wait_pct`、`mean_f_ms` 和 `stats/ffn_pipeline.csv` 的 `push_tail_cycles`。测回写时固定 Dispatch，改动 Combine。常规 `cp1`、`cp2`、`cp4` 扫描也使用这两个参数。结果记录 `dispatch_rows_per_step` 和 `combine_rows_per_step`。旧版拆分归档按 2/2 读取，不同配置分别汇总。Native 基线保持原调度。
 
-## 混合 Dispatch 与双平面 Combine
+## URMA 三路分流与 MTE 双路配置
 
-每张 F 的 32 个 AIV1 仍并发搬运。MTE 双路读写时同一个核沿同一条路读写。启用 URMA Combine 后，回写独立按 P1/P2 核数分配。省略核数参数时沿用原有传输配置。Native 对照保持不变。
+每张 F 的同一组 32 个 AIV1 负责读和写。两个方向独立分配核数，每个方向的 Mesh 和 P1 核数之和最多为 32，其余核走 P2。下例按 Mesh/P1/P2 顺序分配，Dispatch 用 12/6/14，Combine 用 11/5/16。这是一组测试配置，尚未测定最优比例。省略核数参数时沿用原有传输配置。Native 对照保持不变。
 
 | 运行时参数 | 默认值 | 取值和作用 |
 | --- | --- | --- |
 | `AFD_DG_DISPATCH_TRANSPORT` | `mte` | 全部读核统一使用 MTE 或 URMA。 |
-| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | `auto` 沿用默认建联。显式 N（0–32）给每张 F 分配 N 个主路核。MTE 在两个核域内分别分配 ⌈N/2⌉ 和 ⌊N/2⌋ 个单路径核，其余使用多路径。URMA 的前 N 核走 Mesh，其余走 P2。 |
-| `AFD_DG_COMBINE_P1_AIVS` | `0` | 0 保持原回写路径。1–32 要求 `AFD_DG_COMBINE_TRANSPORT=urma`。N 个核均匀分配到 P1，其余走 P2。8 对应两口和六口的 8/24 分配。 |
+| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | URMA 用前 N 核读 Mesh，`auto` 对应 0 核。MTE 的 `auto` 沿用默认建联，显式 N 将单路径核数平分到两个核域，其余走多路径。 |
+| `AFD_DG_DISPATCH_P1_AIVS` | `0` | 紧接 Mesh 的 N 核读 P1。非零值要求 URMA Dispatch。 |
+| `AFD_DG_COMBINE_TRANSPORT` | `mte` | 全部写核统一使用 MTE 或 URMA。 |
+| `AFD_DG_COMBINE_MESH_AIVS` | `0` | 前 N 核写 Mesh。非零值要求 URMA Combine。 |
+| `AFD_DG_COMBINE_P1_AIVS` | `0` | 在剩余写核中均匀选 N 核写 P1。非零值要求 URMA Combine。 |
 
 显式 MTE 在同一次建联中申请两个指向同一块 GM 的地址。主路请求 `pathMode=1`，备用路请求 `pathMode=2`。多路径由硬件选路。`16` 对应核 0–7、16–23 走主路，其余走备用路。`9` 对应两个核域各分 5、4 个主路核。切换比例无需重编译。对照脚本在显式 MTE 下设置 `HCCL_OP_EXPANSION_MODE=AIV` 并取消 `HCCL_NPU_SOCKET_PORT_RANGE`。对比双路本身时应使用同样建联的 0、16、32 三档。
 
 URMA 使用单跳 UBC_CTP 队列和交换网络队列，指定平面时按 `/etc/hccl_rootinfo.json` 中的 EID 匹配。MTE 配对本身无需指定 P2 EID。物理端口统计需要这个文件，可用 `AFD_DG_ROOTINFO` 覆盖路径。
 
-先按[精度步骤](ASYNC.md#验证混合读取和双平面回写)验证，再执行一次 `bash csrc/npu/deep_gemm/build_sweep.sh`。把输出的 `BS_BUILD` 填入下例。改变比例无需重建扩展。首次切换传输方式或启用 URMA 直连时会在计时前准备相应的 FFN 内核。
+先按[精度步骤](ASYNC.md#验证-urma-三路分流与-mte-双路配置)验证，再执行一次 `bash csrc/npu/deep_gemm/build_sweep.sh`。把输出的 `BS_BUILD` 填入下例。改变比例无需重建扩展。首次切换传输方式或启用 URMA 直连时会在计时前准备相应的 FFN 内核。
+
+```bash
+(
+    set -e
+    export BS_BUILD=/path/from/build_sweep BS_MODES=fanout
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_FFN_PROFILE=1
+    export AFD_DG_DISPATCH_TRANSPORT=urma AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_DISPATCH_MESH_AIVS=12 AFD_DG_DISPATCH_P1_AIVS=6
+    export AFD_DG_COMBINE_MESH_AIVS=11 AFD_DG_COMBINE_P1_AIVS=5
+    export AFD_DG_COMBINE_INFLIGHT_GROUPS=1 AFD_DG_DISPATCH_DEDUP=0
+    bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384 --active-f 1 2 4
+)
+```
+
+保留同一份构建，用以下命令复测原来的两路配置。
 
 ```bash
 (
@@ -133,6 +151,7 @@ URMA 使用单跳 UBC_CTP 队列和交换网络队列，指定平面时按 `/etc
     export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_FFN_PROFILE=1
     export AFD_DG_COMBINE_TRANSPORT=urma
     export AFD_DG_COMBINE_INFLIGHT_GROUPS=1 AFD_DG_DISPATCH_DEDUP=0
+    export AFD_DG_DISPATCH_P1_AIVS=0 AFD_DG_COMBINE_MESH_AIVS=0
     for transport in urma mte; do
         export AFD_DG_DISPATCH_TRANSPORT="$transport"
         for pair in auto:0 0:0 32:0 16:0 16:8; do
@@ -144,11 +163,11 @@ URMA 使用单跳 UBC_CTP 队列和交换网络队列，指定平面时按 `/etc
 )
 ```
 
-`auto:0` 保留该传输方式的默认选路。保持回写参数为 0，对比 `0:0`、`32:0` 和 `16:0`，再用 `16:8` 单独观察双平面回写收益。核对 `stats/fanout.csv` 和 `stats/ffn_pipeline.csv` 的耗时及 AIC 等待。详细打点只采样 0 号 AIV1，混合读取时该核走 Mesh。常规 `cp1`、`cp2`、`cp4` 同样支持这两个参数。不同分配比例的归档应分别汇总。
+`auto:0` 保留该传输方式的默认选路。保持回写参数为 0，对比 `0:0`、`32:0` 和 `16:0`，再用 `16:8` 单独观察双平面回写收益。核对 `stats/fanout.csv` 和 `stats/ffn_pipeline.csv` 的耗时及 AIC 等待。详细打点只采样 0 号 AIV1，混合读取时该核走 Mesh。常规 `cp1`、`cp2`、`cp4` 同样支持四个核数参数。不同分配比例的归档应分别汇总。
 
 ## 调整 URMA Combine 在途组数
 
-`AFD_DG_COMBINE_INFLIGHT_GROUPS` 控制每张 F 卡上每个 AIV1 的回写队列。每处理 16 个输出 M 块请求一次完成确认，尾组按实际块数确认。默认 1 时，上一组确认后才能发下一组。设为 2 时，等第一组回执期间可以继续发第二组。输出环形缓冲区共 48 块，最多允许 3 组。每个回执只释放对应组，FFN 返回前等待所有组完成。
+`AFD_DG_COMBINE_INFLIGHT_GROUPS` 控制每张 F 卡上每个 AIV1 的回写队列。每处理 16 个输出 M 块请求一次完成确认，尾组按实际块数确认。默认 1 时，上一组确认后才能发下一组。设为 2 时，等第一组回执期间可以继续发第二组。输出环形缓冲区共 48 块，最多允许 3 组。Mesh 对每组涉及的每张 A 分别请求回执。收到全组回执后按提交顺序释放对应的输出块，FFN 返回前等待所有组完成。
 
 这个参数保持每轮行数、分组大小和队列数不变。额外的组可利用等待回执时的发送空档，也会占用更多队列项。链路繁忙时，排队可能拉长回写尾部或影响 Dispatch。MTE Combine 只接受 1。Native 保持原调度。
 
@@ -244,6 +263,22 @@ python3 -m tests.npu.mega_comm_topology --urma both \
 - **计时边界** 从选中 F 的设备 Event 开始，至最后一次搬运或回执完成。路由生成、准备数据、建链、预热、主机同步和校验在计时外。A0 只提供窗口。测试跳过任务领取、GEMM、激活量化、对计算结果和可复用输入槽的等待、A 侧归约。每个方向独立运行，可与下节带计算的 `fanout` 对照。
 - **校验** 在完整运行前先读 48 块，核对环形缓冲区的前半批。完整 96 块后核对覆盖后的后半批。Combine 检查 A0 的全部 TopK 位置，未启用的 F 对应位置必须保持为零。每轮清空目标区并逐字节检查最后一次结果。
 
+### URMA 三路通信单测
+
+以下命令同时覆盖 1A1F 到 1A4F，分别测 Dispatch、Combine 和双向并发。沿用上文的八卡独占保护。加 `--plan-only` 可在主机预览测试矩阵。
+
+```bash
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+  --dispatch-transport urma --combine-transport urma --active-f 1 2 3 4 \
+  --directions dispatch combine duplex --dispatch-mesh-aivs 12 --dispatch-p1-aivs 6 \
+  --combine-mesh-aivs 11 --combine-p1-aivs 5 --profile off --check-ports \
+  --output build/comm-urma-three
+```
+
+- 只测读取时选 `--directions dispatch` 并去掉两个写核参数。只测回写时选 `--directions combine` 并去掉两个读核参数。单测通过命令行传核数，独立于单算子和端到端环境变量。
+- `--dispatch-mesh-aivs` 和原来的 `--mesh-aivs` 等效，可传多个值。`--combine-p1-aivs` 也支持多值。每次运行固定一个 `--dispatch-p1-aivs` 和一个 `--combine-mesh-aivs`，默认均为 0。指定非零读 P1 核数并省略读 Mesh 核数时，读 Mesh 为 0。
+- `summary.csv` 中的 `mesh_aivs` 表示 Dispatch 的 Mesh 核数。`dispatch_p1_aivs`、`dispatch_p2_aivs` 和 `combine_{mesh,p1,p2}_aivs` 记录其余分配。脚本会为指定的回写分配补一组全 P2 回写对照。先在 `port_flits.csv` 核对分流，再去掉 `--check-ports` 换目录测带宽。
+
 ### Mesh 与交换网络混合 Dispatch
 
 这组单测用于判断同一张 A 供数时，混合读取能否缩短 Dispatch，以及加入 URMA Combine 后收益能否保留。复用正式算子的建链和读写循环。
@@ -256,7 +291,7 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid --dispatch-
   --profile off --output build/comm-hybrid
 ```
 
-`hybrid` 在一种传输方式内分配链路。`--dispatch-transport urma`（默认）按前 N 核 Mesh、其余 P2 分配。`--dispatch-transport mte` 按两个核域分配单路径和多路径。`--mesh-aivs` 默认扫描 0、8、16、24、32。每核仍负责完整 M 块中的 8 行，各比例复用同一批连接。`hybrid.csv` 中 `mesh_aivs`、`switched_aivs` 记录配置核数，MTE 对应单路径和多路径。
+`hybrid` 在一种传输方式内分配链路。`--dispatch-transport urma`（默认）在读 P1 为 0 时按前 N 核 Mesh、其余 P2 分配。`--dispatch-transport mte` 按两个核域分配单路径和多路径。`--mesh-aivs` 默认扫描 0、8、16、24、32。每核仍负责完整 M 块中的 8 行，各比例复用同一批连接。`hybrid.csv` 中 `mesh_aivs`、`switched_aivs` 记录配置核数，MTE 对应单路径和多路径。
 
 | `--directions` | Dispatch | Combine |
 |---|---|---|
@@ -283,7 +318,7 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
 
 - **采集范围**　每个样本对应一个配置和一张活跃 F 卡。预热完成后、计时轮次开始前读取一次，全部轮次完成后再读取一次。按 [华为云 A5 监控说明](https://support.huaweicloud.com/resmgmt-modelarts/resmgmt-a5_0012.html) 使用 `hccn_tool -g -stat -i <物理卡号> -u <UDie> -p <端口>`，只读业务 FLIT。测试环境内需能执行该命令。`AFD_DG_HCCN_TOOL` 可指定可执行文件路径。
 - **端口归类**　按 ACL 解析的物理卡号在 rootinfo 查找端口，层 0 的 7 口归 Mesh，层 1 的两口归 P1、六口归 P2。如 ACL 无法获取物理卡号，可用 `AFD_DG_PORT_DEVICES=0,1,2,3,4,5,6,7` 指定实际物理卡号，顺序为 A0–A3、F0–F3。端口映射冲突、计数缺失或回退时保留错误信息，诊断返回失败。
-- **判读**　`report.zip` 中 `flits/case-*-r*.json` 保存逐端口起止计数，`port_flits.csv` 按 `scope` 的 case 编号关联 `summary.csv`。`port_flits_by_port.csv` 按物理卡和 `UDie/端口` 列出各口增量及其占本卡同方向总量的百分比。单测 Dispatch 看 F 的 RX，Combine 看 TX。Mesh 占比为对应方向 Mesh 增量除以 Mesh、P1、P2 增量之和。等行数单向对照以 `N/32` 为目标，容差设为 5 个百分点，混合比例要求两边都有流量。`matched` 表示符合预期。`unverified` 需检查计数、物理选路或其他任务干扰。该阈值是实验判据。FLIT 比例与有效载荷 GB/s 分开统计。
+- **判读**　`report.zip` 中 `flits/case-*-r*.json` 保存逐端口起止计数，`port_flits.csv` 按 `scope` 的 case 编号关联 `summary.csv`。`port_flits_by_port.csv` 按物理卡和 `UDie/端口` 列出各口增量及其占本卡同方向总量的百分比。单测 Dispatch 看 F 的 RX，Combine 看 TX。Mesh 占比为对应方向 Mesh 增量除以 Mesh、P1、P2 增量之和。等行数单向 URMA 对照分别检查 Mesh、P1、P2，MTE 检查 Mesh。每条受检路径的目标占比为该路径核数除以 32，容差为 5 个百分点，分配了核的路径必须有流量。`matched` 表示符合预期。`unverified` 需检查计数、物理选路或其他任务干扰。该阈值是实验判据。FLIT 比例与有效载荷 GB/s 分开统计。
 - **混合负载**　双向、单算子和端到端的 RX/TX 含控制流量，核间有效行数也可能不同。`observed` 只报告实测值。`--profile only` 的 `ports.csv` 仍来自 msprof，独立于上述统计。
 
 单算子在重建 `BS_BUILD` 后设置 `AFD_DG_PORT_CHECK=1`。`sweep_bs.sh` 按模式、每 A 行数、F 卡采集整个 shape（含预热），在 `RUN_DIR` 输出 `port_flits.csv`、`port_flits_by_port.csv`、`flits.zip`。fanout 的多档宽度在同一 shape 交替执行，核对端口时每次仅设一档。以下命令对照单 A 单 F 与单 A 四 F，运行前设置 `BS_BUILD`。
@@ -297,7 +332,7 @@ for width in 1 4; do
 done
 ```
 
-正式吞吐测量关闭端口采集。端到端用法见 [VA035](../../../recipe/npu/va035/README.md#混合-dispatch-与双平面-combine)。
+正式吞吐测量关闭端口采集。端到端用法见 [VA035](../../../recipe/npu/va035/README.md#urma-三路分流与-mte-双路配置)。
 
 ### IPC 映射诊断
 

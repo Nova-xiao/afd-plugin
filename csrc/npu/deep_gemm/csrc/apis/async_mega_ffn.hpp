@@ -22,7 +22,7 @@ static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch
     launch_async_mega_ffn(ep.width, ep.address(), ep.pointers.data_ptr<int64_t>(), ep.layers.size(),
                           serial, ep.clamp, receipt ? receipt->data_ptr<int32_t>() : nullptr,
                           ep.merge_limit, ep.interleaved, ep.channels, ep.p1_channels, ep.handle.registration->dispatch_routes,
-                          ep.mesh_aivs, ep.p1_aivs,
+                          ep.handle.registration->combine_routes, ep.mesh_aivs, ep.p1_aivs, ep.p1_readers, ep.mesh_writers,
                           ep.urma_dispatch, ep.urma_combine,
                           ep.dispatch_rows, ep.combine_rows, ep.combine_groups, ep.dispatch_dedup, level,
                           profile ? profile->data_ptr<int64_t>() : nullptr);

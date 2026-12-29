@@ -101,6 +101,10 @@ class PortAudit:
         direction: str,
         dispatch: str,
         combine: str,
+        *,
+        dispatch_p1: int = 0,
+        combine_mesh: int = 0,
+        combine_p1: int = 0,
     ):
         self.path = folder / "flits" / f"{scope}-r{rank}.json"
         self.device = device
@@ -112,6 +116,9 @@ class PortAudit:
             dispatch=dispatch,
             combine=combine,
             mesh_aivs=mesh,
+            dispatch_p1_aivs=dispatch_p1,
+            combine_mesh_aivs=combine_mesh,
+            combine_p1_aivs=combine_p1,
             ports={},
             error="",
         )
@@ -197,9 +204,10 @@ def measure(record: dict) -> tuple[dict, list[dict]]:
         ports.append(detail)
     for d in DIRECTIONS:
         total = sum(totals[f"{d}_{g}"] for g in GROUPS)
-        totals[f"{d}_mesh_pct"] = (
-            round(100 * totals[f"{d}_mesh"] / total, 3) if total else None
-        )
+        for group in GROUPS:
+            totals[f"{d}_{group}_pct"] = (
+                round(100 * totals[f"{d}_{group}"] / total, 3) if total else None
+            )
         for detail in ports:
             share = detail[f"{d}_flits"] / total if total else None
             detail[f"{d}_pct"] = round(100 * share, 3) if total else None
@@ -246,18 +254,30 @@ def summarize_flits(root: Path, audits: list[tuple[Path, str, int]]) -> list[str
             )
             if any(row[f"{d}_mesh_pct"] is None for d in sides):
                 raise ValueError("No business traffic in the measured direction")
-            mesh = row["mesh_aivs"]
-            if isolated and mesh is not None:
-                target = 100 * mesh / READERS
-                observed = row[f"{sides[0]}_mesh_pct"]
-                row["target_mesh_pct"] = target
-                if abs(observed - target) > SPLIT_TOLERANCE_PP or (
-                    0 < mesh < READERS and observed in (0, 100)
-                ):
-                    raise ValueError(
-                        f"Observed Mesh {observed}%, expected {target}% "
-                        f"+/-{SPLIT_TOLERANCE_PP} pp"
-                    )
+            targets = {}
+            if isolated:
+                mesh = row["mesh_aivs"]
+                # Only an explicit URMA plane selection pins switched endpoints.
+                if row.get(direction) == "urma" and "combine_mesh_aivs" in row:
+                    if direction == "combine":
+                        mesh = row["combine_mesh_aivs"]
+                    p1 = row[f"{direction}_p1_aivs"]
+                    if mesh is not None:
+                        targets = dict(mesh=mesh, p1=p1, p2=READERS - mesh - p1)
+                elif mesh is not None:
+                    targets = dict(mesh=mesh)
+            if targets:
+                for group, cores in targets.items():
+                    target = 100 * cores / READERS
+                    observed = row[f"{sides[0]}_{group}_pct"]
+                    row[f"target_{group}_pct"] = target
+                    if abs(observed - target) > SPLIT_TOLERANCE_PP or (
+                        0 < cores < READERS and observed in (0, 100)
+                    ):
+                        raise ValueError(
+                            f"Observed {group} {observed}%, expected {target}% "
+                            f"+/-{SPLIT_TOLERANCE_PP} pp"
+                        )
                 row["status"] = "matched"
             else:
                 row["status"] = "observed"
@@ -270,9 +290,12 @@ def summarize_flits(root: Path, audits: list[tuple[Path, str, int]]) -> list[str
             scope,
             rank,
             row["status"],
-            "Mesh % RX/TX",
-            row.get("rx_mesh_pct"),
-            row.get("tx_mesh_pct"),
+            "Mesh/P1/P2 %",
+            *(
+                f"{side.upper()}="
+                + "/".join(str(row.get(f"{side}_{g}_pct")) for g in GROUPS)
+                for side in DIRECTIONS
+            ),
             row["error"],
             flush=True,
         )

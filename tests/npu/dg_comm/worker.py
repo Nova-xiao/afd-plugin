@@ -225,6 +225,8 @@ def run(build: Path, folder: Path, rank: int) -> None:
     hybrid = mode == "HYBRID"
     os.environ.pop("AFD_DG_DISPATCH_MESH_AIVS", None)
     os.environ.pop("AFD_DG_COMBINE_P1_AIVS", None)
+    os.environ.pop("AFD_DG_DISPATCH_P1_AIVS", None)
+    os.environ.pop("AFD_DG_COMBINE_MESH_AIVS", None)
     mesh_setup = None
     p1_setup = 0
     if hybrid:
@@ -249,6 +251,8 @@ def run(build: Path, folder: Path, rank: int) -> None:
             dispatch_transport=spec["dispatch_transport"] if hybrid else "mte",
             dispatch_mesh_aivs=mesh_setup,
             combine_p1_aivs=p1_setup,
+            dispatch_p1_aivs=max(c.get("dispatch_p1_aivs", 0) for c in spec["cases"]),
+            combine_mesh_aivs=max(c.get("combine_mesh_aivs", 0) for c in spec["cases"]),
             dispatch_dedup=False,
             combine_transport=spec["combine_transport"]
             if hybrid
@@ -305,18 +309,21 @@ def run(build: Path, folder: Path, rank: int) -> None:
                 )
 
     def issue(
-        direction: str, mesh: int, p1: int, repeats: int, rows: int = ROWS
+        direction: str, split: tuple[int, int, int, int], repeats: int, rows: int = ROWS
     ) -> None:
         if ccu:
             ccu.issue(direction == "dispatch", space.offsets["table"], rows, repeats)
         else:
-            kernels[direction](repeats, mesh, p1)
+            kernels[direction](repeats, *split)
 
     for index, case in enumerate(spec["cases"]):
         peers = case["peers"]
         direction = case["direction"]
         mesh = case.get("mesh_aivs") or 0
         p1 = case.get("combine_p1_aivs") or 0
+        read_p1 = case.get("dispatch_p1_aivs", 0)
+        write_mesh = case.get("combine_mesh_aivs", 0)
+        split = mesh, p1, read_p1, write_mesh
         dispatch = direction != "combine"
         combine = direction != "dispatch"
         transfers = (True, False) if direction == "duplex" else (dispatch,)
@@ -344,12 +351,12 @@ def run(build: Path, folder: Path, rank: int) -> None:
             if dispatch:
                 space.blocks(LOCAL // 2)
                 torch.npu.synchronize()
-                issue(direction, mesh, p1, 1, RING)
+                issue(direction, split, 1, RING)
                 torch.npu.synchronize()
                 space.check(True, peers, first=True)
                 space.blocks(LOCAL)
                 torch.npu.synchronize()
-            issue(direction, mesh, p1, spec["warmup"])
+            issue(direction, split, spec["warmup"])
             torch.npu.synchronize()
         fence(f"{index}/warm")
         for read in transfers:
@@ -366,6 +373,9 @@ def run(build: Path, folder: Path, rank: int) -> None:
                 direction,
                 spec["dispatch_transport"],
                 spec["combine_transport"],
+                dispatch_p1=read_p1,
+                combine_mesh=write_mesh,
+                combine_p1=p1,
             )
             audit.start()
         for step in range(1, spec["rounds"] + 1):
@@ -378,7 +388,7 @@ def run(build: Path, folder: Path, rank: int) -> None:
             if rank in peers:
                 start_us = time.time_ns() // 1000
                 begin.record()
-                issue(direction, mesh, p1, spec["repeats"][index])
+                issue(direction, split, spec["repeats"][index])
                 end.record()
                 end.synchronize()
                 end_us = time.time_ns() // 1000
@@ -396,6 +406,7 @@ def run(build: Path, folder: Path, rank: int) -> None:
         if not rank:
             print(
                 f"PASS {direction} peers={peers} mesh_aivs={case.get('mesh_aivs')} "
+                f"dispatch_p1_aivs={read_p1} combine_mesh_aivs={write_mesh} "
                 f"combine_p1_aivs={p1} bytes/F={case['size']}",
                 flush=True,
             )

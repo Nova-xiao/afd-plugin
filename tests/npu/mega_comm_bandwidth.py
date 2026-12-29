@@ -50,6 +50,8 @@ class Case:
     size: int
     mesh_aivs: int | None = None
     combine_p1_aivs: int | None = None
+    dispatch_p1_aivs: int = 0
+    combine_mesh_aivs: int = 0
 
     def repeat_count(self, iterations: int, profiled: bool) -> int:
         repeats = iterations or PLAIN_REPEATS
@@ -86,9 +88,18 @@ def plan(args: argparse.Namespace) -> list[Case]:
                         else [None]
                     )
                     writes = args.combine_p1_aivs if direction != "dispatch" else None
+                    read_p1 = args.dispatch_p1_aivs if direction != "combine" else 0
+                    write_mesh = (
+                        args.combine_mesh_aivs if direction != "dispatch" else 0
+                    )
+                    splits = [(w, write_mesh) for w in (writes or [None])]
+                    if write_mesh:
+                        splits.insert(
+                            0, (0, 0)
+                        )  # P2-only control for the same read path
                     cases.extend(
-                        Case(direction, group, row * ROUTES_PER_F, m, w)
-                        for m, w in itertools.product(reads, writes or [None])
+                        Case(direction, group, row * ROUTES_PER_F, m, w, read_p1, wm)
+                        for m, (w, wm) in itertools.product(reads, splits)
                     )
                     continue
                 sizes = args.bytes_per_peer or [ROW_BYTES[direction] * ROUTES_PER_F]
@@ -253,7 +264,15 @@ def payloads(entry: dict) -> list[Case]:
     if case.size != ROUTES_PER_F * sum(ROW_BYTES.values()):
         raise ValueError("Invalid duplex payload")
     return [
-        Case(d, case.peers, ROUTES_PER_F * size, case.mesh_aivs, case.combine_p1_aivs)
+        Case(
+            d,
+            case.peers,
+            ROUTES_PER_F * size,
+            case.mesh_aivs,
+            case.combine_p1_aivs,
+            case.dispatch_p1_aivs,
+            case.combine_mesh_aivs,
+        )
         for d, size in ROW_BYTES.items()
     ]
 
@@ -298,10 +317,15 @@ def summarize(folder: Path, peak: float) -> tuple[list[Row], list[Row], list[Row
             switched_aivs=READERS - case.mesh_aivs
             if case.mesh_aivs is not None
             else "",
+            dispatch_p1_aivs=case.dispatch_p1_aivs,
+            dispatch_p2_aivs=READERS - case.mesh_aivs - case.dispatch_p1_aivs
+            if case.mesh_aivs is not None and spec.get("dispatch_transport") == "urma"
+            else "",
+            combine_mesh_aivs=case.combine_mesh_aivs,
             combine_p1_aivs=case.combine_p1_aivs
             if case.combine_p1_aivs is not None
             else "",
-            combine_p2_aivs=READERS - case.combine_p1_aivs
+            combine_p2_aivs=READERS - case.combine_p1_aivs - case.combine_mesh_aivs
             if case.combine_p1_aivs is not None
             else "",
             active_f=width,
@@ -377,7 +401,14 @@ def compare_hybrid(results: list[Row]) -> list[Row]:
     for row in results:
         if row["requested"] != "HYBRID":
             continue
-        key = row["run"], row["peers"], row["mesh_aivs"], row["combine_p1_aivs"]
+        key = (
+            row["run"],
+            row["peers"],
+            row["mesh_aivs"],
+            row["combine_p1_aivs"],
+            row["dispatch_p1_aivs"],
+            row["combine_mesh_aivs"],
+        )
         if row["test"] != "duplex":
             solo[key, row["test"]] = row
         elif row["direction"] == "dispatch":
@@ -386,10 +417,10 @@ def compare_hybrid(results: list[Row]) -> list[Row]:
             writes[key] = row
     comparisons = []
     for key, read in reads.items():
-        run, peers, mesh, p1 = key
-        one_read = solo.get(((run, peers, mesh, ""), "dispatch"))
+        run, peers, mesh, p1, read_p1, write_direct = key
+        one_read = solo.get(((run, peers, mesh, "", read_p1, 0), "dispatch"))
         write_mesh = mesh if read.get("combine_transport") == "mte" else ""
-        one_write = solo.get(((run, peers, write_mesh, p1), "combine"))
+        one_write = solo.get(((run, peers, write_mesh, p1, 0, write_direct), "combine"))
         if not one_read or not one_write:
             continue
         time_us = float(read["mean_us"])
@@ -403,6 +434,9 @@ def compare_hybrid(results: list[Row]) -> list[Row]:
                 peers=peers,
                 mesh_aivs=mesh,
                 switched_aivs=read["switched_aivs"],
+                dispatch_p1_aivs=read_p1,
+                dispatch_p2_aivs=read["dispatch_p2_aivs"],
+                combine_mesh_aivs=write_direct,
                 combine_p1_aivs=p1,
                 combine_p2_aivs=read["combine_p2_aivs"],
                 dispatch_us=read_us,
@@ -431,9 +465,19 @@ def compare_planes(results: list[Row]) -> list[Row]:
     ]
 
     def key(row: Row) -> tuple:
-        return row["run"], row["peers"], row["test"], row["mesh_aivs"]
+        return (
+            row["run"],
+            row["peers"],
+            row["test"],
+            row["mesh_aivs"],
+            row["dispatch_p1_aivs"],
+        )
 
-    controls = {key(r): r for r in cases if r["combine_p1_aivs"] == 0}
+    controls = {
+        key(r): r
+        for r in cases
+        if r["combine_p1_aivs"] == 0 and not r["combine_mesh_aivs"]
+    }
     comparisons = []
     for row in cases:
         baseline = controls[key(row)]
@@ -445,6 +489,9 @@ def compare_planes(results: list[Row]) -> list[Row]:
                 peers=row["peers"],
                 test=row["test"],
                 mesh_aivs=row["mesh_aivs"],
+                dispatch_p1_aivs=row["dispatch_p1_aivs"],
+                dispatch_p2_aivs=row["dispatch_p2_aivs"],
+                combine_mesh_aivs=row["combine_mesh_aivs"],
                 combine_p1_aivs=row["combine_p1_aivs"],
                 combine_p2_aivs=row["combine_p2_aivs"],
                 p2_only_us=t0,
@@ -492,9 +539,14 @@ def report(root: Path, peak: float) -> bool:
         for row in rows:
             label = ""
             if row["mesh_aivs"] != "":
-                label = f" {row['test']} N={row['mesh_aivs']}/{row['switched_aivs']}"
+                mesh = row["mesh_aivs"]
+                label = f" {row['test']} Mesh/switched={mesh}/{row['switched_aivs']}"
+                if row["dispatch_p2_aivs"] != "":
+                    p1, p2 = row["dispatch_p1_aivs"], row["dispatch_p2_aivs"]
+                    label = f" {row['test']} read Mesh/P1/P2={mesh}/{p1}/{p2}"
             if row["combine_p1_aivs"] != "":
-                label += f" P1/P2={row['combine_p1_aivs']}/{row['combine_p2_aivs']}"
+                p1, p2 = row["combine_p1_aivs"], row["combine_p2_aivs"]
+                label += f" write Mesh/P1/P2={row['combine_mesh_aivs']}/{p1}/{p2}"
             print(
                 f"{row['run']}{label} {row['direction']} F={row['peers']} "
                 f"{row['bytes_per_peer']} B/peer  {row['payload_GB_s']} GB/s  "
@@ -592,7 +644,7 @@ def main() -> int:
     parser.add_argument(
         "--dispatch-transport",
         choices=("mte", "urma"),
-        help="One transport on both links for --engines hybrid (default urma)",
+        help="One transport for all Dispatch paths in --engines hybrid (default urma)",
     )
     parser.add_argument(
         "--combine-transport",
@@ -611,17 +663,32 @@ def main() -> int:
     )
     parser.add_argument(
         "--mesh-aivs",
+        "--dispatch-mesh-aivs",
         type=int,
         nargs="+",
         choices=range(READERS + 1),
-        help="Primary AIV1s per F, rest use MTE multi-path or URMA P2.",
+        help="Primary AIV1s per F. URMA splits remaining readers between P1 and P2.",
+    )
+    parser.add_argument(
+        "--dispatch-p1-aivs",
+        type=int,
+        default=0,
+        choices=range(READERS + 1),
+        help="URMA readers on P1 per F. Remaining non-Mesh readers use P2.",
+    )
+    parser.add_argument(
+        "--combine-mesh-aivs",
+        type=int,
+        default=0,
+        choices=range(READERS + 1),
+        help="URMA writers on direct links per F. Remaining writers use CLOSE.",
     )
     parser.add_argument(
         "--combine-p1-aivs",
         type=int,
         nargs="+",
         choices=range(READERS + 1),
-        help="URMA writers on two-port P1 per F, rest on P2. Adds a P2-only control.",
+        help="URMA P1 writers per F. Adds a P2-only control.",
     )
     parser.add_argument(
         "--rootinfo",
@@ -696,8 +763,28 @@ def main() -> int:
         parser.error(
             "--combine-p1-aivs requires --engines hybrid with combine or duplex"
         )
+    if args.dispatch_p1_aivs and (
+        not hybrid
+        or args.dispatch_transport != "urma"
+        or args.directions == ["combine"]
+    ):
+        parser.error("--dispatch-p1-aivs needs hybrid URMA Dispatch")
+    if args.combine_mesh_aivs and (
+        not hybrid
+        or args.combine_transport != "urma"
+        or args.directions == ["dispatch"]
+    ):
+        parser.error("--combine-mesh-aivs needs hybrid URMA Combine")
     if hybrid:
-        args.mesh_aivs = args.mesh_aivs or list(MESH_SWEEP)
+        args.mesh_aivs = args.mesh_aivs or (
+            [0] if args.dispatch_p1_aivs else list(MESH_SWEEP)
+        )
+        if max(args.mesh_aivs) + args.dispatch_p1_aivs > READERS:
+            parser.error("Dispatch Mesh + P1 exceeds 32 AIV1s")
+        if args.combine_mesh_aivs:
+            args.combine_p1_aivs = args.combine_p1_aivs or [0]
+        if max(args.combine_p1_aivs or [0]) + args.combine_mesh_aivs > READERS:
+            parser.error("Combine Mesh + P1 exceeds 32 AIV1s")
     if args.ccu_layer_index is not None and not (dg and "ccu" in args.engines):
         parser.error("--ccu-layer-index requires --suite dg with ccu")
     if dg and args.bytes_per_peer:
@@ -719,7 +806,7 @@ def main() -> int:
             parser.error("duplicate test parameter")
     if any(not 1 <= b <= MAX_BYTES for b in args.bytes_per_peer or []):
         parser.error("each payload must be between 1 byte and 256 MiB")
-    if args.combine_p1_aivs:
+    if args.combine_p1_aivs and not args.combine_mesh_aivs:
         args.combine_p1_aivs = sorted(set(args.combine_p1_aivs) | {0})
     cases = plan(args)
     if args.trace_ipc and not (
@@ -751,7 +838,11 @@ def main() -> int:
             preview["runs"] = [dict(engine=e, path=p, ipc_mode=m) for e, p, m in matrix]
         print(json.dumps(preview, indent=2))
         return 0
-    planes = combine_planes(args.rootinfo) if args.combine_p1_aivs else None
+    planes = (
+        combine_planes(args.rootinfo)
+        if args.combine_p1_aivs or args.dispatch_p1_aivs
+        else None
+    )
     cards = (
         inventory(json.loads(args.rootinfo.read_bytes()), {}, Counter())[0]
         if args.paths
@@ -789,7 +880,8 @@ def main() -> int:
             repeats = [c.repeat_count(args.iterations or 0, profiled) for c in cases]
             lines = [
                 f"{c.direction} {','.join(map(str, c.peers))} "
-                f"{c.mesh_aivs} {c.combine_p1_aivs} {n}"
+                f"{c.mesh_aivs} {c.combine_p1_aivs} "
+                f"{c.dispatch_p1_aivs} {c.combine_mesh_aivs} {n}"
                 if hybrid
                 else c.command(n)
                 for c, n in zip(cases, repeats, strict=True)

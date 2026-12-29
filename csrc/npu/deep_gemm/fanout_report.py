@@ -136,6 +136,8 @@ def report(path, out):
         rank.setdefault("combine_inflight_groups", 1)
         rank.setdefault("dispatch_mesh_aivs", None)
         rank.setdefault("combine_p1_aivs", 0)
+        rank.setdefault("dispatch_p1_aivs", 0)
+        rank.setdefault("combine_mesh_aivs", 0)
         rank.setdefault("dispatch_dedup", False)
         rank.setdefault("send_bucket", False)
     keys = (
@@ -144,6 +146,8 @@ def report(path, out):
         "combine_inflight_groups",
         "dispatch_mesh_aivs",
         "combine_p1_aivs",
+        "dispatch_p1_aivs",
+        "combine_mesh_aivs",
         "dispatch_dedup",
         "send_bucket",
         "dispatch_transport",
