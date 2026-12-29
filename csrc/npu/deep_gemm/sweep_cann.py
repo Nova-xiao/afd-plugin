@@ -310,6 +310,7 @@ def run(args):
             combine_mesh_aivs=bench.case.buf.combine_mesh_aivs,
             dispatch_dedup=bench.case.buf.dispatch_dedup,
             send_bucket=getattr(bench.case.buf, "send_bucket", False),
+            early_reduce=getattr(bench.case.buf, "early_reduce", False),
             dispatch_transport=bench.case.buf.dispatch_transport,
             combine_transport=bench.case.buf.combine_transport,
             weights=bench.weights,

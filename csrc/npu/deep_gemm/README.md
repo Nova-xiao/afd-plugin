@@ -4,6 +4,12 @@
 
 异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
+## A 侧提前规约
+
+`AFD_DG_EARLY_REDUCE=1` 让 A.Recv 在共享专家计算期间先规约已到齐的 token。AIC 继续做共享专家矩阵乘，AIV1 负责激活、量化和确认输出写完，AIV0 同时规约较早完成的行。共享专家算完后，两个 AIV 分担余下的行。此优化减少末尾集中规约的工作量。F 依然逐条回传路由结果，BF16 回传字节数不变。
+
+开关默认 `0`，支持 MTE 和 URMA。所有 rank 使用相同的设置。更新后重新构建一次，之后可在进程启动前切换，也可向 `precompile_async` 和 `AsyncMegaBuffer` 传入 `early_reduce=True`。详见[进度与槽复用](ASYNC.md#a-侧提前规约)、[单算子对照](SWEEP.md#a-侧提前规约)和[端到端对照](../../../recipe/npu/va035/README.md#a-侧提前规约)。
+
 ## A 侧路由分桶
 
 `AFD_DG_SEND_BUCKET=1` 让 A.Send 在单槽实际输入达到 5120 个 token 时按专家分桶。默认值为 `0`。关闭开关或输入低于门限时，每个 AIV 仍遍历完整的 TopK 表，只处理分给自己的 6 个专家。

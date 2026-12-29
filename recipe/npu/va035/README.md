@@ -189,6 +189,28 @@ Native 各 rank 仍受每卡 MBT 约束。
 - 仅在各自负载均匀、输入长度一致且公共环境匹配时自动关联最近一次 Native 结果。`native_workload` 给出关联的配置。负载偏斜时分别读取两份 `summary.json` 比较，注意各 DP 的排空时间。
 - 若公共稳态窗口不足每个 DP 各 100 批，增大 `AFD_STEPS` 后重新校准并测试。一次只保存最新的校准记录。
 
+## A 侧提前规约
+
+`AFD_DG_EARLY_REDUCE` 默认 `0`。设为 `1` 时，[A.Recv](../../../csrc/npu/deep_gemm/ASYNC.md#a-侧提前规约) 可以在共享专家计算和 F 回写期间，先规约已经到齐的 token。保留现有 Dispatch、Combine 和端口分配配置，所有 rank 同步切换。首次更新需重建，此后每组先跑校准和精度，再独立测吞吐。
+
+```bash
+(
+    set -e
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export INPUT_LEN=4096 AFD_MBT=32768 AFD_DG_MERGE_LIMIT=4
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_FFN_PROFILE=0 AFD_DG_LAYER_TIMING=0
+    AFD_MAX_MBT=32768 bash afd_va035_offline.sh build
+    for early in 0 1; do
+        export AFD_DG_EARLY_REDUCE="$early"
+        bash afd_va035_offline.sh full
+        bash afd_va035_offline.sh benchmark
+    done
+)
+```
+
+在两份 benchmark 的 `summary.json` 中核对 `early_reduce`，对比 `input_tps`。上例固定 URMA 回写，MTE 回写同样支持此开关。
+
 ## A 侧路由分桶
 
 `AFD_DG_SEND_BUCKET=1` 开启[按专家整理路由](../../../csrc/npu/deep_gemm/README.md#a-侧路由分桶)，默认 `0`。门限按每次 A.Send 的实际 token 数判断，达到 5120 才走分桶。4K 等长请求、满批且 DBO 平分时，MBT 8192 的每槽 4096 行仍走原路径，MBT 32768 的每槽 16384 行走分桶。回放后行数下降时按每次发送重新判断。F 侧归并宽度不影响门限。

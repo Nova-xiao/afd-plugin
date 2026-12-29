@@ -198,6 +198,11 @@ def preflight(native):
             hasattr(dg._C._AsyncEndpoint, "set_send_bucket"),
             "Missing Send bucketing. Rerun bash afd_va035_offline.sh build",
         )
+        check(
+            hasattr(dg._C._AsyncEndpoint, "set_early_reduce"),
+            "Missing early reduction. Rerun bash afd_va035_offline.sh build",
+        )
+        early_reduce = spec.selected_early_reduce()
         bucket = spec.selected_send_bucket()
         dedup = spec.selected_dedup()
         dispatch_rows, combine_rows = spec.comm_rows_per_step()
@@ -265,6 +270,8 @@ def preflight(native):
             dedup,
             "send_bucket",
             bucket,
+            "early_reduce",
+            early_reduce,
             "dispatch_transport",
             dispatch,
             "combine_transport",
@@ -371,6 +378,7 @@ def preflight(native):
             combine_mesh_aivs=routes.combine_mesh,
             dispatch_dedup=dedup,
             send_bucket=bucket,
+            early_reduce=early_reduce,
             send_bucket_min_tokens=dg._C._async_send_bucket_min_tokens,
             dispatch_transport=dispatch,
             combine_transport=transport,
@@ -611,6 +619,7 @@ def record_benchmark(results, native, reports):
                     combine_mesh_aivs=data.get("combine_mesh_aivs", 0),
                     dispatch_dedup=data.get("dispatch_dedup", False),
                     send_bucket=data.get("send_bucket", False),
+                    early_reduce=data.get("early_reduce", False),
                     dispatch_transport=data.get("dispatch_transport", "mte"),
                     transport=data["combine_transport"],
                     segment=segment,
@@ -677,6 +686,7 @@ def summary(mode, native, signature):
             "combine_mesh_aivs",
             "dispatch_dedup",
             "send_bucket",
+            "early_reduce",
         ):
             results[key] = results["dg_build"][key]
             check(all(f[key] == results[key] for f in ffn), f"FFN {key} mismatch")
@@ -759,6 +769,7 @@ def summary(mode, native, signature):
                     combine_mesh_aivs=results["combine_mesh_aivs"],
                     dispatch_dedup=results["dispatch_dedup"],
                     send_bucket=results["send_bucket"],
+                    early_reduce=results["early_reduce"],
                     dispatch_transport=results["dispatch_transport"],
                     combine_transport=results["combine_transport"],
                 )

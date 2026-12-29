@@ -99,6 +99,17 @@ AFD_DG_SOURCE_ORDER=interleaved bash csrc/npu/deep_gemm/compare_cp.sh
 - A 的 `async_attn_recv(buffer, ticket)` 在同一内核做共享专家和归约。F 在 SwiGLU 后、第二次 GEMM 前乘一次路由权重。Recv 按原 TopK 顺序累加有效 BF16 路由输出，加入未加权的共享输出，经 FP32 累加返回 BF16。四个 F 均需确认同代写回，零路由也要确认。下次 acquire 等待上次 Recv 的完成事件。同一槽需由调用方串行管理，不能跨代持有可写视图。
 - 全组完成提交后调用 `finish()`。A 需先配对所有 Recv，等待各槽事件再发关闭信号。F 要确保已投递足够的任务，再等待已提交工作并加入全组屏障。调用期间需保持通信组和端点存活。
 
+## A 侧提前规约
+
+默认路径等四张 F 的 `done` 和全部共享专家输出就绪，再由 64 个 AIV 规约。打开 `AFD_DG_EARLY_REDUCE=1` 后，A.Recv 按 token 判断就绪，原有的 TopK 累加顺序、共享项的位置和 BF16 舍入保持不变。
+
+1. F 每回写 16 个 M 块，已有的 `kCombineSent` 记录各 AIV1 的完成进度。MTE 以写回完成为准，URMA 以发送队列收到回执为准。核 0 观察到 32 个 AIV1 全部完成后，向归并成员的原槽写入连续完成的本地专家范围。横跨组界的专家要等最后一块完成。中间进度允许跳过，最后一组和空任务使用原有 `done`。
+2. A 侧每个共享专家 M 块包含最多 256 个 token。AIV1 确认该块的 20 个输出分片全部写完后，AIV0 就可以读取这些共享结果。每个有效的 TopK 专家都在对应 F 已完成的范围内，或对应 F 已发出本次 `done`，该 token 即可规约。未就绪的行先跳过。
+3. 每对 AIV 负责行号对 32 取模相同的一组 token。共享专家计算期间由 AIV0 独立处理。计算结束时 AIV0 把已处理的行记录在位图中，发布当前票据。AIV1 收到票据后读取位图，两个核按组内行序号的奇偶分工，跳过已处理的行。
+4. 每个槽的 `combine_ready_prefix` 按 F 独立存储进度，核对原始成员的代号和层号。交接位图复用该槽空闲的 `fast_src_metadata`，无需扩展通信窗口。即使全部行提前规约完成，A.Recv 仍等四张 F 的完整票据确认后退出，下一代才能复用该槽。
+
+接收侧的实现见 [async_attn_recv.hpp](afd_deep_gemm/include/deep_gemm/async_attn_recv.hpp) 和 [comm/async_attn_recv.hpp](afd_deep_gemm/include/deep_gemm/comm/async_attn_recv.hpp)。F 侧进度发布见 [async_mega_ffn.hpp](afd_deep_gemm/include/deep_gemm/async_mega_ffn.hpp) 的 `advance_return_prefix`。
+
 ## CP 分组与双窗口
 
 全组使用同一 CP 宽度，初始化时通过 HCCL 核对。TP=1，默认组宽为 1。每个来源都保留两个独立窗口，物理编号为 `A_rank * 2 + slot`。单个 F 按逻辑槽轮转，同组同槽的每个成员都已发布下一代、层号一致后联合领取。两个槽不互等，不保证按发布时间领取。各 F 独立选组。

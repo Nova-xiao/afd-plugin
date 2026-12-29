@@ -57,6 +57,14 @@ constexpr __aicore__ uint32_t generation(uint64_t value) { return value >> 32; }
 constexpr __aicore__ uint32_t layer(uint64_t value) { return static_cast<uint32_t>(value) >> kRowBits; }
 constexpr __aicore__ uint32_t rows(uint64_t value) { return value & kRowMask; }
 
+// Each A slot already reserves one Native DG prefix array. One cache sector
+// per F avoids shared writes. The low bits hold an exclusive local expert
+// bound instead of rows. Generation and layer identify the original member.
+static_assert(kOwners <= layout::kNumMaxRanks);
+constexpr __aicore__ uint64_t expert_prefix(uint64_t tag, uint32_t end) {
+    return (tag & ~uint64_t{kRowMask}) | end;
+}
+
 // Logical queue order: (DP, slot). Physical order: (A rank, slot).
 template <uint32_t CP>
 constexpr __aicore__ uint32_t physical_lane(uint32_t logical, uint32_t member) {

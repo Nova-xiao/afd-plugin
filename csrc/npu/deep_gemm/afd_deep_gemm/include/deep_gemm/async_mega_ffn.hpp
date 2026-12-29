@@ -1517,6 +1517,46 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         return;
     }
 
+#if AFD_DG_EARLY_REDUCE
+    // Only core 0 advertises intermediate progress. Never stall a writer on a
+    // checkpoint. The normal done ticket covers short claims and the tail.
+    uint32_t next_end = kNumCompletionMBlocks;
+    sched::ExpertCursor<kWorkspace, kLowLatency> returned{};
+    const auto advance_return_prefix = [&]() __aicore__ {
+#if AFD_DG_URMA_COMBINE
+        const auto local_end = push.retired_blocks;
+#else
+        const auto local_end = push.pool_block_idx;
+#endif
+        if (core_idx != 0 || next_end >= num_routed_m_blocks || local_end < next_end)
+            return;
+        if (!comm::is_block_ready<kWorkspace>(buffer, layout::kCombineSent, next_end - 1, kNumAICores))
+            return;
+        auto publish_mark = detail.now();
+        if constexpr (kDetail)
+            detail.pushed = true;
+        // Block next_end is the first unconfirmed block. Its expert may
+        // straddle the checkpoint, so exclude the entire expert.
+        const uint32_t previous = returned.local_expert_idx;
+        returned.advance_to(buffer, next_end);
+        next_end += kNumCompletionMBlocks;
+        if (returned.local_expert_idx == previous || !returned.local_expert_idx) {
+            detail.lap(publish_mark, FfnDetail::PushPublish);
+            return;
+        }
+        asc_sync_data_barrier(DSB_DDR);
+        const auto ctl = control(local_base(sym));
+        for (uint32_t m = 0; m < member_count<Group>(selection); ++m) {
+            const uint32_t lane = member_lane<Group>(selection, m);
+            const auto original = asc_load_dev(&ctl->consumed[lane].value);
+            const auto dst = peer(sym, lane / kSlots) + slot_offset(lane % kSlots);
+            asc_store_dev(kA.combine_ready_prefix.get_ptr(dst, rank_idx - kAttention),
+                          expert_prefix(original, returned.local_expert_idx));
+        }
+        detail.lap(publish_mark, FfnDetail::PushPublish);
+    };
+#endif
+
     comm::wait_until([&]() __aicore__ {
         if constexpr (kProfile)
             ++loops;
@@ -1544,6 +1584,9 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         }
         const auto full_before = write_window_full;
         advance_combine_push();
+#if AFD_DG_EARLY_REDUCE
+        advance_return_prefix();
+#endif
         if constexpr (kDetail) {
             // An empty turn made no software progress on any of the three paths.
             // It can still overlap DMA. DrainOnly excludes read CQ polling.

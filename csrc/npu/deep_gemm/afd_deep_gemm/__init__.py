@@ -30,6 +30,7 @@ from .mega.async_mega import (
     selected_combine_groups,
     selected_dedup,
     selected_dispatch,
+    selected_early_reduce,
     selected_send_bucket,
     selected_transport,
 )
@@ -104,6 +105,7 @@ def precompile_async(
     dispatch_transport: str | None = None,
     dispatch_dedup: bool | None = None,
     send_bucket: bool | None = None,
+    early_reduce: bool | None = None,
     combine_transport: str | None = None,
     dispatch_rows_per_step: int | None = None,
     combine_rows_per_step: int | None = None,
@@ -149,5 +151,6 @@ def precompile_async(
             routes.dispatch == "urma" and bool(routes.mesh),
             selected_send_bucket(send_bucket),
             bool(routes.combine_mesh),
+            selected_early_reduce(early_reduce),
         ).items()
     }

@@ -33,6 +33,24 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 汇总只需要标准库。可依次传入初测与复测的多个归档，须恰好包含一套完整的 EP4 参考。重复模式按有效样本数加权合并，per_run.csv 记录各作业独立统计。summary.csv 的稳定性标志按所有轮次的极差计算，另列两次作业均值的差异及末次作业自身是否稳定。
 
+## A 侧提前规约
+
+按上节重建一次，填入新输出的 `BS_BUILD`。下面按 DP4 CP1、MBT 32768、两槽等分对应的每槽 16384 行做开关对照，保持已有的链路分配。切换到 MTE 回写前将 URMA 专用的回写核数和在途组数恢复为默认值。
+
+```bash
+(
+    set -e
+    export BS_BUILD=/path/from/build_sweep BS_MODES="ep4 cp1"
+    export AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_FFN_PROFILE=0
+    for early in 0 1; do
+        AFD_DG_EARLY_REDUCE="$early" bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384
+    done
+)
+```
+
+- **精度**　原有检查用 EP4 输出比对采样行。开关为 1 时，计时结束后再交换两个槽的输入，连续提交两次 Send 和两次 Recv，F 同时执行。脚本校验两个槽的完整输出与交换前对应结果逐位一致，并检查 F 的领取记录。通过后各 rank 的原始记录包含 `concurrent_recv_checked=true`。
+- **性能**　在 `stats/summary.csv` 中按 `early_reduce` 对比 `cp1` 的 `recv_ms` 和 `ffn_ms`。分段计时时 F 在 Recv 启动前已结束，`recv_ms` 反映规约与共享专家计算的重叠效果，`ffn_ms` 包含进度发布开销。并发校验不计时。F 逐步回传期间的整体收益看[端到端吞吐](../../../recipe/npu/va035/README.md#a-侧提前规约)。
+
 ## A 侧路由分桶
 
 `AFD_DG_SEND_BUCKET` 默认 `0`，设为 `1` 后仅在每个 A 槽实际输入至少 5120 行时启用[路由分桶](README.md#a-侧路由分桶)。按上节重建一次并填入 `BS_BUILD`。下例对每组 Dispatch 和去重配置各跑一对开关对照，固定 URMA Combine。也可独立改为 MTE Combine。

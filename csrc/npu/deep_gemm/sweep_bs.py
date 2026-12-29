@@ -108,6 +108,25 @@ class SplitSweep(Ready):
         check(actual == expected, f"claim mismatch {actual} {expected}")
         return actual
 
+    def check_concurrent_recv(self):
+        """Reverse both inputs so stale rows cannot match the preceding generation."""
+        if self.a:
+            expected = digest(tuple(reversed(self.outputs)))
+            for slot, y in enumerate(self.outputs):
+                views = tuple(x[: self.rows] for x in self.ep.inputs(slot))
+                fill(views, self.rank, self.rows, SLOTS - 1 - slot)
+                y.fill_(float("nan"))
+        sync()
+        self.advance(SLOTS)
+        for stage in ("send", "recv") if self.a else ("ffn",):
+            for slot in range(SLOTS):
+                self.issue(stage, slot, True)
+        sync()
+        if self.a:
+            check(digest(tuple(self.outputs)) == expected, "concurrent Recv mismatch")
+        else:
+            self.validate_group()
+
     def run_shape(self, args, n):
         self.rows = n
         self.outputs = []
@@ -126,7 +145,8 @@ class SplitSweep(Ready):
         per_pair = SLOTS * self.groups
         warm = (1 + args.warmup) * per_pair
         timed = args.rounds * repeats(args, n) * per_pair
-        self.reserve_pipeline(warm + timed + per_pair)
+        early = getattr(self.case.buf, "early_reduce", False)
+        self.reserve_pipeline(warm + timed + per_pair * (2 if early else 1))
         sync()
         self.staged(SLOTS, TICKS[0], True)
         initial = self.validate_group()
@@ -149,6 +169,9 @@ class SplitSweep(Ready):
         if self.a:
             check(initial == final, "outputs changed")
         result = dict(inputs=inputs, initial=initial, final=final, rounds=rounds)
+        if early:
+            self.check_concurrent_recv()
+            result["concurrent_recv_checked"] = True
         if self.pipeline is not None:
             result["ffn_pipeline"] = self.read_pipeline()[warm : warm + timed]
         return result
@@ -416,6 +439,7 @@ def run(args):
         else:
             bench = SplitSweep(dg, rank, int(args.mode[2:]))
         send_bucket = not native and getattr(bench.case.buf, "send_bucket", False)
+        early_reduce = not native and getattr(bench.case.buf, "early_reduce", False)
         report = dict(
             mode=args.mode,
             ffn_profile=not native and bench.case.buf.ffn_profile,
@@ -435,6 +459,7 @@ def run(args):
             combine_mesh_aivs=0 if native else bench.case.buf.combine_mesh_aivs,
             dispatch_dedup=False if native else bench.case.buf.dispatch_dedup,
             send_bucket=send_bucket,
+            early_reduce=early_reduce,
             send_bucket_min_tokens=dg._C._async_send_bucket_min_tokens
             if send_bucket
             else None,

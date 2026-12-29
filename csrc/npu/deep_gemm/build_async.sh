@@ -40,6 +40,8 @@ check(hasattr(dg._C._AsyncEndpoint, "detail_profile_words"), "rebuild for FFN tr
 print("FFN_DETAIL_OK")
 print("FFN_PROFILE_OK", os.environ.get("AFD_DG_FFN_PROFILE", "0"))
 print("FFN_SOURCE_ORDER_OK")
+check(hasattr(dg._C._AsyncEndpoint, "set_early_reduce"), "rebuild for early reduction")
+print("ATTN_EARLY_REDUCE_OK", os.environ.get("AFD_DG_EARLY_REDUCE", "0"))
 check(hasattr(dg._C._AsyncEndpoint, "set_send_bucket"), "rebuild for Send bucketing")
 print("ATTN_SEND_BUCKET_OK", os.environ.get("AFD_DG_SEND_BUCKET", "0"))
 check(hasattr(dg._C._AsyncEndpoint, "set_dispatch_dedup"), "rebuild for Dispatch dedup")

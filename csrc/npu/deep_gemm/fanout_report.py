@@ -140,6 +140,7 @@ def report(path, out):
         rank.setdefault("combine_mesh_aivs", 0)
         rank.setdefault("dispatch_dedup", False)
         rank.setdefault("send_bucket", False)
+        rank.setdefault("early_reduce", False)
     keys = (
         "dispatch_rows_per_step",
         "combine_rows_per_step",
@@ -150,6 +151,7 @@ def report(path, out):
         "combine_mesh_aivs",
         "dispatch_dedup",
         "send_bucket",
+        "early_reduce",
         "dispatch_transport",
         "combine_transport",
         "source_order",

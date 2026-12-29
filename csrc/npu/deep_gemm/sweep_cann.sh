@@ -35,6 +35,18 @@ if [[ $AFD_DG_SEND_BUCKET == 1 ]]; then
     }
 fi
 echo "Send bucket=$AFD_DG_SEND_BUCKET"
+export AFD_DG_EARLY_REDUCE="${AFD_DG_EARLY_REDUCE-0}"
+if [[ ! $AFD_DG_EARLY_REDUCE =~ ^[01]$ ]]; then
+    echo 'AFD_DG_EARLY_REDUCE must be 0 or 1' >&2
+    exit 2
+fi
+if [[ $AFD_DG_EARLY_REDUCE == 1 ]]; then
+    grep -q '^ATTN_EARLY_REDUCE_OK' "$BS_BUILD/offline.log" || {
+        echo 'Rebuild BS_BUILD with build_sweep.sh for early reduction' >&2
+        exit 1
+    }
+fi
+echo "Early receive reduction=$AFD_DG_EARLY_REDUCE"
 grep -q '^FFN_DISPATCH_DEDUP_OK' "$BS_BUILD/offline.log" || {
     echo 'Rebuild BS_BUILD with build_sweep.sh for Dispatch dedup support' >&2
     exit 1

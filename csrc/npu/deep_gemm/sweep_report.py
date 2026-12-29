@@ -57,6 +57,11 @@ def verify(data, mode, rows, base):
     refs = [base[i]["series"][str(rows)] for i in range(ATTN)]
     for rank, (r, d) in enumerate(zip(data, group, strict=True)):
         where = f"{mode} {rows} rank{rank}"
+        if r.get("early_reduce", False):
+            check(
+                d.get("concurrent_recv_checked"),
+                where + " missing concurrent Recv check",
+            )
         ref = refs[rank % ATTN]
         w = base[rank % ATTN]["weights"]
         if is_sync:
@@ -270,6 +275,7 @@ def report(paths, out):
             rank.get("combine_mesh_aivs", 0),
             rank.get("dispatch_dedup", False),
             rank.get("send_bucket", False),
+            rank.get("early_reduce", False),
             rank.get("send_bucket_min_tokens"),
         )
         for src in sources
@@ -279,7 +285,7 @@ def report(paths, out):
     }
     check(
         len(variants) <= 1,
-        "mixed DG scheduling, transport, dedup or Send bucket settings",
+        "mixed DG scheduling, transport, dedup, bucket or early reduction settings",
     )
     (
         order,
@@ -295,10 +301,27 @@ def report(paths, out):
         combine_mesh_aivs,
         dedup,
         bucket,
+        early_reduce,
         bucket_min,
     ) = next(
         iter(variants),
-        ("native", "mte", "native", False, 2, 2, 1, None, 0, 0, 0, False, False, None),
+        (
+            "native",
+            "mte",
+            "native",
+            False,
+            2,
+            2,
+            1,
+            None,
+            0,
+            0,
+            0,
+            False,
+            False,
+            False,
+            None,
+        ),
     )
     ep8 = {
         rank.get("combine_transport", "native")
@@ -325,6 +348,8 @@ def report(paths, out):
         dedup,
         "Send bucket",
         bucket,
+        "Early reduction",
+        early_reduce,
         "Dispatch transport",
         dispatch,
         "Combine transport",
@@ -382,6 +407,7 @@ def report(paths, out):
                                     combine_mesh_aivs=combine_mesh_aivs,
                                     dispatch_dedup=dedup,
                                     send_bucket=bucket,
+                                    early_reduce=early_reduce,
                                     dispatch_transport=dispatch,
                                     combine_transport=transport,
                                 )
@@ -417,6 +443,7 @@ def report(paths, out):
             record["combine_mesh_aivs"] = combine_mesh_aivs if split else 0
             record["dispatch_dedup"] = dedup if split else False
             record["send_bucket"] = bucket if split else False
+            record["early_reduce"] = early_reduce if split else False
             record["send_bucket_active"] = (
                 split and bucket and record["rows"] >= bucket_min
             )
@@ -456,6 +483,7 @@ def report(paths, out):
                         combine_mesh_aivs=combine_mesh_aivs,
                         dispatch_dedup=dedup,
                         send_bucket=bucket,
+                        early_reduce=early_reduce,
                         dispatch_transport=dispatch,
                         combine_transport=transport,
                         rows=n,
@@ -494,6 +522,7 @@ def report(paths, out):
                     combine_mesh_aivs=combine_mesh_aivs,
                     dispatch_dedup=dedup,
                     send_bucket=bucket,
+                    early_reduce=early_reduce,
                     dispatch_transport=dispatch,
                     combine_transport=transport,
                     input_rows_per_claim=cp * rec["rows"],

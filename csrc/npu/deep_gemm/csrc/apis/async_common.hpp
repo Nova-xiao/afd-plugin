@@ -20,6 +20,7 @@ struct Endpoint {
     bool interleaved = false;
     bool dispatch_dedup = false;
     bool send_bucket = false;
+    bool early_reduce = false;
     void* channels = nullptr;
     void* p1_channels = nullptr;
     uint32_t mesh_aivs = 0, p1_aivs = 0;
@@ -60,6 +61,11 @@ struct Endpoint {
         DJ_HOST_ASSERT(p1_channels);
         p1_aivs = writers;
         p1_readers = readers;
+    }
+
+    void set_early_reduce(bool enabled) {
+        DJ_HOST_ASSERT(layers.empty());
+        early_reduce = enabled;
     }
 
     void set_send_bucket(bool enabled) {
