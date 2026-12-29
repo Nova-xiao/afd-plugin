@@ -189,6 +189,31 @@ Native 各 rank 仍受每卡 MBT 约束。
 - 仅在各自负载均匀、输入长度一致且公共环境匹配时自动关联最近一次 Native 结果。`native_workload` 给出关联的配置。负载偏斜时分别读取两份 `summary.json` 比较，注意各 DP 的排空时间。
 - 若公共稳态窗口不足每个 DP 各 100 批，增大 `AFD_STEPS` 后重新校准并测试。一次只保存最新的校准记录。
 
+## Combine 无损压缩
+
+`AFD_DG_COMBINE_COMPRESS` 默认 `0`。所有 rank 一起切换，首次更新重新构建。以下命令固定双向 URMA 的链路分配，在每次切换后重新校准、检查精度，再单独测吞吐。
+
+```bash
+(
+    set -e
+    unset DP_INPUT_LENS DP_BATCH_SIZES
+    export INPUT_LEN=4096 AFD_MBT=32768 AFD_DG_MERGE_LIMIT=4
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_FFN_PROFILE=0 AFD_DG_LAYER_TIMING=0
+    export AFD_DG_DISPATCH_TRANSPORT=urma AFD_DG_COMBINE_TRANSPORT=urma
+    export AFD_DG_DISPATCH_MESH_AIVS=8 AFD_DG_DISPATCH_P1_AIVS=0
+    export AFD_DG_COMBINE_P1_AIVS=8 AFD_DG_COMBINE_MESH_AIVS=0
+    export AFD_DG_SEND_BUCKET=0 AFD_DG_EARLY_REDUCE=0 AFD_DG_DISPATCH_DEDUP=0
+    AFD_MAX_MBT=32768 bash afd_va035_offline.sh build
+    for compress in 0 1; do
+        export AFD_DG_COMBINE_COMPRESS="$compress"
+        bash afd_va035_offline.sh full
+        bash afd_va035_offline.sh benchmark
+    done
+)
+```
+
+核对两份 `summary.json` 的 `combine_compress` 和 `input_tps`。改用 MTE 回写时设置 `AFD_DG_COMBINE_TRANSPORT=mte`、`AFD_DG_COMBINE_P1_AIVS=0`、`AFD_DG_COMBINE_MESH_AIVS=0`、`AFD_DG_COMBINE_INFLIGHT_GROUPS=1`。单槽不足 4,096 个 token 时走原始 BF16 路径。[单算子报告](../../../csrc/npu/deep_gemm/SWEEP.md#combine-无损压缩)的回退率来自合成输入，真实模型有自己的指数分布。
+
 ## A 侧提前规约
 
 `AFD_DG_EARLY_REDUCE` 默认 `0`。设为 `1` 时，[A.Recv](../../../csrc/npu/deep_gemm/ASYNC.md#a-侧提前规约) 可以在共享专家计算和 F 回写期间，先规约已经到齐的 token。保留现有 Dispatch、Combine 和端口分配配置，所有 rank 同步切换。首次更新需重建，此后每组先跑校准和精度，再独立测吞吐。

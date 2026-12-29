@@ -19,10 +19,12 @@ static void register_apis(py::module_& m) {
              py::arg("dispatch") = false, py::arg("combine") = true, py::arg("p2_eids") = std::vector<std::string>{})
         .def_readonly("urma_dispatch", &Endpoint::urma_dispatch)
         .def("inputs", &Endpoint::inputs)
+        .def("combine_flags", &Endpoint::combine_flags)
         .def("bind", &Endpoint::bind)
         .def("send", &async_attn_send::send)
         .def("detail_profile_words", &Endpoint::detail_profile_words)
         .def("set_early_reduce", &Endpoint::set_early_reduce)
+        .def("set_combine_compress", &Endpoint::set_combine_compress)
         .def("set_send_bucket", &Endpoint::set_send_bucket)
         .def("set_dispatch_dedup", &Endpoint::set_dispatch_dedup)
         .def("set_comm_rows", &Endpoint::set_comm_rows)
@@ -34,6 +36,7 @@ static void register_apis(py::module_& m) {
     m.attr("_async_dims") = py::make_tuple(kAttention, kOwners, kSlots, kCapacity, kLayers,
                                            kHidden, kTopK, kLocal, kBytes, kTicketWords);
     m.attr("_async_profile_words") = kProfileWords;
+    m.attr("_async_combine_compress_min_tokens") = kCombineCompressMinTokens;
     m.attr("_async_send_bucket_min_tokens") = kSendBucketMinTokens;
     m.attr("_async_max_mbt") = kMaxMbt;
     m.attr("_async_merge_capacity") = kMergeCapacity;
@@ -43,15 +46,15 @@ static void register_apis(py::module_& m) {
     m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width,
                                    bool dispatch, bool combine, uint32_t profile, uint32_t dispatch_rows,
                                    uint32_t combine_rows, uint32_t combine_groups, bool dedup, bool mesh_urma,
-                                   bool bucket, bool mesh_write, bool early_reduce) {
+                                   bool bucket, bool mesh_write, bool early_reduce, bool combine_compress) {
         DJ_HOST_ASSERT(arch > 0 && valid_width(width));
         auto compiler = make_jit(version, root, arch);
         py::dict entries;
         for (const auto& [name, code] : {
                 std::pair{"async_attn_send", async_attn_send_source(width, dedup, bucket)},
                 std::pair{"async_mega_ffn", async_mega_ffn_source(width, dispatch, combine, profile, dispatch_rows,
-                                                                   combine_rows, combine_groups, dedup, mesh_urma, mesh_write, early_reduce)},
-                std::pair{"async_attn_recv", async_attn_recv_source(width, early_reduce)}}) {
+                                                                   combine_rows, combine_groups, dedup, mesh_urma, mesh_write, early_reduce, combine_compress)},
+                std::pair{"async_attn_recv", async_attn_recv_source(width, early_reduce, combine_compress, combine)}}) {
             try {
                 entries[name] = compiler->compile_without_load(name, code).string();
             } catch (const std::exception& e) {

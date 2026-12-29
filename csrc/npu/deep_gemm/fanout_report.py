@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import mean
 
 from ffn_profile import PipelineReport, decode
-from sweep_report import ATTN, NS_PER_MS, TOPK, check
+from sweep_report import ATTN, NS_PER_MS, TOPK, check, compression_stats
 
 INPUT_BYTES = 5120 + 160  # FP8 + packed MX scales per routed row
 MIN_OVERLAP = 0.8
@@ -141,6 +141,7 @@ def report(path, out):
         rank.setdefault("dispatch_dedup", False)
         rank.setdefault("send_bucket", False)
         rank.setdefault("early_reduce", False)
+        rank.setdefault("combine_compress", False)
     keys = (
         "dispatch_rows_per_step",
         "combine_rows_per_step",
@@ -152,6 +153,7 @@ def report(path, out):
         "dispatch_dedup",
         "send_bucket",
         "early_reduce",
+        "combine_compress",
         "dispatch_transport",
         "combine_transport",
         "source_order",
@@ -171,6 +173,8 @@ def report(path, out):
     for n in ranks[0]["series"]:
         group = [r["series"][n] for r in ranks]
         for row in summarize(group, int(n), settings, pipeline):
+            if settings["combine_compress"]:
+                row.update(compression_stats(group[0]["packed_rows"], int(n) * TOPK))
             records.append(row)
             print("FANOUT", json.dumps(row))
     out.mkdir(exist_ok=True, parents=True)

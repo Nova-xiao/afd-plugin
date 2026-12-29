@@ -209,6 +209,7 @@ def report(path, out, prior):
             r.get("dispatch_dedup", False),
             r.get("send_bucket", False),
             r.get("early_reduce", False),
+            r.get("combine_compress", False),
             r.get("dispatch_transport", "mte"),
             r.get("combine_transport", "mte"),
         )
@@ -217,7 +218,7 @@ def report(path, out, prior):
     }
     check(
         len(variants) == 1,
-        "mixed DG scheduling, transport, dedup, bucket or early reduction settings",
+        "mixed DG kernel or transport settings",
     )
     (
         source_order,
@@ -231,6 +232,7 @@ def report(path, out, prior):
         dedup,
         bucket,
         early_reduce,
+        combine_compress,
         dispatch_transport,
         combine_transport,
     ) = variants.pop()
@@ -281,6 +283,7 @@ def report(path, out, prior):
             item["dg_dispatch_dedup"] = dedup
             item["dg_send_bucket"] = bucket
             item["dg_early_reduce"] = early_reduce
+            item["dg_combine_compress"] = combine_compress
             item["dg_dispatch_transport"] = dispatch_transport
             item["dg_combine_transport"] = combine_transport
         save(out / f"{name}.csv", items)

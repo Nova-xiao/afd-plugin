@@ -33,6 +33,33 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 汇总只需要标准库。可依次传入初测与复测的多个归档，须恰好包含一套完整的 EP4 参考。重复模式按有效样本数加权合并，per_run.csv 记录各作业独立统计。summary.csv 的稳定性标志按所有轮次的极差计算，另列两次作业均值的差异及末次作业自身是否稳定。
 
+## Combine 无损压缩
+
+运行 `bash csrc/npu/deep_gemm/build_sweep.sh` 重建，设置其输出的 `BS_BUILD`。以下命令模拟 DP4/CP1、MBT = 32K 的两个满载槽。每次只对比同一种回写方式下压缩开关的差异。
+
+```bash
+(
+    set -e
+    export BS_MODES="ep4 cp1" AFD_DG_FFN_PROFILE=0
+    export AFD_DG_DISPATCH_TRANSPORT=urma AFD_DG_DISPATCH_MESH_AIVS=8
+    export AFD_DG_DISPATCH_P1_AIVS=0 AFD_DG_SOURCE_ORDER=interleaved
+    export AFD_DG_COMBINE_MESH_AIVS=0 AFD_DG_COMBINE_INFLIGHT_GROUPS=1
+    export AFD_DG_SEND_BUCKET=0 AFD_DG_EARLY_REDUCE=0 AFD_DG_DISPATCH_DEDUP=0
+    for transport in mte urma; do
+        export AFD_DG_COMBINE_TRANSPORT="$transport"
+        export AFD_DG_COMBINE_P1_AIVS=0
+        if [[ $transport == urma ]]; then export AFD_DG_COMBINE_P1_AIVS=8; fi
+        for compress in 0 1; do
+            AFD_DG_COMBINE_COMPRESS="$compress" bash csrc/npu/deep_gemm/sweep_bs.sh --rows 16384
+        done
+    done
+)
+```
+
+- **正确性**　开启压缩后，计时之外逐槽比对所有输出行和同次运行的 Native EP4 参考输出的 SHA-256。随后交换两个槽的输入，检查 A 和 F 并发执行时的完整输出与领取记录。
+- **载荷**　`stats/summary.csv` 的 `combine_packed_rows` 和 `combine_raw_rows` 来自计时结束后一次校验的四张 A、每卡两个槽。`combine_fallback_pct` 是按 BF16 原样传输的行数占比，低于 4,096 行的槽全部原样发送。`combine_bytes_per_route` 按 7,808 B 和 10,240 B 加权，不含控制消息和链路开销。`fanout` 模式只统计 A0 最后一个槽的校验结果。
+- **性能**　按 `combine_compress` 分组，对照 `ffn_ms`、`recv_ms` 和 `card_ns_route`。URMA 需要[额外的本地读写](ASYNC.md#额外开销)。`AFD_DG_FFN_PROFILE=2` 时，`push_load` 包含读取、编码和回退判断，`push_store` 在 URMA 下含本地写入指令，`push_write` 对应描述符准备。流水可以重叠，以算子实际耗时和端到端吞吐量判断效果。
+
 ## A 侧提前规约
 
 按上节重建一次，填入新输出的 `BS_BUILD`。下面按 DP4 CP1、MBT 32768、两槽等分对应的每槽 16384 行做开关对照，保持已有的链路分配。切换到 MTE 回写前将 URMA 专用的回写核数和在途组数恢复为默认值。

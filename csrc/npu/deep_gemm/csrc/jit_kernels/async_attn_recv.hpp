@@ -5,19 +5,21 @@
 
 namespace deep_gemm {
 
-static std::string async_attn_recv_source(uint32_t width, bool early_reduce) {
+static std::string async_attn_recv_source(uint32_t width, bool early_reduce, bool combine_compress, bool urma_combine) {
     return fmt::format(R"(
 #define AFD_DG_EARLY_REDUCE {}
+#define AFD_DG_COMBINE_COMPRESS {}
+#define AFD_DG_COMPACT_RETURN {}
 #include <deep_gemm/async_attn_recv.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_attn_recv::async_attn_recv_impl<{}>);
 }}
-)", early_reduce ? 1 : 0, width);
+)", early_reduce ? 1 : 0, combine_compress ? 1 : 0, combine_compress && !urma_combine ? 1 : 0, width);
 }
 
-static void launch_async_attn_recv(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, mega_moe::layout::Weights weights, float clamp, void* output, bool early_reduce) {
-    const auto code = async_attn_recv_source(width, early_reduce);
+static void launch_async_attn_recv(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, mega_moe::layout::Weights weights, float clamp, void* output, bool early_reduce, bool combine_compress, bool urma_combine) {
+    const auto code = async_attn_recv_source(width, early_reduce, combine_compress, urma_combine);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("async_attn_recv", code);
         return;

@@ -5,6 +5,9 @@
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/scheduler/mega_moe.hpp>
 #include <deep_gemm/simd/mega_moe.hpp>
+#if AFD_DG_COMBINE_COMPRESS
+#include <deep_gemm/simd/async_combine_codec.hpp>
+#endif
 
 #include <c_api/asc_simd.h>
 #include <c_api/cache_ctrl/cache_ctrl.h>
@@ -102,6 +105,15 @@ __aicore__ inline void combine_reduce(GM buffer, __gm__ bfloat16_t* output,
     const uint32_t num_tokens = rows(tag);
     constexpr ub_ptr<bfloat16_t> ub_inputs(kTopK + 1, kHidden);
     static_assert(ub_inputs.offset(kNumReduceStages) <= UBSizeBytes);
+#if AFD_DG_COMBINE_COMPRESS
+    static_assert(kHidden == combine_codec::kRowWords);
+    // A stage owns both buffers until its output is committed. Decode directly
+    // into the original TopK positions, skipping masked rows in both buffers.
+    const bool pack = num_tokens >= kCombineCompressMinTokens;
+    constexpr uint32_t packed_words = combine_codec::kPackedWords;
+    constexpr ub_ptr<bfloat16_t> ub_wire(kTopK, packed_words, ub_inputs.offset(kNumReduceStages));
+    static_assert(ub_wire.offset(kNumReduceStages) <= UBSizeBytes);
+#endif
     const auto combine_input = kA.combine_input.get_ptr(buffer);
 #if !AFD_DG_EARLY_REDUCE
     wait_for_owner_writes(sym, slot_idx, tag);
@@ -115,16 +127,62 @@ __aicore__ inline void combine_reduce(GM buffer, __gm__ bfloat16_t* output,
         wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
         auto tile = ub_inputs[stage_idx].ptr();
         uint32_t num_inputs = 0;
+#if AFD_DG_COMBINE_COMPRESS
+        auto wire = ub_wire[stage_idx].ptr();
+        uint32_t packed_mask = 0;
+#endif
         for (uint32_t slot = 0; slot <= kTopK; ++slot) {
-            if (slot < kTopK && asc_load_dev(kA.token_dst_metadata.get_ptr(buffer, token_idx * kTopK + slot)) == ~0u)
+            // The shared expert is always local BF16 and has no route flag.
+            const auto flag = slot < kTopK ?
+                asc_load_dev(kA.token_dst_metadata.get_ptr(buffer, token_idx * kTopK + slot)) : 1u;
+            if (flag == ~0u)
                 continue;
-            const auto src = combine_input + kA.config.get_combine_m_idx(slot, token_idx) * kHidden;
-            copy_gm_to_ub(tile + num_inputs * kHidden, src, 1, kHidden, kHidden * sizeof(bfloat16_t),
-                          asc_load_l2_cache_mode::NOTALLOC_KEEP);
+            const auto row = kA.config.get_combine_m_idx(slot, token_idx);
+#if AFD_DG_COMPACT_RETURN
+            const auto stride = pack && slot < kTopK ? packed_words : kHidden;
+#else
+            constexpr auto stride = kHidden;
+#endif
+            const auto src = combine_input + row * stride;
+#if AFD_DG_COMBINE_COMPRESS
+            if (pack && flag == combine_codec::kPacked) {
+                copy_gm_to_ub(wire + num_inputs * packed_words, src, 1, packed_words,
+                              packed_words * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                packed_mask |= 1u << num_inputs;
+                ++num_inputs;
+                continue;
+            }
+#endif
+            auto dst = tile + num_inputs * kHidden;
+            copy_gm_to_ub(dst, src, 1, stride, stride * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+#if AFD_DG_COMPACT_RETURN
+            if (stride != kHidden)
+                copy_gm_to_ub(dst + stride, combine_input + combine_codec::tail_offset(row), 1,
+                              combine_codec::kTailWords, combine_codec::kTailWords * sizeof(bfloat16_t),
+                              asc_load_l2_cache_mode::NOTALLOC_KEEP);
+#endif
             ++num_inputs;
         }
         notify<PIPE_MTE2, PIPE_V>(kReduceFull, stage_idx);
         wait<PIPE_MTE2, PIPE_V>(kReduceFull, stage_idx);
+#if AFD_DG_COMBINE_COMPRESS
+        if (packed_mask) {
+            // One VF call for the common all-encoded case. Raw rows are
+            // already in place and must never be decoded or added twice.
+            const auto routes = num_inputs - 1;
+            auto input = reinterpret_cast<__ubuf__ uint16_t*>(wire);
+            auto restored = reinterpret_cast<__ubuf__ uint16_t*>(tile);
+            if (packed_mask == (1u << routes) - 1u) {
+                combine_codec::decode_rows(input, restored, routes);
+            } else {
+                for (uint32_t r = 0; r < routes; ++r) {
+                    if (packed_mask & (1u << r))
+                        combine_codec::decode_rows(input + r * packed_words, restored + r * kHidden, 1);
+                }
+            }
+            asc_sync_pipe(PIPE_V);
+        }
+#endif
         vf_combine_reduce<false>(tile, tile, num_inputs, kHidden, nullptr, true);
         notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, stage_idx);
         wait<PIPE_V, PIPE_MTE3>(kReduceOutputFull, stage_idx);

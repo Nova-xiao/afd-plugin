@@ -255,6 +255,7 @@ def run(build: Path, folder: Path, rank: int) -> None:
             combine_mesh_aivs=max(c.get("combine_mesh_aivs", 0) for c in spec["cases"]),
             dispatch_dedup=False,
             early_reduce=False,
+            combine_compress=False,
             combine_transport=spec["combine_transport"]
             if hybrid
             else ("urma" if mode == "URMA" and not matched else "mte"),

@@ -362,6 +362,10 @@ The [experimental 4A4F split kernels](../../../csrc/npu/deep_gemm/ASYNC.md)
 use the same extension with separate JIT entry points. A single-layer test
 compares static groups of one, two and four attention ranks per DP with native
 EP4 on synthetic inputs, including both DBO slots and partial replay shards.
+The optional [Combine codec](../../../csrc/npu/deep_gemm/ASYNC.md#combine-无损压缩)
+specializes both the FFN sender and the attention receiver. The source slot
+determines eligibility, and the original completion protocol protects raw
+fallback rows as well as compressed rows.
 For CP4, `measure_ready.sh` compares continuous operation with Send, FFN and
 Recv measured after each preceding stage has completed on all participating
 ranks. Its external event timings exclude the intentional delays. Only the

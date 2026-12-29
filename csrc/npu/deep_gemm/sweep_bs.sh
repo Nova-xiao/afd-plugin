@@ -134,6 +134,18 @@ if [[ $AFD_DG_EARLY_REDUCE == 1 ]]; then
     }
 fi
 echo "Early receive reduction=$AFD_DG_EARLY_REDUCE"
+export AFD_DG_COMBINE_COMPRESS="${AFD_DG_COMBINE_COMPRESS-0}"
+if [[ ! $AFD_DG_COMBINE_COMPRESS =~ ^[01]$ ]]; then
+    echo 'AFD_DG_COMBINE_COMPRESS must be 0 or 1' >&2
+    exit 2
+fi
+if [[ $AFD_DG_COMBINE_COMPRESS == 1 ]]; then
+    grep -q '^FFN_COMBINE_COMPRESS_OK' "$root/offline.log" || {
+        echo 'Rebuild BS_BUILD with build_sweep.sh for Combine compression' >&2
+        exit 1
+    }
+fi
+echo "Combine compression=$AFD_DG_COMBINE_COMPRESS"
 grep -q '^FFN_DISPATCH_DEDUP_OK' "$root/offline.log" || {
     echo 'Rebuild BS_BUILD with build_sweep.sh for Dispatch dedup support' >&2
     exit 1

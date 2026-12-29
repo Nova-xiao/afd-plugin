@@ -24,7 +24,7 @@ static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch
                           ep.merge_limit, ep.interleaved, ep.channels, ep.p1_channels, ep.handle.registration->dispatch_routes,
                           ep.handle.registration->combine_routes, ep.mesh_aivs, ep.p1_aivs, ep.p1_readers, ep.mesh_writers,
                           ep.urma_dispatch, ep.urma_combine,
-                          ep.dispatch_rows, ep.combine_rows, ep.combine_groups, ep.dispatch_dedup, ep.early_reduce, level,
+                          ep.dispatch_rows, ep.combine_rows, ep.combine_groups, ep.dispatch_dedup, ep.early_reduce, ep.combine_compress, level,
                           profile ? profile->data_ptr<int64_t>() : nullptr);
 }
 

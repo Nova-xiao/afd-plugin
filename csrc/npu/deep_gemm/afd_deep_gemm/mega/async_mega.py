@@ -111,6 +111,12 @@ def selected_early_reduce(
     return _selected_flag("AFD_DG_EARLY_REDUCE", override, collective)
 
 
+def selected_combine_compress(
+    override: bool | None = None, *, collective: bool = False
+) -> bool | None:
+    return _selected_flag("AFD_DG_COMBINE_COMPRESS", override, collective)
+
+
 def selected_send_bucket(
     override: bool | None = None, *, collective: bool = False
 ) -> bool | None:
@@ -295,6 +301,7 @@ class AsyncMegaBuffer:
         dispatch_dedup: bool | None = None,
         send_bucket: bool | None = None,
         early_reduce: bool | None = None,
+        combine_compress: bool | None = None,
         combine_transport: str | None = None,
         dispatch_rows_per_step: int | None = None,
         combine_rows_per_step: int | None = None,
@@ -318,6 +325,7 @@ class AsyncMegaBuffer:
         dedup = selected_dedup(dispatch_dedup, collective=True)
         bucket = selected_send_bucket(send_bucket, collective=True)
         early = selected_early_reduce(early_reduce, collective=True)
+        compress = selected_combine_compress(combine_compress, collective=True)
         transport = selected_transport(combine_transport)
         self.ffn_profile = profile_level(collective=True)
         self.dispatch_rows_per_step, self.combine_rows_per_step = comm_rows_per_step(
@@ -370,6 +378,7 @@ class AsyncMegaBuffer:
             1 + routes.combine_mesh,
             0 if bucket is None else 1 + int(bucket),
             0 if early is None else 1 + int(early),
+            0 if compress is None else 1 + int(compress),
             *inventory.encode("ascii"),
         ]
         self.union_store = union_store
@@ -398,13 +407,14 @@ class AsyncMegaBuffer:
             dedup is None
             or bucket is None
             or early is None
+            or compress is None
             or 0 in config
             or any(item != config for item in agreed)
         ):
             raise ValueError(
                 "Ranks must agree on AFD_DG_FFN_PROFILE (0/1/2), "
-                "AFD_DG_DISPATCH_DEDUP, AFD_DG_SEND_BUCKET and "
-                "AFD_DG_EARLY_REDUCE (0/1), "
+                "AFD_DG_DISPATCH_DEDUP, AFD_DG_SEND_BUCKET, "
+                "AFD_DG_EARLY_REDUCE and AFD_DG_COMBINE_COMPRESS (0/1), "
                 "attn_ranks_per_dp (1/2/4), "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
                 "AFD_DG_DISPATCH_MESH_AIVS, AFD_DG_DISPATCH_P1_AIVS, "
@@ -424,6 +434,7 @@ class AsyncMegaBuffer:
         self.dispatch_dedup = dedup
         self.send_bucket = bucket
         self.early_reduce = early
+        self.combine_compress = compress
         self.combine_transport = transport
         self.attn_ranks_per_dp = width
         self.dp_size = ATTENTION // width
@@ -435,6 +446,7 @@ class AsyncMegaBuffer:
         self.endpoint.set_dispatch_dedup(dedup)
         self.endpoint.set_send_bucket(bucket)
         self.endpoint.set_early_reduce(early)
+        self.endpoint.set_combine_compress(compress)
         self.endpoint.set_comm_rows(
             self.dispatch_rows_per_step, self.combine_rows_per_step
         )

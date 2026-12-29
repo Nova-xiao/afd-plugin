@@ -8,6 +8,9 @@
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/scheduler/mega_moe.hpp>
 #include <deep_gemm/simd/mega_moe.hpp>
+#if AFD_DG_COMBINE_COMPRESS
+#include <deep_gemm/simd/async_combine_codec.hpp>
+#endif
 
 #include <c_api/asc_simd.h>
 #include <c_api/cache_ctrl/cache_ctrl.h>
@@ -766,8 +769,31 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     constexpr auto state_addr = aligned(ub_progress_delta.offset(1), urma::kNumWQEBBBytes);
     static_assert(state_addr + Writer::kBytes <= UBSizeBytes);
     Writer writer(reinterpret_cast<__ubuf__ uint8_t*>(state_addr), writes, rank_idx, core_idx, attention_mask);
+#endif
+#if AFD_DG_COMBINE_COMPRESS
+    static_assert(kConfig.hidden == combine_codec::kRowWords);
+    // Only a slot's own row count is shared with its Recv. A merged claim can
+    // contain both ordinary BF16 slots and compressed slots.
+    uint32_t pack_members = 0;
+    const auto slot_control = control(local_base(sym));
+    for (uint32_t m = 0; m < member_count<Group>(selection); ++m) {
+        const auto lane = member_lane<Group>(selection, m);
+        if (rows(asc_load_dev(&slot_control->consumed[lane].value)) >= kCombineCompressMinTokens)
+            pack_members |= 1u << m;
+    }
+#if AFD_DG_URMA_COMBINE
+    constexpr auto pack_start = aligned(state_addr + Writer::kBytes, 128u);
 #else
+    constexpr auto pack_start = aligned(ub_progress_delta.offset(1), 128u);
+#endif
+    constexpr ub_ptr<bfloat16_t> ub_push_token(
+        1, kHidden + combine_codec::kStatusWords + combine_codec::kPackedWords, pack_start);
+    constexpr PipeEvent<PIPE_MTE2, PIPE_V> pack_input{4};
+    constexpr PipeEvent<PIPE_V, PIPE_S> pack_done{4};
+#elif !AFD_DG_URMA_COMBINE
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+#endif
+#if AFD_DG_COMBINE_COMPRESS || !AFD_DG_URMA_COMBINE
     constexpr uint32_t num_push_stages = (UBSizeBytes - ub_push_token.addr) / ub_push_token.size_per_stage();
     static_assert(num_push_stages >= 3 && num_push_stages <= kNumPushStages);
 #endif
@@ -1368,39 +1394,85 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             detail.lap(push_mark, FfnDetail::PushRoute);
 
-#if AFD_DG_URMA_COMBINE
-            // URMA needs a registered peer-relative offset, not a UBMEM VA.
-            const uint32_t lane = member_lane<Group>(selection, combine_metadata >> 24);
-            constexpr uint32_t row_bytes = kHidden * sizeof(bfloat16_t);
-            const uint64_t dst_offset = slot_offset(lane % kSlots) + kA.combine_input.offset +
-                                        static_cast<uint64_t>(combine_m_idx) * row_bytes;
-            writer.write(lane / kSlots, dst_offset, src, row_bytes);
-            detail.lap(push_mark, FfnDetail::PushWrite);
-#else
-            const uint32_t stage_idx = push.stage_idx;
-            if (++ push.stage_idx == num_push_stages)
-                push.stage_idx = 0;
-            // Load a BF16 output row
-            asc_lock(PIPE_MTE2, stage_idx);
-            detail.lap(push_mark, FfnDetail::PushLoadLock);
-            copy_gm_to_ub(ub_push_token[stage_idx], src,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-            asc_unlock(PIPE_MTE2, stage_idx);
-            detail.lap(push_mark, FfnDetail::PushLoad);
-
-            // MTE writes follow the same per-domain alias as MTE reads.
-            // URMA reads keep sources on the primary UB_MEM mapping.
             const uint32_t member = width == 1 ? 0 : combine_metadata >> 24;
-            const auto dst_base = sources[member];
-            const auto dst = kA.combine_input.get_ptr(dst_base, static_cast<uint64_t>(combine_m_idx) * kHidden);
-
-            // Push the BF16 row to its source rank through the mapped UBMEM address
-            asc_lock(PIPE_MTE3, stage_idx);
-            detail.lap(push_mark, FfnDetail::PushStoreLock);
-            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-            asc_unlock(PIPE_MTE3, stage_idx);
-            detail.lap(push_mark, FfnDetail::PushStore);
+#if AFD_DG_COMBINE_COMPRESS || AFD_DG_URMA_COMBINE
+            const uint32_t lane = member_lane<Group>(selection, member);
+#endif
+#if AFD_DG_COMBINE_COMPRESS
+            const bool pack = (pack_members & (1u << member)) != 0;
+#else
+            constexpr bool pack = false;
+#endif
+            uint32_t words = kHidden;
+#if AFD_DG_COMBINE_COMPRESS || !AFD_DG_URMA_COMBINE
+            if (!AFD_DG_URMA_COMBINE || pack) {
+                const uint32_t stage_idx = push.stage_idx;
+                if (++push.stage_idx == num_push_stages)
+                    push.stage_idx = 0;
+                auto payload = ub_push_token[stage_idx].ptr();
+                asc_lock(PIPE_MTE2, stage_idx);
+                detail.lap(push_mark, FfnDetail::PushLoadLock);
+                copy_gm_to_ub(payload, src, 1, kHidden, kHidden * sizeof(bfloat16_t),
+                              asc_load_l2_cache_mode::NOTALLOC_DROP);
+                asc_unlock(PIPE_MTE2, stage_idx);
+#if AFD_DG_COMBINE_COMPRESS
+                if (pack) {
+                    auto status = reinterpret_cast<__ubuf__ uint16_t*>(payload + kHidden);
+                    auto packed = status + combine_codec::kStatusWords;
+                    notify<PIPE_MTE2, PIPE_V>(pack_input);
+                    wait<PIPE_MTE2, PIPE_V>(pack_input);
+                    combine_codec::encode(reinterpret_cast<__ubuf__ uint16_t*>(payload), packed, status);
+                    notify<PIPE_V, PIPE_S>(pack_done);
+                    wait<PIPE_V, PIPE_S>(pack_done);
+                    asc_sync_data_barrier(DSB_UB);
+                    if (*reinterpret_cast<__ubuf__ volatile uint16_t*>(status) == 0) {
+                        payload = reinterpret_cast<__ubuf__ bfloat16_t*>(packed);
+                        words = combine_codec::kPackedWords;
+                    } else {
+                        // Send clears valid positions. Only this owner can set its
+                        // flag. kCombineSent orders that store before prefix/done.
+                        const auto flags = peer(sym, lane / kSlots) + slot_offset(lane % kSlots);
+                        const uint32_t pos = (combine_m_idx % kCapacity) * kTopK + combine_m_idx / kCapacity;
+                        asc_store_dev(kA.token_dst_metadata.get_ptr(flags, pos), combine_codec::kRaw);
+                    }
+                }
+#endif
+                // Charge row preparation (including optional encoding) to the
+                // load phase. Keep the subsequent MTE3 lock interval separate.
+                detail.lap(push_mark, FfnDetail::PushLoad);
+                asc_lock(PIPE_MTE3, stage_idx);
+                detail.lap(push_mark, FfnDetail::PushStoreLock);
+#if AFD_DG_URMA_COMBINE
+                // The registered ring row is exclusively ours until CQ retirement.
+                // writer.acquire() fences this local store and the WQEs before the
+                // doorbell. A raw fallback leaves the GM source untouched.
+                if (words != kHidden)
+                    copy_ub_to_gm(src, payload, 1, words, words * sizeof(bfloat16_t), kWriteThroughShare);
+#else
+                const auto dst = kA.combine_input.get_ptr(sources[member]);
+#if AFD_DG_COMBINE_COMPRESS
+                // Compact fronts for MTE. Keep both pieces of a fallback
+                // under one stage credit, on the same per-core mapping.
+                if (pack && words == kHidden) {
+                    const auto tail = dst + combine_codec::tail_offset(combine_m_idx);
+                    words = combine_codec::kPackedWords;
+                    copy_ub_to_gm(tail, payload + words, 1, combine_codec::kTailWords,
+                                  combine_codec::kTailWords * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                }
+#endif
+                copy_ub_to_gm(dst + static_cast<uint64_t>(combine_m_idx) * words, payload, 1, words,
+                              words * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+#endif
+                asc_unlock(PIPE_MTE3, stage_idx);
+                detail.lap(push_mark, FfnDetail::PushStore);
+            }
+#endif
+#if AFD_DG_URMA_COMBINE
+            // Preserve one WQE per row, including fallback and small slots.
+            const uint64_t dst_offset = slot_offset(lane % kSlots) + kA.combine_input.offset +
+                                        static_cast<uint64_t>(combine_m_idx) * kHidden * sizeof(bfloat16_t);
+            writer.write(lane / kSlots, dst_offset, src, words * sizeof(bfloat16_t));
+            detail.lap(push_mark, FfnDetail::PushWrite);
 #endif
         }
 

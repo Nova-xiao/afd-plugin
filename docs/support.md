@@ -44,6 +44,10 @@ excluded. DSpark supports eager or native decode graphs on Attention and
 layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
+[Lossless Combine compression](../csrc/npu/deep_gemm/ASYNC.md#combine-无损压缩)
+is an opt-in experiment in the separate VA035 split DG recipe. A5 device
+qualification is pending.
+
 Current `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):
 

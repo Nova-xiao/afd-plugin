@@ -128,6 +128,7 @@ class Case:
             self.record["dispatch_dedup"] = self.buf.dispatch_dedup
             self.record["send_bucket"] = self.buf.send_bucket
             self.record["early_reduce"] = self.buf.early_reduce
+            self.record["combine_compress"] = self.buf.combine_compress
             self.record["dispatch_transport"] = self.buf.dispatch_transport
             self.record["combine_transport"] = self.buf.combine_transport
             check(self.buf.dp_size == self.groups, "wrong logical DP count")
@@ -510,6 +511,7 @@ def summary(args: argparse.Namespace) -> None:
         "dispatch_dedup": reports["split"][0].get("dispatch_dedup", False),
         "send_bucket": reports["split"][0].get("send_bucket", False),
         "early_reduce": reports["split"][0].get("early_reduce", False),
+        "combine_compress": reports["split"][0].get("combine_compress", False),
         "dispatch_transport": reports["split"][0].get("dispatch_transport", "mte"),
         "combine_transport": reports["split"][0].get("combine_transport", "mte"),
         "cp": args.cp,

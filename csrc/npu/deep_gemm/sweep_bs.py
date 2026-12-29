@@ -108,6 +108,17 @@ class SplitSweep(Ready):
         check(actual == expected, f"claim mismatch {actual} {expected}")
         return actual
 
+    def compressed_rows(self, slots):
+        # Read back the last validation pass only, outside all timed pairs.
+        if self.rows < self.case.dg._C._async_combine_compress_min_tokens:
+            return 0
+        packed = 0
+        for slot in range(slots):
+            flags = self.ep.combine_flags(slot, self.rows).cpu()
+            check(bool(((flags == 0) | (flags == 1)).all()), "invalid Combine flags")
+            packed += int((flags == 0).sum())
+        return packed
+
     def check_concurrent_recv(self):
         """Reverse both inputs so stale rows cannot match the preceding generation."""
         if self.a:
@@ -145,8 +156,9 @@ class SplitSweep(Ready):
         per_pair = SLOTS * self.groups
         warm = (1 + args.warmup) * per_pair
         timed = args.rounds * repeats(args, n) * per_pair
-        early = getattr(self.case.buf, "early_reduce", False)
-        self.reserve_pipeline(warm + timed + per_pair * (2 if early else 1))
+        compress = getattr(self.case.buf, "combine_compress", False)
+        concurrent = getattr(self.case.buf, "early_reduce", False) or compress
+        self.reserve_pipeline(warm + timed + per_pair * (2 if concurrent else 1))
         sync()
         self.staged(SLOTS, TICKS[0], True)
         initial = self.validate_group()
@@ -169,7 +181,10 @@ class SplitSweep(Ready):
         if self.a:
             check(initial == final, "outputs changed")
         result = dict(inputs=inputs, initial=initial, final=final, rounds=rounds)
-        if early:
+        if compress and self.a:
+            result["packed_rows"] = self.compressed_rows(SLOTS)
+            result["full_outputs"] = [digest((y,)) for y in self.outputs]
+        if concurrent:
             self.check_concurrent_recv()
             result["concurrent_recv_checked"] = True
         if self.pipeline is not None:
@@ -268,6 +283,8 @@ class FanoutSweep(SplitSweep):
             records = self.read_pipeline()[args.warmup * len(widths) :]
             for sample, record in zip(samples, records, strict=True):
                 sample["profile"] = record
+        if self.rank == 0 and getattr(self.case.buf, "combine_compress", False):
+            result["packed_rows"] = self.compressed_rows(1)
         result["samples"] = samples
         return result
 
@@ -342,6 +359,7 @@ class ImageSweep:
     def run_shape(self, args, n):
         inputs = {}
         outputs = {}
+        full_outputs = {}
         counters = {}
         self.y = torch.empty((n, HIDDEN), dtype=torch.bfloat16, device="npu")
         views = tuple(
@@ -361,6 +379,8 @@ class ImageSweep:
             sync()
             self.issue(stats)
             outputs[i] = snapshot(self.y)
+            if self.world == DP and os.environ.get("AFD_DG_COMBINE_COMPRESS") == "1":
+                full_outputs[i] = digest((self.y,))
             counters[i] = stats.cpu().tolist()
             check(
                 all(c == n * self.world * TOPK // EXPERTS for c in counters[i]),
@@ -390,6 +410,7 @@ class ImageSweep:
         return dict(
             inputs=inputs,
             outputs=outputs,
+            full_outputs=full_outputs,
             counters=counters,
             rounds=rounds,
             control=control,
@@ -440,6 +461,9 @@ def run(args):
             bench = SplitSweep(dg, rank, int(args.mode[2:]))
         send_bucket = not native and getattr(bench.case.buf, "send_bucket", False)
         early_reduce = not native and getattr(bench.case.buf, "early_reduce", False)
+        combine_compress = not native and getattr(
+            bench.case.buf, "combine_compress", False
+        )
         report = dict(
             mode=args.mode,
             ffn_profile=not native and bench.case.buf.ffn_profile,
@@ -460,6 +484,7 @@ def run(args):
             dispatch_dedup=False if native else bench.case.buf.dispatch_dedup,
             send_bucket=send_bucket,
             early_reduce=early_reduce,
+            combine_compress=combine_compress,
             send_bucket_min_tokens=dg._C._async_send_bucket_min_tokens
             if send_bucket
             else None,

@@ -26,6 +26,20 @@ def check(cond, msg):
         raise ValueError(msg)
 
 
+def compression_stats(packed, routes):
+    # Untimed slot snapshots. Count routed BF16 payload only, excluding metadata.
+    packed_bytes = 7808
+    raw_bytes = 10240
+    check(0 <= packed <= routes and routes > 0, "invalid Combine row counts")
+    fallback = routes - packed
+    return dict(
+        combine_packed_rows=packed,
+        combine_raw_rows=fallback,
+        combine_fallback_pct=100 * fallback / routes,
+        combine_bytes_per_route=(packed * packed_bytes + fallback * raw_bytes) / routes,
+    )
+
+
 def load(path):
     runs = {}
     with zipfile.ZipFile(path) as z:
@@ -57,7 +71,7 @@ def verify(data, mode, rows, base):
     refs = [base[i]["series"][str(rows)] for i in range(ATTN)]
     for rank, (r, d) in enumerate(zip(data, group, strict=True)):
         where = f"{mode} {rows} rank{rank}"
-        if r.get("early_reduce", False):
+        if r.get("early_reduce", False) or r.get("combine_compress", False):
             check(
                 d.get("concurrent_recv_checked"),
                 where + " missing concurrent Recv check",
@@ -84,6 +98,19 @@ def verify(data, mode, rows, base):
                 )
         elif rank < ATTN:
             check(r["weights"] == w["shared"], where + " shared")
+            if r.get("combine_compress", False):
+                check(
+                    len(d.get("full_outputs", [])) == SLOTS
+                    and all(
+                        v == ref.get("full_outputs", {}).get(str(i))
+                        for i, v in enumerate(d["full_outputs"])
+                    ),
+                    where + " full Combine outputs differ or missing EP4 hashes",
+                )
+                check(
+                    0 <= d.get("packed_rows", -1) <= rows * TOPK * SLOTS,
+                    where + " invalid packed row count",
+                )
             for i in range(SLOTS):
                 check(d["inputs"][i] == ref["inputs"][str(i)], where + " input")
                 check(
@@ -276,6 +303,7 @@ def report(paths, out):
             rank.get("dispatch_dedup", False),
             rank.get("send_bucket", False),
             rank.get("early_reduce", False),
+            rank.get("combine_compress", False),
             rank.get("send_bucket_min_tokens"),
         )
         for src in sources
@@ -285,7 +313,7 @@ def report(paths, out):
     }
     check(
         len(variants) <= 1,
-        "mixed DG scheduling, transport, dedup, bucket or early reduction settings",
+        "mixed DG kernel or transport settings",
     )
     (
         order,
@@ -302,6 +330,7 @@ def report(paths, out):
         dedup,
         bucket,
         early_reduce,
+        combine_compress,
         bucket_min,
     ) = next(
         iter(variants),
@@ -317,6 +346,7 @@ def report(paths, out):
             0,
             0,
             0,
+            False,
             False,
             False,
             False,
@@ -350,6 +380,8 @@ def report(paths, out):
         bucket,
         "Early reduction",
         early_reduce,
+        "Combine compression",
+        combine_compress,
         "Dispatch transport",
         dispatch,
         "Combine transport",
@@ -408,10 +440,18 @@ def report(paths, out):
                                     dispatch_dedup=dedup,
                                     send_bucket=bucket,
                                     early_reduce=early_reduce,
+                                    combine_compress=combine_compress,
                                     dispatch_transport=dispatch,
                                     combine_transport=transport,
                                 )
                 item, _ = aggregate(group, mode, n, local)
+                if combine_compress and mode.startswith("cp"):
+                    item.update(
+                        compression_stats(
+                            sum(part["packed_rows"] for part in group[:ATTN]),
+                            ATTN * n * SLOTS * TOPK,
+                        )
+                    )
                 records.append(item)
                 separate.append(dict(run=run, **item))
                 for point in local:
@@ -424,6 +464,13 @@ def report(paths, out):
                 for a, b in zip(combined, group, strict=True):
                     a["control"].extend(b.get("control", []))
             val, r = aggregate(combined, mode, n, frames)
+            if combine_compress and mode.startswith("cp"):
+                val.update(
+                    compression_stats(
+                        sum(item["combine_packed_rows"] for item in records),
+                        len(records) * ATTN * n * SLOTS * TOPK,
+                    )
+                )
             val["run_count"] = len(records)
             val["between_runs_pct"] = spread([v["card_ns_route"] for v in records])
             val["last_run_stable"] = records[-1]["stable"]
@@ -444,6 +491,7 @@ def report(paths, out):
             record["dispatch_dedup"] = dedup if split else False
             record["send_bucket"] = bucket if split else False
             record["early_reduce"] = early_reduce if split else False
+            record["combine_compress"] = combine_compress if split else False
             record["send_bucket_active"] = (
                 split and bucket and record["rows"] >= bucket_min
             )
@@ -484,6 +532,7 @@ def report(paths, out):
                         dispatch_dedup=dedup,
                         send_bucket=bucket,
                         early_reduce=early_reduce,
+                        combine_compress=combine_compress,
                         dispatch_transport=dispatch,
                         combine_transport=transport,
                         rows=n,
@@ -523,6 +572,7 @@ def report(paths, out):
                     dispatch_dedup=dedup,
                     send_bucket=bucket,
                     early_reduce=early_reduce,
+                    combine_compress=combine_compress,
                     dispatch_transport=dispatch,
                     combine_transport=transport,
                     input_rows_per_claim=cp * rec["rows"],

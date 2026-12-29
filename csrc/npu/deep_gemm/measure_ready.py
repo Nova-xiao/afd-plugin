@@ -315,6 +315,7 @@ def worker(args: argparse.Namespace) -> None:
             dispatch_dedup=case.buf.dispatch_dedup,
             send_bucket=case.buf.send_bucket,
             early_reduce=case.buf.early_reduce,
+            combine_compress=case.buf.combine_compress,
             dispatch_transport=case.buf.dispatch_transport,
             combine_transport=case.buf.combine_transport,
             extension=dg._C.__file__,
@@ -357,6 +358,7 @@ def summary(args: argparse.Namespace) -> None:
         "dispatch_dedup": reports[0].get("dispatch_dedup", False),
         "send_bucket": reports[0].get("send_bucket", False),
         "early_reduce": reports[0].get("early_reduce", False),
+        "combine_compress": reports[0].get("combine_compress", False),
         "dispatch_transport": reports[0].get("dispatch_transport", "mte"),
         "combine_transport": reports[0].get("combine_transport", "mte"),
         "cases": {},
@@ -421,6 +423,7 @@ def summary(args: argparse.Namespace) -> None:
                                     dispatch_dedup=result["dispatch_dedup"],
                                     send_bucket=result["send_bucket"],
                                     early_reduce=result["early_reduce"],
+                                    combine_compress=result["combine_compress"],
                                     dispatch_transport=result["dispatch_transport"],
                                     combine_inflight_groups=result[
                                         "combine_inflight_groups"

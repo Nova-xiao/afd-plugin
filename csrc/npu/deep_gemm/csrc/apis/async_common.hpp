@@ -21,6 +21,7 @@ struct Endpoint {
     bool dispatch_dedup = false;
     bool send_bucket = false;
     bool early_reduce = false;
+    bool combine_compress = false;
     void* channels = nullptr;
     void* p1_channels = nullptr;
     uint32_t mesh_aivs = 0, p1_aivs = 0;
@@ -66,6 +67,11 @@ struct Endpoint {
     void set_early_reduce(bool enabled) {
         DJ_HOST_ASSERT(layers.empty());
         early_reduce = enabled;
+    }
+
+    void set_combine_compress(bool enabled) {
+        DJ_HOST_ASSERT(layers.empty());
+        combine_compress = enabled;
     }
 
     void set_send_bucket(bool enabled) {
@@ -145,6 +151,13 @@ struct Endpoint {
         if (rank >= kAttention)
             pointers = torch::tensor(addresses, torch::TensorOptions().dtype(torch::kInt64)).to(handle.buffer.device());
         layers = packed;
+    }
+
+    // Read the completed slot only in untimed standalone diagnostics.
+    auto combine_flags(uint32_t slot, uint32_t count) const {
+        DJ_HOST_ASSERT(combine_compress && rank < kAttention && slot < kSlots && count <= kCapacity);
+        return slice_buffer(handle.buffer, slot_offset(slot) + kA.token_dst_metadata.offset,
+                            {count, kTopK}, torch::kInt32);
     }
 
     auto inputs(uint32_t slot) const {

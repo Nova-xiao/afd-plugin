@@ -14,6 +14,7 @@ constexpr uint32_t kTopK = 6, kHidden = 5120, kIntermediate = 2304;
 constexpr uint32_t kRoutes = kCapacity * kTopK;
 // Use the handoff patch's 950DT threshold per A slot, before any F-side merge.
 constexpr uint32_t kSendBucketMinTokens = 5120;
+constexpr uint32_t kCombineCompressMinTokens = 4096;
 constexpr uint32_t kTicketWords = 5;
 constexpr uint32_t kProfileWords = 32;  // Separate int64 record, never part of the peer window.
 constexpr uint32_t kDetailHeader = 72, kGroupWords = 32;

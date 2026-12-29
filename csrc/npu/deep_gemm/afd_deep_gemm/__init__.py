@@ -27,6 +27,7 @@ from .mega.async_mega import (
     comm_rows_per_step,
     profile_enabled,
     profile_level,
+    selected_combine_compress,
     selected_combine_groups,
     selected_dedup,
     selected_dispatch,
@@ -106,6 +107,7 @@ def precompile_async(
     dispatch_dedup: bool | None = None,
     send_bucket: bool | None = None,
     early_reduce: bool | None = None,
+    combine_compress: bool | None = None,
     combine_transport: str | None = None,
     dispatch_rows_per_step: int | None = None,
     combine_rows_per_step: int | None = None,
@@ -152,5 +154,6 @@ def precompile_async(
             selected_send_bucket(send_bucket),
             bool(routes.combine_mesh),
             selected_early_reduce(early_reduce),
+            selected_combine_compress(combine_compress),
         ).items()
     }

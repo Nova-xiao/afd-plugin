@@ -4,6 +4,12 @@
 
 异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
+## Combine 无损压缩
+
+`AFD_DG_COMBINE_COMPRESS=1` 让 MegaFFN 对每槽至少 4,096 个 token 的路由结果逐行尝试无损编码。压缩成功时每行从 10,240 B 降为 7,808 B，其余行按 BF16 原样发送。A.Recv 解码后再规约。默认关闭，可与提前规约、分桶及 MTE 或 URMA 回写组合使用。更新后重建扩展，所有 rank 统一设置开关，或向 `precompile_async` 和 `AsyncMegaBuffer` 传入 `combine_compress=True`。
+
+详见[回写协议与额外访存](ASYNC.md#combine-无损压缩)、[单算子对照](SWEEP.md#combine-无损压缩)和[端到端对照](../../../recipe/npu/va035/README.md#combine-无损压缩)。
+
 ## A 侧提前规约
 
 `AFD_DG_EARLY_REDUCE=1` 让 A.Recv 在共享专家计算期间先规约已到齐的 token。AIC 继续做共享专家矩阵乘，AIV1 负责激活、量化和确认输出写完，AIV0 同时规约较早完成的行。共享专家算完后，两个 AIV 分担余下的行。此优化减少末尾集中规约的工作量。F 依然逐条回传路由结果，BF16 回传字节数不变。

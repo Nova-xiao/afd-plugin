@@ -203,6 +203,11 @@ def preflight(native):
             "Missing early reduction. Rerun bash afd_va035_offline.sh build",
         )
         early_reduce = spec.selected_early_reduce()
+        check(
+            hasattr(dg._C._AsyncEndpoint, "set_combine_compress"),
+            "Missing Combine compression. Rerun bash afd_va035_offline.sh build",
+        )
+        combine_compress = spec.selected_combine_compress()
         bucket = spec.selected_send_bucket()
         dedup = spec.selected_dedup()
         dispatch_rows, combine_rows = spec.comm_rows_per_step()
@@ -272,6 +277,8 @@ def preflight(native):
             bucket,
             "early_reduce",
             early_reduce,
+            "combine_compress",
+            combine_compress,
             "dispatch_transport",
             dispatch,
             "combine_transport",
@@ -379,6 +386,7 @@ def preflight(native):
             dispatch_dedup=dedup,
             send_bucket=bucket,
             early_reduce=early_reduce,
+            combine_compress=combine_compress,
             send_bucket_min_tokens=dg._C._async_send_bucket_min_tokens,
             dispatch_transport=dispatch,
             combine_transport=transport,
@@ -620,6 +628,7 @@ def record_benchmark(results, native, reports):
                     dispatch_dedup=data.get("dispatch_dedup", False),
                     send_bucket=data.get("send_bucket", False),
                     early_reduce=data.get("early_reduce", False),
+                    combine_compress=data.get("combine_compress", False),
                     dispatch_transport=data.get("dispatch_transport", "mte"),
                     transport=data["combine_transport"],
                     segment=segment,
@@ -687,6 +696,7 @@ def summary(mode, native, signature):
             "dispatch_dedup",
             "send_bucket",
             "early_reduce",
+            "combine_compress",
         ):
             results[key] = results["dg_build"][key]
             check(all(f[key] == results[key] for f in ffn), f"FFN {key} mismatch")
@@ -770,6 +780,7 @@ def summary(mode, native, signature):
                     dispatch_dedup=results["dispatch_dedup"],
                     send_bucket=results["send_bucket"],
                     early_reduce=results["early_reduce"],
+                    combine_compress=results["combine_compress"],
                     dispatch_transport=results["dispatch_transport"],
                     combine_transport=results["combine_transport"],
                 )
