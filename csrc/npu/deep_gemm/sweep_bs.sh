@@ -10,6 +10,11 @@ if [[ ! $AFD_DG_PORT_CHECK =~ ^[01]$ ]]; then
     echo 'AFD_DG_PORT_CHECK must be 0 or 1' >&2
     exit 2
 fi
+export AFD_DG_IPC_TRACE="${AFD_DG_IPC_TRACE-0}"
+if [[ ! $AFD_DG_IPC_TRACE =~ ^[01]$ ]]; then
+    echo 'AFD_DG_IPC_TRACE must be 0 or 1' >&2
+    exit 2
+fi
 unset HCCL_OP_EXPANSION_MODE ASCEND_LAUNCH_BLOCKING
 test -n "${BS_BUILD:-}" || { echo 'Set BS_BUILD from build_sweep.sh'; exit 1; }
 test -d "$BS_BUILD"
@@ -108,7 +113,15 @@ grep -q '^FFN_DISPATCH_DEDUP_OK' "$root/offline.log" || {
     echo 'Rebuild BS_BUILD with build_sweep.sh for Dispatch dedup support' >&2
     exit 1
 }
-for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
+modes="${BS_MODES:-ep4 ep8 cp4 cp2 cp1}"
+if [[ $AFD_DG_IPC_TRACE == 1 ]]; then
+    if [[ $AFD_DG_DISPATCH_TRANSPORT != mte || ! " $modes " =~ [[:space:]](cp[124]|fanout)[[:space:]] ]]; then
+        echo 'AFD_DG_IPC_TRACE requires MTE Dispatch and a split mode' >&2
+        exit 2
+    fi
+    python3 ipc_trace.py build "$run"
+fi
+for mode in $modes; do
     export HCCL_NPU_SOCKET_PORT_RANGE=auto
     unset HCCL_OP_EXPANSION_MODE
     if [[ $mode != ep* && $AFD_DG_DISPATCH_TRANSPORT == mte && $AFD_DG_DISPATCH_MESH_AIVS != auto ]]; then
@@ -134,7 +147,18 @@ for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
         (cd "$root" && python3 -c 'import sys, afd_deep_gemm as dg; print("JIT", dg.precompile_async(arch=3510, attn_ranks_per_dp=int(sys.argv[1])))' "$cp_width")
     fi
     echo "START $mode"
-    python3 -m torch.distributed.run --standalone --nproc-per-node="$procs" sweep_bs.py "$mode" "$run" "$root" "$@" 2>&1 | tee "$run/$mode.log"
+    worker=(sweep_bs.py)
+    if [[ $AFD_DG_IPC_TRACE == 1 && $mode != ep* ]]; then
+        python3 ipc_trace.py prepare "$run/$mode"
+        worker=(ipc_trace.py worker "$run" "$mode" sweep_bs.py)
+    fi
+    python3 -m torch.distributed.run --standalone --nproc-per-node="$procs" "${worker[@]}" "$mode" "$run" "$root" "$@" 2>&1 | tee "$run/$mode.log" || {
+        status=$?
+        if [[ $AFD_DG_IPC_TRACE == 1 ]]; then
+            python3 ipc_trace.py finish "$run" || true
+        fi
+        exit "$status"
+    }
     if [[ "$mode" == fanout ]]; then
         python3 -m zipfile -c "$run/fanout.zip" "$run"/fanout-*.json
         python3 fanout_report.py "$run/fanout.zip" --out "$run/stats" | tee "$run/report.log"
@@ -146,7 +170,12 @@ done
 if [[ -f "$run/ep4-0.json" ]] && compgen -G "$run/cp[124]-0.json" >/dev/null; then
     python3 sweep_report.py "$run/raw.zip" --out "$run/stats" | tee "$run/report.log"
 fi
-if [[ $AFD_DG_PORT_CHECK == 1 ]]; then
-    python3 port_flits.py "$run"
+status=0
+if [[ $AFD_DG_IPC_TRACE == 1 ]]; then
+    python3 ipc_trace.py finish "$run" || status=1
 fi
+if [[ $AFD_DG_PORT_CHECK == 1 ]]; then
+    python3 port_flits.py "$run" || status=1
+fi
+if [[ $status != 0 ]]; then exit "$status"; fi
 echo "SWEEP_DONE $run"

@@ -78,6 +78,12 @@ unavailable counters. Duplex shares are observational. See the
 for device mapping and permissions. Use `--profile only` in a separate
 run for msprof time series in `ports.csv`.
 
+Add `--trace-ipc` to the MTE example above to capture the loaded libraries,
+driver version, HCCL channel modes and Runtime IPC calls during window
+registration. Compare `*/ipc/mappings.csv` in `report.zip` with the per-F
+port counters. See [IPC diagnostics](../../csrc/npu/deep_gemm/SWEEP.md#ipc-映射诊断)
+for the equivalent split-operator run and status definitions.
+
 ### URMA Combine across### URMA Combine across two switch planes
 
 Use the same guard. This sweep compares the six-port P2 control with

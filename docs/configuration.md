@@ -175,6 +175,7 @@ tokens for this mode. Run `benchmark` separately with the same settings.
 | `AFD_DG_COMBINE_P1_AIVS` | 0 | Split DG only. Use 0–32 P1 writers per F, with the remaining writers on P2. Positive values require URMA Combine. See the [A5 experiment](../recipe/npu/va035/README.md#混合-dispatch-与双平面-combine). |
 | `AFD_DG_ROOTINFO` | /etc/hccl_rootinfo.json | Device inventory for explicit URMA switch planes and physical port checks. Paired MTE uses the layer-1 UB_MEM endpoints directly. |
 | `AFD_DG_PORT_CHECK` | 0 | Set to 1 for per-F UB business FLIT snapshots in the split DG sweep or VA035 recipe. See [port checks](../csrc/npu/deep_gemm/SWEEP.md#物理端口验证). |
+| `AFD_DG_IPC_TRACE` | 0 | Set to 1 in `sweep_bs.sh` for split MTE [IPC diagnostics](../csrc/npu/deep_gemm/SWEEP.md#ipc-映射诊断). The communication benchmark uses `--trace-ipc`. |
 | `AFD_DG_PORT_DEVICES` | unset | Optional eight comma-separated physical IDs in union rank order to override ACL device resolution for counter collection. |
 | `AFD_DG_HCCN_TOOL` | hccn_tool | Counter reader executable available inside the test environment. |
 | `AFD_DG_COMBINE_TRANSPORT` | mte | DG FFN return path. `mte` uses mapped UBMEM stores. `urma` requires UBC_CTP links and uses HCOMM queues. Set the same value on all ranks. Recalibrate after switching. |

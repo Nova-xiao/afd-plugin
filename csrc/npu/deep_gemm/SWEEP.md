@@ -299,6 +299,39 @@ done
 
 正式吞吐测量关闭端口采集。端到端用法见 [VA035](../../../recipe/npu/va035/README.md#混合-dispatch-与双平面-combine)。
 
+### IPC 映射诊断
+
+**先核对 F 侧申请的两条通道是否分别设置了单路径和多路径属性，再看业务 FLIT 实际走了哪些端口。** 通信单测用 `--trace-ipc`，单算子用 `AFD_DG_IPC_TRACE=1`，默认都关闭。使用上文的独占八卡环境，加载 CANN 开发环境，确保 Linux 容器允许 `LD_PRELOAD`。诊断库在运行目录单独编译，只加载到拆分 DG 的 MTE 测试进程，采集范围为 `AsyncMegaBuffer` 初始化。正式计时请关闭诊断。
+
+通信单测先对照全备用、各半、全主三档。三档共用同一次双路建联。选用 MTE 读写，便于和参考实验对照。
+
+```bash
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+  --dispatch-transport mte --combine-transport mte --mesh-aivs 0 16 32 \
+  --active-f 1 4 --trace-ipc --check-ports --profile off --output build/comm-ipc
+```
+
+单算子复用支持双路 MTE 的 `BS_BUILD`，用 CP1、32K、A0 发给四张 F。需要对照两条映射时分别改成 `0` 和 `32`，每次重启进程。
+
+```bash
+BS_MODES=fanout AFD_DG_IPC_TRACE=1 AFD_DG_PORT_CHECK=1 \
+  AFD_DG_DISPATCH_TRANSPORT=mte AFD_DG_DISPATCH_MESH_AIVS=16 \
+  AFD_DG_COMBINE_TRANSPORT=mte AFD_DG_COMBINE_P1_AIVS=0 \
+  bash csrc/npu/deep_gemm/sweep_bs.sh --rows 32768 --active-f 4
+```
+
+通信单测的 `report.zip` 包含 `*/ipc/` 和端口结果。单算子在 `RUN_DIR` 分别输出 `ipc.zip` 和 `flits.zip`。即使检查失败，也先看归档中的 `ipc/issues.txt`。文件包含本机路径和虚拟地址，请在受信环境内分享。
+
+| 文件 | 核对内容 |
+| --- | --- |
+| `libraries.csv`、`rankN.json`、`driver.json` | 从每个进程的 `/proc/self/maps` 取 HCCL、HComm、Runtime、ACL 和驱动用户态库的路径及 SHA-256。另列 `aclsysGetVersionNum` 的包版本和返回码、可读的 `version.info` 与 `npu-smi info` 版本行。空值表示未取得，跨机先比较实际加载文件的摘要。 |
+| `rankN.tsv` | 每次调用的起止时间、线程、调用库、实现库和返回码。IPC key 用进程内编号关联，原值不落盘。`SetAttr` 的 `type/arg` 为属性类型和值，`ImportByKey` 的 `arg/address` 为 flags 和返回地址。另记录通道、peer、pathMode 和 HCCL 返回的窗口地址。 |
+| `mappings.csv` | 看 rank 4–7 对 peer 0–3。双路时每对各有一行模式 1 和 2，地址应不同。A 侧的两个描述符都请求模式 1。 |
+
+按[公开 HComm 实现](https://github.com/hicann/hcomm/blob/a6ab61bb70e2fb9f59f74202899384b83f279411/src/legacy/ascend950/unified_platform/resource/buffer/remote_rma_buffer.cc#L82-L130)，F 的 `pathMode=1/2` 对应 `aclrtIpcMemSetAttr` 的访问属性值 2/3。若出现 `set_failed`，先查返回码。部分兼容分支会在属性设置失败后继续导入。若出现 `no_set_observed`，检查 Runtime 版本与符号拦截情况。没有抓到调用时保留原始记录，避免把采集缺失判成回退。
+
+只有同一进程的 key、顺序和地址都能对应时才关联。若 HCCL 地址包含额外偏移、地址重复或调用交叠，分别标为 `unmatched`、`ambiguous_va` 或 `overlap`。`set_and_import_ok` 表示属性和映射调用成功。物理分流以独立读写的 F RX、TX 端口增量为准。若双路与单独导入的行为不同，可给下文的 `--engines mte --paths p2` 加 `--trace-ipc`，分别在新进程中核对模式 0、1、2。
+
 ### URMA Combine 双平面回写
 
 在同一个 1A4F 任务中，单独测回写能看到两组端口合用的带宽收益，加入 Dispatch 后再看两项工作能否更早完成。1A1F 作对照。沿用上文八卡独占保护，将 `--` 后的部分替换为以下命令。

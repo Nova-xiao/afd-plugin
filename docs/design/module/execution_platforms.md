@@ -384,6 +384,11 @@ reader's mapping and control flags use the primary mapping. URMA writes
 select their plane independently. The communication benchmark, DG sweep
 and VA035 recipe share [physical port checks](../../../csrc/npu/deep_gemm/SWEEP.md#物理端口验证)
 to compare per-F business FLIT deltas with the requested split.
+The communication benchmark and split DG sweep can also trace
+[IPC mappings](../../../csrc/npu/deep_gemm/SWEEP.md#ipc-映射诊断) during buffer
+registration. The optional host library runs only in benchmark workers.
+It records HCCL channel modes and Runtime IPC calls alongside the loaded
+library identities. Physical routing is checked separately with FLIT counters.
 
 With optional A.Send bucketing, AIVs scan disjoint token ranges and use the
 acquired slot's return area for counts and offsets until publication.

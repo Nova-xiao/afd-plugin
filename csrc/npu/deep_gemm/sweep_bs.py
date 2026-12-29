@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import ipc_trace
 import torch
 import torch.distributed as dist
 from compare import check, digest
@@ -64,7 +65,16 @@ class SplitSweep(Ready):
         self.cp = cp
         self.groups = DP // cp
         self.rank = rank
-        buf = dg.AsyncMegaBuffer(dist.group.WORLD, attn_ranks_per_dp=cp, clamp=CLAMP)
+        mesh = os.getenv("AFD_DG_DISPATCH_MESH_AIVS", "auto")
+        with ipc_trace.window(
+            paired=mesh != "auto",
+            mesh_aivs=mesh,
+            combine=os.getenv("AFD_DG_COMBINE_TRANSPORT", "mte"),
+            cp=cp,
+        ):
+            buf = dg.AsyncMegaBuffer(
+                dist.group.WORLD, attn_ranks_per_dp=cp, clamp=CLAMP
+            )
         check(dg._C._async_dims[3] == CAP, "wrong test capacity")
         w = packed(dg, rank % DP, rank < DP)
         self.weights = fingerprint(w)

@@ -20,6 +20,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from csrc.npu.deep_gemm import ipc_trace
 from csrc.npu.deep_gemm.port_flits import summarize_flits
 from tests.npu import dg_comm
 from tests.npu.dg_comm import paths
@@ -160,11 +161,20 @@ def execute(binary: Path, folder: Path, mode: str, profile: bool) -> None:
             HCCL_NPU_SOCKET_PORT_RANGE="auto",
             AFD_DG_FFN_PROFILE="0",
         )
-        if mode == "HYBRID":
-            spec = json.loads((folder / "meta.json").read_text())
-            if spec.get("paired_mte"):
-                env["HCCL_OP_EXPANSION_MODE"] = "AIV"
-                env.pop("HCCL_NPU_SOCKET_PORT_RANGE")
+        spec = json.loads((folder / "meta.json").read_text())
+        if spec.get("paired_mte"):
+            env["HCCL_OP_EXPANSION_MODE"] = "AIV"
+            env.pop("HCCL_NPU_SOCKET_PORT_RANGE")
+        entry = ["--module"]
+        if spec.get("trace_ipc"):
+            ipc_trace.prepare(folder)
+            entry = [
+                str(ipc_trace.HERE),
+                "worker",
+                str(folder.parent),
+                folder.name,
+                "-m",
+            ]
         env.setdefault("OMP_NUM_THREADS", "1")
         cmd = [
             sys.executable,
@@ -172,7 +182,7 @@ def execute(binary: Path, folder: Path, mode: str, profile: bool) -> None:
             "torch.distributed.run",
             "--standalone",
             "--nproc-per-node=8",
-            "--module",
+            *entry,
             "tests.npu.dg_comm.worker",
             str(binary),
             str(folder),
@@ -460,6 +470,8 @@ def report(root: Path, peak: float) -> bool:
     for folder in sorted(root.glob("*/meta.json")):
         directory = folder.parent
         spec = json.loads(folder.read_text())
+        if spec.get("trace_ipc"):
+            issues.extend(ipc_trace.summarize(directory))
         if spec.get("check_ports"):
             audits.extend(
                 (directory, f"case-{i}", rank)
@@ -532,6 +544,7 @@ def report(root: Path, peak: float) -> bool:
             "*/meta.json",
             "*/complete",
             "*/flits/*.json",
+            "*/ipc/*",
             "*/plan.txt",
             "*/events.csv",
             "*/routes.csv",
@@ -585,6 +598,11 @@ def main() -> int:
         "--combine-transport",
         choices=("mte", "urma"),
         help="Hybrid Combine (default urma). MTE follows the paired MTE read mapping.",
+    )
+    parser.add_argument(
+        "--trace-ipc",
+        action="store_true",
+        help="Trace worker libraries, UB_MEM channels and IPC mappings for DG MTE.",
     )
     parser.add_argument(
         "--check-ports",
@@ -704,6 +722,18 @@ def main() -> int:
     if args.combine_p1_aivs:
         args.combine_p1_aivs = sorted(set(args.combine_p1_aivs) | {0})
     cases = plan(args)
+    if args.trace_ipc and not (
+        dg
+        and (
+            "mte" in args.engines
+            or (
+                hybrid
+                and args.dispatch_transport == "mte"
+                and any(c.mesh_aivs is not None for c in cases)
+            )
+        )
+    ):
+        parser.error("--trace-ipc requires DG MTE or a hybrid MTE split")
     matrix = paths.matrix(args.engines, args.paths)
     if args.plan_only:
         preview = dict(
@@ -711,6 +741,8 @@ def main() -> int:
             engines=args.engines,
             cases=[asdict(c) for c in cases],
         )
+        if args.trace_ipc:
+            preview["trace_ipc"] = True
         if hybrid:
             preview["dispatch_transport"] = args.dispatch_transport
             preview["combine_transport"] = args.combine_transport
@@ -732,6 +764,8 @@ def main() -> int:
         Path("build").mkdir(exist_ok=True)
         root = Path(tempfile.mkdtemp(prefix="comm.", dir="build")).resolve()
     print(f"RUN_DIR={root}", flush=True)
+    if args.trace_ipc:
+        ipc_trace.build(root)
     binary = (
         dg_comm.build(
             root,
@@ -783,6 +817,8 @@ def main() -> int:
                     check_ports=args.check_ports,
                     rootinfo=str(args.rootinfo.resolve()),
                 )
+            if args.trace_ipc and engine in ("mte", "hybrid"):
+                meta["trace_ipc"] = True
             if planes:
                 meta["combine_planes"] = planes
             if path:

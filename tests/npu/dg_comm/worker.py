@@ -17,6 +17,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from csrc.npu.deep_gemm import ipc_trace
 from csrc.npu.deep_gemm.port_flits import PortAudit
 from tests.npu.dg_comm import paths
 
@@ -236,20 +237,27 @@ def run(build: Path, folder: Path, rank: int) -> None:
         mesh_setup = max(
             splits, default=0 if spec["dispatch_transport"] == "urma" else None
         )
-    owner = dg.AsyncMegaBuffer(
-        dist.group.WORLD,
-        dispatch_transport=spec["dispatch_transport"] if hybrid else "mte",
-        dispatch_mesh_aivs=mesh_setup,
-        combine_p1_aivs=p1_setup,
-        dispatch_dedup=False,
-        combine_transport=spec["combine_transport"]
-        if hybrid
-        else ("urma" if mode == "URMA" and not matched else "mte"),
-        source_order="contiguous",
-        dispatch_rows_per_step=2,
-        combine_rows_per_step=2,
-        combine_inflight_groups=1,
-    )
+    with ipc_trace.window(
+        paired=spec.get("paired_mte", False),
+        path=spec.get("path"),
+        mode=spec.get("ipc_mode"),
+        mesh_aivs=mesh_setup,
+        combine=spec.get("combine_transport", "mte"),
+    ):
+        owner = dg.AsyncMegaBuffer(
+            dist.group.WORLD,
+            dispatch_transport=spec["dispatch_transport"] if hybrid else "mte",
+            dispatch_mesh_aivs=mesh_setup,
+            combine_p1_aivs=p1_setup,
+            dispatch_dedup=False,
+            combine_transport=spec["combine_transport"]
+            if hybrid
+            else ("urma" if mode == "URMA" and not matched else "mte"),
+            source_order="contiguous",
+            dispatch_rows_per_step=2,
+            combine_rows_per_step=2,
+            combine_inflight_groups=1,
+        )
     buf = dg._C._comm_buffer(owner.endpoint)
     space = Workspace(rank, buf, dg._C._comm_offsets())
     torch.npu.synchronize()
