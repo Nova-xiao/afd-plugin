@@ -33,6 +33,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     throughput,
 )
 from csrc.npu.deep_gemm.ffn_profile import PipelineReport, add_worker
+from csrc.npu.deep_gemm.port_flits import summarize_flits
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -216,7 +217,7 @@ def preflight(native):
             f"AFD_DG_COMBINE_TRANSPORT must be one of {spec.COMBINE_TRANSPORTS}",
         )
         check(
-            hasattr(dg._C._AsyncEndpoint, "init_mesh"),
+            getattr(dg._C, "_async_paired_mte", False),
             "Rebuild for AIV routing with bash afd_va035_offline.sh build",
         )
         routes = spec.aiv_routes(dispatch, transport)
@@ -357,6 +358,10 @@ def preflight(native):
             combine_rows_per_step=combine_rows,
             combine_inflight_groups=combine_groups,
             dispatch_mesh_aivs=routes.mesh,
+            paired_mte=routes.paired_mte,
+            mesh_aivs_per_domain=[(routes.mesh + 1) // 2, routes.mesh // 2]
+            if routes.paired_mte
+            else None,
             combine_p1_aivs=routes.p1,
             dispatch_dedup=dedup,
             send_bucket=bucket,
@@ -796,7 +801,16 @@ def summary(mode, native, signature):
                 (p.relative_to(RUN / "profile").parts[0], str(p)) for p in found
             )
         results["profile"] = "3 measured forwards, exclude startup/warmup and drain"
+    if not native and os.environ.get("AFD_DG_PORT_CHECK") == "1":
+        results["port_flits"] = "port_flits.csv"
+        results["port_flits_by_port"] = "port_flits_by_port.csv"
+        results["port_issues"] = summarize_flits(
+            RUN, [(RUN, "serve", rank) for rank in range(A_RANKS, TOTAL_CARDS)]
+        )
     save(RUN / "summary.json", results)
+    check(
+        not results.get("port_issues"), "Incomplete port validation. See port_flits.csv"
+    )
     print("PASS", json.dumps(results, ensure_ascii=False))
 
 

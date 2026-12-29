@@ -51,9 +51,9 @@ static std::shared_ptr<UrmaChannels> path_channels(
 }
 #endif
 
-static std::string source(const std::string& direction, bool urma, bool hybrid) {
+static std::string source(const std::string& direction, bool urma, bool hybrid, bool urma_combine) {
     const bool dispatch = direction != "combine";
-    const bool writes = direction != "dispatch" && (hybrid || urma);
+    const bool writes = direction != "dispatch" && urma_combine;
     DJ_HOST_ASSERT(direction == "combine" || direction == "dispatch" ||
                    (hybrid && direction == "duplex"));
     return fmt::format(R"(
@@ -83,7 +83,7 @@ __global__ __mix__(1, 2) void dg_comm_rows(layout::SymBuffer sym, __gm__ void* c
         const bool use_p1 = (core + 1) * p1_aivs / kNumAICores != core * p1_aivs / kNumAICores;
         auto writes = use_p1 ? plane1 : channels;
         run_aiv1<1, path>(base, kCapacity, sym, 0.0f, core, 0, 0, 0, channels, writes, nullptr,
-                          path == CommPath::CombineOnly ? nullptr : routes, mesh_aivs);
+                          path == CommPath::CombineOnly && AFD_DG_URMA_COMBINE ? nullptr : routes, mesh_aivs);
     }}
 }}
 static void __instantiate() {{
@@ -96,9 +96,8 @@ static void __instantiate() {{
 
 static pybind11::cpp_function prepare(Endpoint& ep, const std::string& direction, bool hybrid) {
     DJ_HOST_ASSERT(ep.rank >= kAttention && ep.width == 1);
-    DJ_HOST_ASSERT(!hybrid || ep.urma_combine);
     const bool urma = hybrid ? ep.urma_dispatch : ep.channels != nullptr;
-    const auto kernel = jit->compile("dg_comm_rows", source(direction, urma, hybrid));
+    const auto kernel = jit->compile("dg_comm_rows", source(direction, urma, hybrid, hybrid ? ep.urma_combine : urma));
     const auto stream = get_current_npu_stream();
     const auto sym = ep.address();
     // Resolve the JIT cache and stream before the timing events. Retain the
@@ -153,8 +152,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
     m.def("_comm_prepare", &prepare);
     m.def("_comm_compile", [](const std::string& version, const std::string& root,
-                              const std::string& direction, bool urma, bool hybrid) {
+                              const std::string& direction, bool urma, bool hybrid, bool urma_combine) {
         auto compiler = make_jit(version, root, 3510);
-        return compiler->compile_without_load("dg_comm_rows", source(direction, urma, hybrid)).string();
+        return compiler->compile_without_load("dg_comm_rows", source(direction, urma, hybrid, urma_combine)).string();
     });
 }

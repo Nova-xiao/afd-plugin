@@ -28,6 +28,7 @@ from compare_equal import (
     sync,
 )
 from measure_ready import HostFence, Ready, event
+from port_flits import PortAudit
 
 CAP = 65536
 SAMPLE_ROWS = 512
@@ -437,7 +438,26 @@ def run(args):
         for n in args.rows:
             if rank == 0:
                 print("BEGIN", args.mode, n, flush=True)
+            audit = None
+            if not native and os.getenv("AFD_DG_PORT_CHECK") == "1":
+                sync()
+                if rank >= DP:
+                    audit = PortAudit(
+                        args.run,
+                        f"{args.mode}-{n}",
+                        rank,
+                        rank,
+                        report["dispatch_mesh_aivs"],
+                        "shape",
+                        report["dispatch_transport"],
+                        report["combine_transport"],
+                    )
+                    audit.start()
+                sync()
             data = bench.run_shape(args, n)
+            if audit:
+                torch.npu.synchronize()
+                audit.finish()
             if urma:
                 check(bench.buf.handle.urma_launches > 0, "Missing EP8 URMA launches")
             report["series"][n] = data

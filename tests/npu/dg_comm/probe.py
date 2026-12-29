@@ -17,20 +17,9 @@ import torch
 import torch.distributed as dist
 import torch_npu
 
+from csrc.npu.deep_gemm.port_flits import physical_id
 from tests.npu.dg_comm.worker import CCU, WORLD
 from tests.npu.mega_comm_topology import eid_label
-
-
-def physical_id(device: int) -> int | None:
-    acl = ct.CDLL("libascendcl.so")
-    for name in ("aclrtGetPhyDevIdByUserDevId", "aclrtGetPhyDevIdByLogicDevId"):
-        fn = getattr(acl, name, None)
-        if fn is not None:
-            fn.argtypes = [ct.c_int32, ct.POINTER(ct.c_int32)]
-            physical = ct.c_int32()
-            if fn(device, ct.byref(physical)) == 0:
-                return physical.value
-    return None
 
 
 def ccu_routes(build: Path, rank: int, layer_index: int) -> list[dict]:

@@ -130,9 +130,14 @@ class AivRoutes(NamedTuple):
     p1: int
 
     @property
+    def paired_mte(self) -> bool:
+        return self.dispatch == "mte" and self.mesh is not None
+
+    @property
     def explicit_plane(self) -> bool:
         return self.p1 > 0 or (
-            self.mesh is not None and (self.mesh < 32 or self.combine == "urma")
+            self.mesh is not None
+            and ((self.dispatch == "urma" and self.mesh < 32) or self.combine == "urma")
         )
 
 
@@ -171,7 +176,7 @@ def switched_eids(routes: AivRoutes) -> tuple[list[bytes], list[bytes]]:
         return [], []
     path = Path(os.environ.get("AFD_DG_ROOTINFO", "/etc/hccl_rootinfo.json"))
     root = json.loads(path.read_bytes())
-    # Both UB_MEM and UBC_CTP select P2 by its six-port EIDs.
+    # Only UBC_CTP selects P2 by EID. Paired UB_MEM uses pathMode.
     expected = {"2": 6}
     if routes.p1:
         expected["1"] = 2
@@ -383,7 +388,7 @@ class AsyncMegaBuffer:
         self.dp_id = self.rank // width if self.rank < ATTENTION else None
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
         self.endpoint = _C._AsyncEndpoint(
-            self.rank, name, clamp, width, routes.mesh or 0
+            self.rank, name, clamp, width, routes.mesh or 0, routes.paired_mte
         )
         self.endpoint.set_dispatch_dedup(dedup)
         self.endpoint.set_send_bucket(bucket)
@@ -404,8 +409,6 @@ class AsyncMegaBuffer:
             self.endpoint.init_mesh(
                 lambda r, port: self._exchange_ports(port, f"mesh/{r}")
             )
-        elif dispatch == "mte" and routes.mesh is not None:
-            self.endpoint.init_mte(p2_eids if routes.mesh < 32 else [])
         if routes.p1:
             self.endpoint.init_p1(
                 lambda port: self._exchange_ports(port, "p1"), p1_eids, routes.p1

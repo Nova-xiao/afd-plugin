@@ -4,7 +4,12 @@ cd "$(dirname "$0")" || exit 1
 source ./env.sh || exit 1
 set -euo pipefail
 export OMP_NUM_THREADS=4 OMP_PROC_BIND=false PYTHONUNBUFFERED=1 TASK_QUEUE_ENABLE=0
-export HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_BUFFSIZE=1600
+export HCCL_BUFFSIZE=1600
+export AFD_DG_PORT_CHECK="${AFD_DG_PORT_CHECK-0}"
+if [[ ! $AFD_DG_PORT_CHECK =~ ^[01]$ ]]; then
+    echo 'AFD_DG_PORT_CHECK must be 0 or 1' >&2
+    exit 2
+fi
 unset HCCL_OP_EXPANSION_MODE ASCEND_LAUNCH_BLOCKING
 test -n "${BS_BUILD:-}" || { echo 'Set BS_BUILD from build_sweep.sh'; exit 1; }
 test -d "$BS_BUILD"
@@ -81,7 +86,7 @@ if [[ $AFD_DG_COMBINE_P1_AIVS != 0 && ${AFD_DG_COMBINE_TRANSPORT:-mte} != urma ]
     exit 2
 fi
 if [[ $AFD_DG_DISPATCH_MESH_AIVS != auto || $AFD_DG_COMBINE_P1_AIVS != 0 ]]; then
-    grep -q '^FFN_DISPATCH_LINKS_OK' "$root/offline.log" || {
+    grep -q '^FFN_PAIRED_MTE_OK' "$root/offline.log" || {
         echo 'Rebuild BS_BUILD with build_sweep.sh for DG AIV routes' >&2
         exit 1
     }
@@ -104,6 +109,12 @@ grep -q '^FFN_DISPATCH_DEDUP_OK' "$root/offline.log" || {
     exit 1
 }
 for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
+    export HCCL_NPU_SOCKET_PORT_RANGE=auto
+    unset HCCL_OP_EXPANSION_MODE
+    if [[ $mode != ep* && $AFD_DG_DISPATCH_TRANSPORT == mte && $AFD_DG_DISPATCH_MESH_AIVS != auto ]]; then
+        export HCCL_OP_EXPANSION_MODE=AIV
+        unset HCCL_NPU_SOCKET_PORT_RANGE
+    fi
     procs=8
     if [[ "$mode" == ep4 ]]; then procs=4; fi
     if [[ "$mode" == ep8 && $NATIVE_DG_COMBINE_TRANSPORT == urma ]]; then
@@ -134,5 +145,8 @@ for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
 done
 if [[ -f "$run/ep4-0.json" ]] && compgen -G "$run/cp[124]-0.json" >/dev/null; then
     python3 sweep_report.py "$run/raw.zip" --out "$run/stats" | tee "$run/report.log"
+fi
+if [[ $AFD_DG_PORT_CHECK == 1 ]]; then
+    python3 port_flits.py "$run"
 fi
 echo "SWEEP_DONE $run"

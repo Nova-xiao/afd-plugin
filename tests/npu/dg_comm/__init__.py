@@ -26,6 +26,7 @@ def build(
     topology: bool = False,
     matched_paths: bool = False,
     dispatch_transport: str = "urma",
+    combine_transport: str = "urma",
 ) -> Path:
     home = os.environ.get("ASCEND_HOME_PATH")
     if not home:
@@ -70,6 +71,7 @@ def build(
                 d,
                 dispatch_transport == "urma" if e == "hybrid" else e == "urma",
                 e == "hybrid",
+                combine_transport == "urma" if e == "hybrid" else e == "urma",
             )
             for e in engines
             if e != "ccu"

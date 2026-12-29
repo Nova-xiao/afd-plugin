@@ -1263,10 +1263,10 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             asc_unlock(PIPE_MTE2, stage_idx);
             detail.lap(push_mark, FfnDetail::PushLoad);
 
-            // A Dispatch mapping must never redirect MTE Combine.
+            // MTE writes follow the same per-domain alias as MTE reads.
+            // URMA reads keep sources on the primary UB_MEM mapping.
             const uint32_t member = width == 1 ? 0 : combine_metadata >> 24;
-            const uint32_t lane = member_lane<Group>(selection, member);
-            const auto dst_base = read_routes ? peer(sym, lane / kSlots) + slot_offset(lane % kSlots) : sources[member];
+            const auto dst_base = sources[member];
             const auto dst = kA.combine_input.get_ptr(dst_base, static_cast<uint64_t>(combine_m_idx) * kHidden);
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
@@ -1373,7 +1373,10 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                     advance_combine_push();
                 return !pending() && push.retired_blocks == num_routed_m_blocks;
 #else
-                return false;
+                // MTE has no CQ. Drain the stores at the common MTE3 fence below.
+                if (push.pool_block_idx < num_routed_m_blocks)
+                    advance_combine_push();
+                return !pending() && push.pool_block_idx == num_routed_m_blocks;
 #endif
             } else if constexpr (path == CommPath::DispatchOnly) {
                 advance_dispatch_pull();
@@ -1486,6 +1489,14 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     }
 }
 
+// Alternate domains while assigning the primary budget. With 16 primary
+// readers, cores 0..7 and 16..23 use pathMode 1, the rest use pathMode 2.
+__aicore__ inline bool mte_mesh_reader(uint32_t core, uint32_t mesh_aivs) {
+    static_assert(kNumLocalityDomains == 2 && kNumAICores == 2 * kNumAICoresPerDomain);
+    const auto domain = core / kNumAICoresPerDomain;
+    return (core % kNumAICoresPerDomain) * kNumLocalityDomains + domain < mesh_aivs;
+}
+
 // The transport is common to every reader in this launch. Only its
 // endpoint or UB_MEM mapping varies with the AIV1 index.
 template <uint32_t CP, CommPath path>
@@ -1501,7 +1512,7 @@ __aicore__ inline void run_aiv1(GM buffer, uint32_t count, layout::SymBuffer sym
     }
 #endif
 #if !AFD_DG_URMA_DISPATCH
-    if (routes && core >= mesh_aivs)
+    if (routes && !mte_mesh_reader(core, mesh_aivs))
         routes = static_cast<__gm__ uint64_t*>(routes) + kAttention;
 #endif
     aiv1_epilogue_comm<CP, false, path>(

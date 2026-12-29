@@ -1,5 +1,6 @@
 #!/bin/bash
 cd "$(dirname "$0")" || exit 1
+# shellcheck source=/dev/null
 source ./env.sh || exit 1
 set -euo pipefail
 export OMP_NUM_THREADS=4 OMP_PROC_BIND=false PYTHONUNBUFFERED=1
@@ -8,7 +9,7 @@ unset HCCL_OP_EXPANSION_MODE ASCEND_LAUNCH_BLOCKING
 mkdir -p build
 run=$(mktemp -d "$PWD/build/cp.XXXXXXXX")
 echo "RUN_DIR=$run"
-if [[ -v EQUAL_REFERENCE ]]; then
+if [[ -n "${EQUAL_REFERENCE+x}" ]]; then
     ref="$EQUAL_REFERENCE"
     echo "REUSE $ref"
 else
@@ -16,6 +17,10 @@ else
     DG_JIT_CACHE_DIR="$run/image_jit:/opt/deep-build-cache/dg_jit" \
         python3 -m torch.distributed.run --standalone --nproc-per-node=4 \
         compare_equal.py native "$run" "$ref" "$@" 2>&1 | tee "$run/native.log"
+fi
+if [[ ${AFD_DG_DISPATCH_TRANSPORT:-mte} == mte && ${AFD_DG_DISPATCH_MESH_AIVS-auto} != auto ]]; then
+    export HCCL_OP_EXPANSION_MODE=AIV
+    unset HCCL_NPU_SOCKET_PORT_RANGE
 fi
 export DG_JIT_CACHE_DIR="${CP_JIT_CACHE:-$run/split_jit}"
 for cp in ${CP_WIDTHS:-1 2 4}; do

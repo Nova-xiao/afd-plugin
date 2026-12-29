@@ -41,10 +41,11 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid --dispatch-
 
 - `--dispatch-transport urma` (default for this test) uses URMA for all
   readers. Repeat with `--dispatch-transport mte` in a fresh output directory
-  for all-MTE reads. `--mesh-aivs N` assigns the first N readers on each F
-  to Mesh and the remaining 32−N to the P2 switch plane. Compare 0 and 32 with the split
-  at fixed transport. The summary records `dispatch_transport`, `mesh_aivs`
-  and `switched_aivs`. Multiple splits reuse their connections.
+  for all-MTE reads. URMA assigns the first N AIV1s to Mesh and the rest
+  to P2. MTE distributes the N single-path cores across two 16-core
+  domains, with the extra core in the first domain for odd N. The
+  remaining cores use multi-path. MTE requests both mappings in one
+  acquire and leaves physical port selection to the device.
 - Run `hybrid` alone. The default matrix includes Dispatch alone, one URMA
   Combine control per peer group and `duplex` for every split. Select
   individual cases with `--directions dispatch` or `--directions duplex`.
@@ -55,12 +56,29 @@ python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid --dispatch-
   Compare `duplex_us` at the same fanout against both pure-read mappings.
   The two rows for a duplex case in `summary.csv` share one event window.
   See [measurement details](../../csrc/npu/deep_gemm/SWEEP.md#mesh-与交换网络混合-dispatch).
-- Use `--profile only` in a fresh directory for UB counters. A configured
-  route alone does not verify physical port traffic. The test uses the
-  production reader. MTE needs separate single-path and multipath IPC
-  addresses. URMA uses a separate direct CTP endpoint per A–F pair.
+- For paired MTE reads **and** writes, set both transports to `mte`.
+  Each core writes through the same alias it used for reads. The report
+  pairs both isolated controls with the same split in duplex mode.
 
-### URMA Combine across two switch planes
+```bash
+python3 -m tests.npu.mega_comm_bandwidth --suite dg --engines hybrid \
+  --dispatch-transport mte --combine-transport mte --active-f 1 4 \
+  --mesh-aivs 0 8 16 24 32 --check-ports --profile off \
+  --output build/comm-paired-mte
+```
+
+`--check-ports` reads per-F business FLIT counters with `hccn_tool` outside
+the timed rounds. Each case in `port_flits.csv` reports Mesh, P1 and P2
+deltas. `report.zip` contains per-port shares in `port_flits_by_port.csv`
+and raw snapshots under `flits/`. For equal-row
+isolated reads check F RX, for writes check F TX. The test flags a Mesh
+share outside N/32 ±5 percentage points, a missing side of a split or
+unavailable counters. Duplex shares are observational. See the
+[physical port checks](../../csrc/npu/deep_gemm/SWEEP.md#物理端口验证)
+for device mapping and permissions. Use `--profile only` in a separate
+run for msprof time series in `ports.csv`.
+
+### URMA Combine across### URMA Combine across two switch planes
 
 Use the same guard. This sweep compares the six-port P2 control with
 mixed writes and the two-port P1 control. It tests Combine alone and with

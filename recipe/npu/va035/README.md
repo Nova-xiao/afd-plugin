@@ -243,12 +243,12 @@ Native 各 rank 仍受每卡 MBT 约束。
 
 ## 混合 Dispatch 与双平面 Combine
 
-每张 F 的 32 个 AIV1 分别选择读、写链路。两项配置独立生效。同一次 Dispatch 的 32 个核统一使用 `AFD_DG_DISPATCH_TRANSPORT`。建议先测 `16:8`，即 16 个核从 Mesh 读取，16 个核从 P2 读取，回写时 8 个核使用 P1，24 个核使用 P2。
+同一次 Dispatch 的 32 个 AIV1 统一使用 MTE 或 URMA。MTE 指定核数后，在一次建联中对同一块 GM 申请单路径和多路径两个地址。设 16 时，每个核域各用 8 核走单路径，8 核走多路径。MTE Combine 沿本核的读取地址回写。URMA Combine 单独分配平面，例如 `16:8` 表示 16 个主路读核、8 个 P1 写核和 24 个 P2 写核。
 
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `AFD_DG_DISPATCH_TRANSPORT` | `mte` | 全部读核统一使用 MTE 或 URMA。 |
-| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | `auto` 沿用原选路。指定 N（0–32）后，前 N 个核走 Mesh，剩余核走交换网络 P2。0 全走 P2，32 全走 Mesh。 |
+| `AFD_DG_DISPATCH_MESH_AIVS` | `auto` | `auto` 沿用默认建联。显式 N（0–32）给每张 F 分配 N 个主路核。MTE 在两个核域内分别分配 ⌈N/2⌉ 和 ⌊N/2⌋ 个单路径核，其余使用多路径。URMA 的前 N 核走 Mesh，其余走 P2。 |
 | `AFD_DG_COMBINE_P1_AIVS` | `0` | 0 保留原路径。设为 1–32 前先启用 URMA Combine。指定数量的 AIV1 走两口平面 P1，其余走六口平面 P2。 |
 
 升级后重建一次 VA035 扩展。请确认容器内能读取 `/etc/hccl_rootinfo.json`，也可将 `AFD_DG_ROOTINFO` 设为容器内的实际路径。开启 P1 时会额外创建 32 条回写队列，两个平面通过不同的 TCPStore 键交换监听端口。切换配置后运行 `full` 完成精度检查和校准，再单独运行 `benchmark`。
@@ -275,9 +275,11 @@ Native 各 rank 仍受每卡 MBT 约束。
 )
 ```
 
-对照各次 `summary.json` 的 `input_tps`。先在同一种传输方式内对比默认选路、全 P2、全 Mesh 和各半分配，再固定读核数比较两种传输方式。`16:8` 对 `16:0` 单独检验双平面回写。核对 `dispatch_transport`（始终为 `mte` 或 `urma`）、`dispatch_mesh_aivs`（自动模式为 `null`）和 `combine_p1_aivs`。详细打点只采样 0 号 AIV1，混合读取时该核走 Mesh。
+对照各次 `summary.json` 的 `input_tps`。先在同一种传输方式内对比默认选路、0、32 和 16 个主路核，再固定读核数比较两种传输方式。`16:8` 对 `16:0` 单独检验双平面回写。核对 `dispatch_transport`（始终为 `mte` 或 `urma`）、`dispatch_mesh_aivs`（自动模式为 `null`）和 `combine_p1_aivs`。详细打点只采样 0 号 AIV1，混合读取时该核走 Mesh。
 
-旧版本的 `16:8` 同时用了 MTE 和 URMA 读取。升级后同一比例会在所选传输方式内分配链路。MTE 要求运行时为两条链路返回独立的 IPC 地址。URMA 要求每对 A–F 都能建立单跳直连。建议先用[通信单测](../../../csrc/npu/deep_gemm/SWEEP.md#mesh-与交换网络混合-dispatch)核对端口流量。
+显式 MTE 测试沿用双路实验环境，设置 `HCCL_OP_EXPANSION_MODE=AIV` 并取消 `HCCL_NPU_SOCKET_PORT_RANGE`。`summary.json` 的 `dg_build.paired_mte` 和 `mesh_aivs_per_domain` 记录建联方式和两个核域的主路核数。多路径由硬件选路。先用[通信单测](../../../csrc/npu/deep_gemm/SWEEP.md#物理端口验证)验证实际流量。
+
+完成对应配置的 `full` 后，保留相同环境变量，另跑 `AFD_DG_PORT_CHECK=1 bash afd_va035_offline.sh benchmark`。容器内需能读取 rootinfo 并执行 `hccn_tool`。可通过 `AFD_DG_HCCN_TOOL` 指定容器内路径。`RUN_DIR/port_flits.csv` 按 F 卡汇总整个 `serve` 阶段（含预热及收尾）的 RX/TX 业务 FLIT，`port_flits_by_port.csv` 列出逐口流量和占比，`flits/` 保存逐口起止值。接收侧重点看 `rx_mesh_pct`，回写侧看 `tx_mesh_pct` 和 `tx_p1`、`tx_p2`。端口采集失败时 `summary.json` 的 `port_issues` 会记录原因。测正式吞吐时保持 `AFD_DG_PORT_CHECK=0`。
 
 ## 调整 URMA Combine 在途组数
 

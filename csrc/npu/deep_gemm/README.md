@@ -28,10 +28,11 @@ A 在生成路由表时标记同一 F 上的重复输入。原路径由命中该
 
 两个方向各选 `mte`（默认）或 `urma`。默认路径由同一个 AIV1 轮流下发拉取和回写，两边有各自的 UB 缓冲，都用 MTE2 读、MTE3 写。每个方向使用交换网络 URMA 时，主端点为该方向建立 32 条独立队列。
 
-每张 F 的 32 个 AIV1 仍各自处理原来的行，每个核都做读取和回写。可用两个独立参数选择每个方向的链路，见[单算子实验](SWEEP.md#混合-dispatch-与双平面-combine)。
+每张 F 的 32 个 AIV1 各自处理固定的行，每个核都做读取和回写。见[单算子实验](SWEEP.md#混合-dispatch-与双平面-combine)。
 
-- `AFD_DG_DISPATCH_TRANSPORT` 为全部读核选择 `mte` 或 `urma`。`AFD_DG_DISPATCH_MESH_AIVS=16` 将 0–15 号核分给 Mesh，16–31 号核分给交换网络 P2。两个方向的核数各自独立。
-- MTE 在同一块 GM 上按路径分开注册。Mesh 请求单跳单路径，P2 请求交换网络多路径。读核按物理 A 和槽取地址，控制信息和 MTE 回写保留原映射。若混合读取时两条路径返回同一远端地址，初始化报错。
+- `AFD_DG_DISPATCH_TRANSPORT` 为全部读核选择 `mte` 或 `urma`。`AFD_DG_DISPATCH_MESH_AIVS=auto` 保留原选路。显式填 0–32 后，MTE 在两个核域平分主路核数，奇数时第一个域多分一个。设 16 时，0–7、16–23 号核走单路径，其余走多路径。URMA 仍按前 16 核 Mesh、后 16 核 P2 分配。
+- MTE 双路沿用 [lqy16 的成对建联方案](https://github.com/lqy16/afd-urma-a5-handoff/blob/55dc4a62844cb06087df28e79f449710cbcbe5ae/docs/megaffn-optimizations/mte.md)。每个 rank 注册一次窗口，在同一次 `HcclChannelAcquire` 提交 7 个主描述符和 4 个跨角色备用描述符。同一对描述符共用第 1 层 UB_MEM 端点、内存句柄和标签。F 侧 `pathMode` 依次为 1、2，A 侧为 1、1。两条通道句柄必须不同，F 侧两个远端地址必须不同且非空。
+- 控制消息始终走主地址。双路 MTE 读写时，每个核沿同一映射拉取并回写。切换到 URMA Combine 后，回写独立选平面。MTE 多路径采用硬件选路，实际 Mesh、P1、P2 流量见[物理端口验证](SWEEP.md#物理端口验证)。
 - URMA 在每对 A–F 的直连端点上单独建队列。四轮配对覆盖全部 16 对，单对的队列数等于 Mesh 读核数。读核按物理 A 选择队列，同一张 A 的两个槽共用队列并通过偏移区分。P2 的队列可以访问多个 A。
 - `AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_COMBINE_P1_AIVS=8` 让编号 3、7、…、31 的 AIV1 走两口平面 P1，其余 24 个走 P2。P1 额外注册同一块通信内存并创建 32 条队列。每个核使用所选平面的队列、远端地址和访问凭据。读队列始终独立，写入完成后仍按原协议发布进度。
 

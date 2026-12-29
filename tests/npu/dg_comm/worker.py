@@ -17,6 +17,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from csrc.npu.deep_gemm.port_flits import PortAudit
 from tests.npu.dg_comm import paths
 
 TOKENS, TOPK, EXPERTS = 16384, 6, 384
@@ -231,21 +232,19 @@ def run(build: Path, folder: Path, rank: int) -> None:
         # then selects the requested number of readers/writers per link.
         splits = {c["mesh_aivs"] for c in spec["cases"]} - {None}
         p1_setup = max(c["combine_p1_aivs"] or 0 for c in spec["cases"])
-        if spec["dispatch_transport"] == "urma":
-            mesh_setup = max(splits, default=0)
-        elif splits:
-            mesh_setup = (
-                next(iter(splits)) if len(splits) == 1 else dg._C._comm_readers // 2
-            )
+        # A paired lease always exposes both aliases, even at 0 or 32.
+        mesh_setup = max(
+            splits, default=0 if spec["dispatch_transport"] == "urma" else None
+        )
     owner = dg.AsyncMegaBuffer(
         dist.group.WORLD,
         dispatch_transport=spec["dispatch_transport"] if hybrid else "mte",
         dispatch_mesh_aivs=mesh_setup,
         combine_p1_aivs=p1_setup,
         dispatch_dedup=False,
-        combine_transport="urma"
-        if (mode == "URMA" and not matched) or hybrid
-        else "mte",
+        combine_transport=spec["combine_transport"]
+        if hybrid
+        else ("urma" if mode == "URMA" and not matched else "mte"),
         source_order="contiguous",
         dispatch_rows_per_step=2,
         combine_rows_per_step=2,
@@ -348,6 +347,19 @@ def run(build: Path, folder: Path, rank: int) -> None:
         for read in transfers:
             space.check(read, peers)
         fence(f"{index}/checked")
+        audit = None
+        if spec.get("check_ports") and rank in peers:
+            audit = PortAudit(
+                folder,
+                f"case-{index}",
+                rank,
+                rank,
+                case["mesh_aivs"],
+                direction,
+                spec["dispatch_transport"],
+                spec["combine_transport"],
+            )
+            audit.start()
         for step in range(1, spec["rounds"] + 1):
             for read in transfers:
                 space.clear(read, peers)
@@ -369,6 +381,10 @@ def run(build: Path, folder: Path, rank: int) -> None:
             for read in transfers:
                 space.check(read, peers)
             fence(f"{index}/{step}/verified")
+        if audit:
+            audit.finish()
+        if spec.get("check_ports"):
+            fence(f"{index}/audited")
         if not rank:
             print(
                 f"PASS {direction} peers={peers} mesh_aivs={case.get('mesh_aivs')} "

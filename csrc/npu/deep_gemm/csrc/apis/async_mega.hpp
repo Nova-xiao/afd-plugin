@@ -7,11 +7,12 @@
 namespace deep_gemm::mega_moe::split {
 
 static void register_apis(py::module_& m) {
+    m.attr("_async_paired_mte") = true;
     py::class_<Endpoint>(m, "_AsyncEndpoint", py::module_local())
         .def(py::init<uint32_t, const std::string&, float, uint32_t>())
         .def(py::init<uint32_t, const std::string&, float, uint32_t, uint32_t>())
+        .def(py::init<uint32_t, const std::string&, float, uint32_t, uint32_t, bool>())
         .def("init_mesh", &Endpoint::init_mesh)
-        .def("init_mte", &Endpoint::init_mte)
         .def("init_p1", &Endpoint::init_p1)
         .def("init_urma", &Endpoint::init_urma, py::arg("exchange_ports"),
              py::arg("dispatch") = false, py::arg("combine") = true, py::arg("p2_eids") = std::vector<std::string>{})

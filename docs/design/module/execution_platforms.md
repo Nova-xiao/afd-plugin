@@ -377,6 +377,14 @@ implementations with one batch in flight.
 The VA035 offline connector builds the three asynchronous kernels from a private
 copy sized for one DBO slot. Native gate and mHC continue to use the image package.
 
+For explicit MTE splits the DG backend registers one window and acquires
+two UB_MEM channels per A–F pair in one call. F distributes single-path
+and multi-path readers across both locality domains. MTE writes use each
+reader's mapping and control flags use the primary mapping. URMA writes
+select their plane independently. The communication benchmark, DG sweep
+and VA035 recipe share [physical port checks](../../../csrc/npu/deep_gemm/SWEEP.md#物理端口验证)
+to compare per-F business FLIT deltas with the requested split.
+
 With optional A.Send bucketing, AIVs scan disjoint token ranges and use the
 acquired slot's return area for counts and offsets until publication.
 The FFN reads the same expert records and optional deduplication lists.

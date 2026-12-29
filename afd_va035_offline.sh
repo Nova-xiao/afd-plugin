@@ -10,6 +10,11 @@ case "$mode" in
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
 if [[ $mode != native-* ]]; then
+    export AFD_DG_PORT_CHECK="${AFD_DG_PORT_CHECK-0}"
+    if [[ ! $AFD_DG_PORT_CHECK =~ ^[01]$ ]]; then
+        echo 'AFD_DG_PORT_CHECK must be 0 or 1' >&2
+        exit 2
+    fi
     export AFD_DG_DISPATCH_MESH_AIVS="${AFD_DG_DISPATCH_MESH_AIVS-auto}"
     export AFD_DG_COMBINE_P1_AIVS="${AFD_DG_COMBINE_P1_AIVS-0}"
     if [[ ! $AFD_DG_DISPATCH_MESH_AIVS =~ ^(auto|[0-9]|[12][0-9]|3[0-2])$ ||
@@ -62,6 +67,9 @@ if [[ ${2:-} != inside ]]; then
         -e NATIVE_DG_COMBINE_TRANSPORT="${NATIVE_DG_COMBINE_TRANSPORT:-mte}" \
         -e AFD_DG_DISPATCH_MESH_AIVS="${AFD_DG_DISPATCH_MESH_AIVS:-auto}" \
         -e AFD_DG_COMBINE_P1_AIVS="${AFD_DG_COMBINE_P1_AIVS:-0}" \
+        -e AFD_DG_PORT_CHECK="${AFD_DG_PORT_CHECK:-0}" \
+        -e AFD_DG_PORT_DEVICES="${AFD_DG_PORT_DEVICES:-}" \
+        -e AFD_DG_HCCN_TOOL="${AFD_DG_HCCN_TOOL:-hccn_tool}" \
         -e AFD_DG_ROOTINFO="${AFD_DG_ROOTINFO:-/etc/hccl_rootinfo.json}" \
         -e AFD_DG_SEND_BUCKET="${AFD_DG_SEND_BUCKET:-0}" \
         -e AFD_DG_DISPATCH_DEDUP="${AFD_DG_DISPATCH_DEDUP:-0}" \
@@ -144,6 +152,10 @@ if [[ $mode != native-* || $NATIVE_DG_COMBINE_TRANSPORT == urma ]]; then
         export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
         export AFD_DG_DISPATCH_TRANSPORT="${AFD_DG_DISPATCH_TRANSPORT:-mte}"
         export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
+        if [[ $AFD_DG_DISPATCH_TRANSPORT == mte && $AFD_DG_DISPATCH_MESH_AIVS != auto ]]; then
+            export HCCL_OP_EXPANSION_MODE=AIV
+            unset HCCL_NPU_SOCKET_PORT_RANGE
+        fi
         case "$AFD_DG_DISPATCH_TRANSPORT" in
             mte|urma) ;;
             *) echo 'AFD_DG_DISPATCH_TRANSPORT must be mte or urma' >&2; exit 2 ;;

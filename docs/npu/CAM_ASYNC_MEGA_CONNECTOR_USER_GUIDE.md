@@ -150,5 +150,7 @@ limit per DP. Each stage receives its own ticket after the DBO handoff.
 [A.Send route bucketing](../../recipe/npu/va035/README.md#a-侧路由分桶)
 is opt-in and works with either transport and with Dispatch deduplication.
 The [Dispatch link sweep](../../recipe/npu/va035/README.md#混合-dispatch-与双平面-combine)
-selects one transport for all reads and splits the readers between Mesh and
-the P2 switch plane independently of the URMA Combine plane split.
+selects one transport for all reads. MTE distributes single-path and
+multi-path mappings within each core domain. When both directions use
+MTE, writes follow the same mapping. URMA splits reads between Mesh and
+P2 and controls the Combine plane split independently.

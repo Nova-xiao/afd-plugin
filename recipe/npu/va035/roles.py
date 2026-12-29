@@ -32,6 +32,7 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     unpack_dg_claims,
 )
 from csrc.npu.deep_gemm.ffn_profile import read_device_records
+from csrc.npu.deep_gemm.port_flits import PortAudit
 
 RUN = Path(os.environ["AFD_RUN"])
 ROOT = Path(os.environ["MODEL_PATH"])
@@ -124,7 +125,23 @@ def standalone(
         connector.close()
     else:
         limit = connector.merge_limit
+        audit = None
+        if os.getenv("AFD_DG_PORT_CHECK") == "1":
+            audit = PortAudit(
+                RUN,
+                "serve",
+                A_RANKS + RANK,
+                RANK,
+                connector.dispatch_mesh_aivs,
+                "serve",
+                connector.dispatch_transport,
+                connector.combine_transport,
+            )
+            audit.start()
         connector.serve(verify_idle=smoke or full)
+        if audit:
+            torch.npu.synchronize()
+            audit.finish()
         claims = torch.stack(connector.receipts).cpu().long().tolist()
         receipts, sizes = unpack_dg_claims(claims, limit)
         if smoke or full:
