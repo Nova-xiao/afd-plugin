@@ -600,7 +600,8 @@ def test_case_sequences_model_tasks_and_gsm8k(
     monkeypatch.setenv("AFD_HOST_OUTCOME", outcome)
     source = v2_cases.build_case("baseline-graph", environment)
     mega = mega_cases.build_case(
-        "mega-2a2f-tp1", replace(environment, device_backend="npu")
+        "mega-4a4f-tp1",
+        replace(environment, device_backend="npu", devices=tuple(map(str, range(8)))),
     )
     repeat = next(phase for phase in mega.phases if phase.name == "repeat-decode")
     case = replace(

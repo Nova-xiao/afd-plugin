@@ -410,6 +410,49 @@ class MegaReportTests(unittest.TestCase):
 
 
 class MegaE2EContractTests(unittest.TestCase):
+    def test_eager_cli_sets_both_role_sizes_and_cleanup(self) -> None:
+        for ranks in (2, 4):
+            argv = [
+                "runner",
+                "--scenario",
+                f"afd-dsv4-flash-mega-eager-{ranks}a{ranks}f",
+                "--device-backend",
+                "npu",
+                "--model",
+                "/models/dsv4",
+                "--completion-output-path",
+                "result.json",
+            ]
+            with self.subTest(ranks=ranks), patch.object(sys, "argv", argv):
+                args = e2e_runner.parse_args()
+                e2e_runner.configure_scenario(args)
+                self.assertEqual(args.afd_connector, "CAMAsyncMegaAFDConnector")
+                self.assertEqual(args.num_attention_ranks, ranks)
+                self.assertEqual(args.num_ffn_ranks, ranks)
+                self.assertTrue(e2e_runner.uses_npu_async_process_cleanup(args))
+
+    def test_four_card_mega_uses_attention_only_dbo(self) -> None:
+        for suffix in ("", "-dbo"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                env = CaseEnvironment(
+                    model="/models/dsv4",
+                    vllm_bin="vllm",
+                    device_backend="npu",
+                    devices=("0", "1", "2", "3"),
+                    output_path=Path(tmp) / "mega",
+                )
+                case = build_case(f"mega-2a2f-tp1{suffix}", env)
+                _, record = e2e_runner.prepare_case(case, env)
+                self.assertTrue(case.require_graceful_shutdown)
+                for role in ("attention", "ffn"):
+                    cmd = record["commands"][role]
+                    cfg = json.loads(cmd[cmd.index("--additional-config") + 1])["afd"]
+                    self.assertEqual(cfg["num_attention_ranks"], 2)
+                    self.assertEqual(cfg["num_ffn_ranks"], 2)
+                    self.assertEqual(
+                        "--enable-dbo" in cmd, role == "attention" and bool(suffix)
+                    )
+
     def test_prefill_task_resolve_freezes_canonical_and_flags_overrides(self) -> None:
         canonical = MegaPrefillTask()
         resolved, reasons = canonical.resolve({})
@@ -540,11 +583,11 @@ class MegaE2EContractTests(unittest.TestCase):
                 model="/models/dsv4",
                 vllm_bin="vllm",
                 device_backend="npu",
-                devices=("0", "1", "2", "3"),
+                devices=tuple(map(str, range(8))),
                 output_path=root / "mega-check",
             )
             self.assertTrue(
-                build_case("mega-2a2f-tp1", mega_env).require_graceful_shutdown
+                build_case("mega-4a4f-tp1", mega_env).require_graceful_shutdown
             )
 
             for label, require_graceful, forced_log, expected_accept in (

@@ -140,7 +140,7 @@ def test_mega_admits_v41_flash_with_its_own_geometry():
         384,
         6,
     )
-    assert spec.activation_parameters == (10.0, 1.702, 1.0)
+    assert spec.clamp == 10.0
     config.model_config.hf_config.model_type = "deepseek_v4"
     with pytest.raises(ValueError, match="native FP4"):
         get_mega_model_spec(config)
@@ -241,7 +241,7 @@ def test_ffn_exports_rank_local_weights_by_checkpoint_layer(contract, monkeypatc
     monkeypatch.setattr(
         deepseek_v4_mega,
         "convert_expert_weights",
-        lambda w1, w2, s1, s2, **kw: ([w1], [w2], [s1], [s2]),
+        lambda w1, w2, s1, s2, **kw: ((w1, s1), (w2, s2)),
     )
     weights = model.get_mega_expert_weights(1)
     assert {layer: int(bank[0][0].flatten()[0]) for layer, bank in weights.items()} == {

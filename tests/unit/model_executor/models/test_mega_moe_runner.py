@@ -134,7 +134,7 @@ def test_mega_routes_and_completes_on_owning_microbatch(
         if valid < width:
             assert states[valid:].count_nonzero() == 0
             assert payload["topk_weights"][valid:].count_nonzero() == 0
-            assert payload["topk_ids"][valid:].tolist() == [[0, 1]]
+            assert payload["topk_ids"][valid:].tolist() == [[-1, -1]]
 
     def recv(*, ref_tensor, ubatch_idx, context):
         events.append("recv")
@@ -155,10 +155,9 @@ def test_mega_routes_and_completes_on_owning_microbatch(
     monkeypatch.setattr(npu_remote, "maybe_apply_dbo_yield", yield_to_peer)
     monkeypatch.setattr(async_cam_layout, "tensor_model_parallel_all_gather", gather)
     output = block(hidden, input_ids=input_ids, hidden_states_fp32=normalized)
-    torch.testing.assert_close(output, hidden * 4 + 100)
+    torch.testing.assert_close(output, hidden + 100)
     assert events == ([] if valid == 0 and not profile else ["route"]) + [
         "send",
-        "shared",
         "yield",
         "recv",
     ] + ([] if sp else ["gather"])

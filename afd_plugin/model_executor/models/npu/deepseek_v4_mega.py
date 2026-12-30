@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from afd_plugin.connectors.npu.async_mega.mega_layers import MegaModelSpec
-from afd_plugin.connectors.npu.async_mega.mega_weights import convert_expert_weights
+from afd_plugin.connectors.npu.async_mega.mega_weights import (
+    convert_expert_weights,
+    convert_shared_weights,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -46,9 +49,14 @@ def flash_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
         hf.n_routed_experts,
         hf.num_experts_per_tok,
     )
-    if geometry != FLASH_GEOMETRIES.get(hf.model_type) or hf.expert_dtype != "fp4":
+    if (
+        geometry != FLASH_GEOMETRIES.get(hf.model_type)
+        or hf.expert_dtype != "fp4"
+        or hf.n_shared_experts != 1
+    ):
         raise ValueError(
-            "Mega requires native FP4 DeepSeek-V4-Flash or DeepSeek-V4.1-Flash"
+            "Mega requires native FP4 DeepSeek-V4-Flash or DeepSeek-V4.1-Flash "
+            "with one shared expert"
         )
     # Ascend promotes these native backends to fused MC2 even when the
     # original additional_config leaves it disabled. Their packed weights
@@ -61,7 +69,7 @@ def flash_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
             "Mega split requires enable_fused_mc2=0 and a non-DeepGEMM MegaMoE "
             "backend for packed layer weights"
         )
-    return MegaModelSpec(*geometry, activation_parameters=(hf.swiglu_limit, 1.702, 1.0))
+    return MegaModelSpec(*geometry, clamp=hf.swiglu_limit)
 
 
 def extract_mega_expert_weights(
@@ -98,7 +106,35 @@ def extract_mega_expert_weights(
             hidden=hidden,
             intermediate=intermediate,
         )
-        owner.w13_weight.data = weights[0][0].transpose(1, 2)
-        owner.w2_weight.data = weights[1][0].transpose(1, 2)
+        owner.w13_weight.data, owner.w13_weight_scale.data = weights[0]
+        owner.w2_weight.data, owner.w2_weight_scale.data = weights[1]
+        result[layer.layer_idx] = weights
+    return result
+
+
+def extract_mega_shared_weights(
+    layers: Iterable[AFDDeepseekV4DecoderLayer | AFDDeepseekV41DecoderLayer],
+    hidden: int,
+    intermediate: int,
+) -> dict[int, LayerWeights]:
+    """Replace native shared projections after loading, before the first Recv."""
+    result: dict[int, LayerWeights] = {}
+    for layer in layers:
+        if layer.layer_idx in result:
+            raise ValueError("Mega requires unique model layer IDs")
+        shared = layer.mlp.shared_experts
+        if shared is None:
+            raise ValueError("Mega Attention requires a shared expert on every layer")
+        first, second = shared.gate_up_proj, shared.down_proj
+        weights = convert_shared_weights(
+            first.weight.detach().transpose(0, 1),
+            second.weight.detach().transpose(0, 1),
+            first.weight_scale.detach().view(torch.uint8).transpose(0, 1),
+            second.weight_scale.detach().view(torch.uint8).transpose(0, 1),
+            hidden=hidden,
+            intermediate=intermediate,
+        )
+        first.weight.data, first.weight_scale.data = weights[0]
+        second.weight.data, second.weight_scale.data = weights[1]
         result[layer.layer_idx] = weights
     return result

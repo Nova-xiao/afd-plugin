@@ -10,14 +10,10 @@ multi-pod entries use model-local Case builders; CI selects 21 existing node
 IDs across ready/merge (11) and weekly (10) gates, while the DSV4.1 watch is a
 manual/periodic gate.
 
-The eight A5 `CAMAsyncMegaAFDConnector` cases require the legacy CANN
-runtime at `b5454a3a`. The [standalone DG operators](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
-have no framework E2E entry yet. The legacy suite has an entry at
-`models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
-See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for its eight-cell
-TP/DBO/FlashComm1 matrix, accuracy checks and reserved-card launch commands.
-These opt-in cases are outside CI. The two TP1 2A2F entries have
-[950DT functional results](../../docs/support.md#ascend-950dt-results).
+The eight A5 `CAMAsyncMegaAFDConnector` cases use the bundled DeepGEMM
+operators on four or eight cards. See the [2A2F and 4A4F matrix](../../docs/npu/MEGA_QUALIFICATION.md#model-e2e-matrix)
+for TP, DBO, FlashComm1 and reservation commands. These opt-in cases
+run outside CI.
 
 For harness architecture, MRV2/Hash probes, Case extension rules, accuracy
 invariants, and shutdown policies, see the
@@ -225,7 +221,7 @@ Export `AFD_GSM8K_LIMIT=all` locally for a full 1319-sample evaluation.
 
 ## Four-card Ascend 950DT
 
-Run these ten pytest cases and two standalone CLI scenarios serially from
+Run these eight pytest cases and one standalone CLI scenario serially from
 the repository root in Bash. See [installation](../../docs/installation.md#ascend-npu-installation)
 for the runtime and [950DT results](../../docs/support.md#ascend-950dt-results)
 for checkpoint revisions, scores and shutdown limits. Use a prepared
@@ -234,15 +230,11 @@ DeepSeek-V2-Lite and DeepSeek-V4-Flash directories.
 
 This example assumes assigned physical IDs `0,1,2,3`. The first two are
 Attention and the third is the only FFN in 2A1F. Match the assignment in
-both the device list and CLI role lists. Set `BOOKING` to the allocation
-ID and `RESERVED` to its comma-separated physical IDs. Follow the
-[Mega reservation procedure](../../docs/npu/MEGA_QUALIFICATION.md#environment-and-shared-machine-reservation)
-for the shared communication domain. A four-device functional run alone
-cannot establish fabric isolation or performance.
+both the device list and CLI role lists. Reserve the assigned cards before starting the tests.
 
 ```bash
 set -euo pipefail
-: "${V2:?}" "${V4:?}" "${BOOKING:?}" "${RESERVED:?}"
+: "${V2:?}" "${V4:?}"
 export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3 HCCL_IF_IP=127.0.0.1
 export AFD_E2E_API_PORT_BASE=19380 AFD_E2E_AFD_PORT=6456
 export AFD_NPU_E2E_STARTUP_TIMEOUT=1800
@@ -274,29 +266,11 @@ v4tests=tests/e2e/models/deepseek_v4_flash
 id=afd-dsv4-flash-sync-camp2p-2a2f
 "${pytest_cmd[@]}" --basetemp "$out/$id" --junitxml "$out/$id.xml" \
   "$v4tests/test_sync_camp2p_npu.py::test_deepseek_v4_flash_sync_camp2p[$id]"
-
-guard=(python -m tests.npu.mega_device_guard --devices "$AFD_E2E_DEVICES"
-  --reserve "$RESERVED" --reservation "$BOOKING" --timeout-seconds 10100)
-(
-  export VLLM_WORKER_MULTIPROC_METHOD=spawn AFD_FORCE_SPAWN_MULTIPROCESSING=1
-  export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=512 LCCL_BUFFER_SIZE=1024
-  export HCCL_EXEC_TIMEOUT=1800 HCCL_CONNECT_TIMEOUT=1800 VLLM_RPC_TIMEOUT=3600000
-  export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True AFD_FORCE_BALANCED_TOPK_IDS=0
-  id=afd-dsv4-flash-mega-eager-2a2f
-  "${guard[@]}" --output "$out/$id-guard" -- "${runner[@]}" --model "$V4" \
-    --scenario "$id" --completion-output-path "$out/completions.json"
-)
-for id in mega-2a2f-tp1 mega-2a2f-tp1-dbo; do
-  "${guard[@]}" --output "$out/$id-guard" -- "${pytest_cmd[@]}" \
-    --basetemp "$out/$id" --junitxml "$out/$id.xml" \
-    "$v4tests/test_mega_npu.py::test_deepseek_v4_flash_mega[$id]"
-done
 ```
 
 The V4-Flash 2A2F profiles use a 512 MiB global HCCL buffer and FP8
 indexer cache. A larger global buffer competed with expert weights on two
-FFN ranks. Inspect each test report, both CLI outputs, Mega `reservation.json`
-and `command.log`. Require no skips, no remaining workers, idle devices and
+FFN ranks. Inspect each test report, the CLI output and service logs. Require no skips, no remaining workers, idle devices and
 released ports between runs. Report internal forced exits separately.
 The commands above use the standard case sizes. For a separate
 1,319-question accuracy run, use `export AFD_GSM8K_LIMIT=all` after

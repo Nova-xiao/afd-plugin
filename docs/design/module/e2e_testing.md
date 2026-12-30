@@ -366,9 +366,9 @@ pytest and both CLI lists pending [issue #802](https://github.com/vllm-project/a
 
 The [four-card 950DT selection](../../../tests/e2e/README.md#four-card-ascend-950dt)
 adds local coverage beyond the four-case NPU gate. It runs seven V2-Lite
-pytest IDs, one V4-Flash sync graph ID and two Mega TP1 IDs. The standalone
-V2-Lite eager DBO and V4-Flash eager Mega CLI scenarios are additional
-runs. On NPU, split V2-Lite graph cases reserve MLA prefill headroom by
+pytest IDs, one V4-Flash sync graph ID and the V2-Lite eager DBO CLI.
+Async Mega has two four-card cases and six eight-card cases. The V4-Flash
+eager Mega CLI accepts either topology. On NPU, split V2-Lite graph cases reserve MLA prefill headroom by
 setting Attention memory utilization to `0.85`. V4-Flash 2A2F uses 512 MiB
 global HCCL buffers and the A5 FP8 indexer cache.
 

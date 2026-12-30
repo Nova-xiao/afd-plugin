@@ -609,6 +609,17 @@ class AFDDeepseekV41ForCausalLM(
 
         return AFDDeepseekV41ModelState
 
+    def get_mega_shared_weights(self) -> dict[int, "LayerWeights"]:
+        from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+            extract_mega_shared_weights,
+        )
+
+        return extract_mega_shared_weights(
+            self.model.layers,
+            self.config.hidden_size,
+            self.config.moe_intermediate_size,
+        )
+
     def get_mega_expert_weights(self, rank: int) -> dict[int, "LayerWeights"]:
         from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
             extract_mega_expert_weights,

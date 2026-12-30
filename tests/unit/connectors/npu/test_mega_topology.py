@@ -20,7 +20,7 @@ from afd_plugin.validation import (
     is_v41_mega_attention,
     validate_npu_model_runner_v2_config,
 )
-from tests.unit.fakes.vllm_config import npu_async_cam_target_graph_config
+from tests.unit.fakes.vllm_config import npu_vllm_config
 
 
 @pytest.fixture
@@ -57,20 +57,17 @@ def validate(monkeypatch):
 @pytest.mark.parametrize(
     "a,f,role,dp,valid",
     [
+        (4, 4, "ffn", 4, True),
+        (4, 4, "attention", 4, True),
+        (4, 4, "attention", 2, False),
+        (4, 4, "ffn", 2, False),
         (2, 2, "ffn", 2, True),
-        (6, 2, "attention", 3, False),
-        (6, 4, "ffn", 2, False),
-        (1, 1, "attention", 1, True),
-        (3, 2, "attention", 3, True),
-        (3, 2, "ffn", 2, True),
-        (1, 4, "ffn", 4, True),
-        (3, 2, "attention", 2, False),
-        (2, 3, "ffn", 3, False),
-        (0, 1, "ffn", 1, False),
-        (1, 0, "attention", 1, False),
-        (63, 1, "ffn", 1, True),
-        (64, 1, "ffn", 1, False),
-        (768, 1, "ffn", 1, False),
+        (2, 2, "attention", 2, True),
+        (2, 2, "attention", 1, False),
+        (2, 2, "ffn", 4, False),
+        (1, 1, "attention", 1, False),
+        (4, 2, "attention", 4, False),
+        (2, 4, "ffn", 4, False),
     ],
 )
 @pytest.mark.parametrize("tp, pcp", [(1, 1), (2, 1), (1, 2)])
@@ -112,14 +109,9 @@ def test_role_sizes_and_tiling_limits(validate, a, f, role, dp, valid, tp, pcp):
         compute_gate_on_attention=True,
     )
     if tp == 2 or pcp == 2:
-        valid = (
-            a > 0
-            and f > 0
-            and 256 % f == 0
-            and a + f <= 768
-            and (a + f) * (256 // f) <= 16384
-            and (pcp == 1 or role == "attention")
-            and dp * tp * pcp == (a if role == "attention" else f)
+        valid = (a, f, role, dp) in (
+            (4, 4, "attention", 2),
+            (2, 2, "attention", 1),
         )
     if valid:
         validate(config, afd, model)
@@ -150,12 +142,10 @@ def connector_class():
         in {
             "send_attn_output",
             "recv_ffn_output",
-            "_receive",
-            "dp_members",
             "execute_next_experts",
             "close",
             "_wait_device_idle",
-            "_wait_peer_drain",
+            "_finish_window",
         }
     ]
     tree.body = [
@@ -177,56 +167,38 @@ def connector_class():
         "torch": SimpleNamespace(npu=npu),
         "time": SimpleNamespace(sleep=lambda _: None, monotonic=lambda: next(clock)),
         "POLL_SECONDS": 0,
-        "dbo_enabled": lambda: False,
-        "dbo_maybe_run_recv_hook": lambda: None,
-        "dbo_register_recv_hook": lambda _hook: None,
     }
     exec(compile(tree, str(path), "exec"), ns)
     return ns[cls.name], npu
 
 
-def test_both_ubatches_share_one_window_and_one_sequence_ring(connector_class):
+def test_empty_shards_publish_independent_layer_tickets(connector_class):
     connector, _ = connector_class
-    tensor = SimpleNamespace()
-    tensor.contiguous = tensor.int = tensor.float = lambda: tensor
-
-    def dispatch(hidden, ids, weights, buffer, members, sequence, *, layer_index):
-        assert layer_index == 1
-        return buffer, members, sequence
-
-    def combine(ticket, buffer):
-        assert ticket[0] == buffer
-        return ticket
-
-    for i in range(6):
-        rank = connector()
-        rank.role_rank, rank.attn_ranks_per_dp = i, 2
-        rank.layer_slots = {2: 0, 7: 1}
-        rank.num_ubatches = 2
-        rank.ubatch_tickets = [None, None]
-        rank.ubatch_outputs = [None, None]
-        rank._recv_locks = [threading.Lock(), threading.Lock()]
-        rank._send_lock = threading.Lock()
-        rank.ops = SimpleNamespace(
-            atten_send=dispatch,
-            atten_recv=combine,
-            split_sequence=lambda value: (value - 1) % 32 + 1,
-        )
-        rank.lane = SimpleNamespace(buffer=0, sequence=32)
-        for stage in (0, 1):
-            ctx = SimpleNamespace(
-                metadata=SimpleNamespace(stage_idx=stage, layer_idx=7)
-            )
-            rank.send_attn_output(tensor, ctx, topk_ids=tensor, topk_weights=tensor)
-            with pytest.raises(RuntimeError, match="outstanding"):
-                rank.send_attn_output(tensor, ctx, topk_ids=tensor, topk_weights=tensor)
-        start = i // 2 * 2
-        members = [start, start + 1]
-        assert rank.recv_ffn_output(tensor, 1) == (0, members, 2)
-        assert rank.recv_ffn_output(tensor, 1) == (0, members, 2)
-        assert rank.recv_ffn_output(tensor, 0) == (0, members, 1)
-        with pytest.raises(RuntimeError, match="Unexpected Mega Attention ubatch"):
-            rank.recv_ffn_output(tensor, 2)
+    rank = connector()
+    rank.layer_slots = {2: 0, 7: 1}
+    rank.num_ubatches = 2
+    rank.ubatch_tickets = [None, None]
+    acquired = []
+    rank.lane = SimpleNamespace(
+        buffer=SimpleNamespace(acquire=lambda slot, rows: acquired.append((slot, rows)))
+    )
+    rank.ops = SimpleNamespace(
+        async_attn_send=lambda buffer, slot, layer: (slot, layer),
+        async_attn_recv=lambda buffer, ticket: ticket,
+    )
+    empty = SimpleNamespace(shape=(0, 4096))
+    for stage in (0, 1):
+        ctx = SimpleNamespace(metadata=SimpleNamespace(stage_idx=stage, layer_idx=7))
+        rank.send_attn_output(empty, ctx)
+        with pytest.raises(RuntimeError, match="outstanding"):
+            rank.send_attn_output(empty, ctx)
+    assert acquired == [(0, 0), (1, 0)]
+    assert rank.recv_ffn_output(ubatch_idx=1) == (1, 1)
+    with pytest.raises(RuntimeError, match="matching ubatch ticket"):
+        rank.recv_ffn_output(ubatch_idx=1)
+    assert rank.recv_ffn_output(ubatch_idx=0) == (0, 1)
+    with pytest.raises(RuntimeError, match="Unexpected Mega Attention ubatch"):
+        rank.recv_ffn_output(ubatch_idx=2)
 
 
 def test_ffn_keeps_up_to_eight_calls_on_one_stream(connector_class):
@@ -250,14 +222,13 @@ def test_ffn_keeps_up_to_eight_calls_on_one_stream(connector_class):
     rank = connector()
     rank._step_lock = threading.Lock()
     rank._closed = False
-    rank.layered_weights = (("layer7", "layer8"),) * 4
     calls = []
-    rank.ops = SimpleNamespace(mega_ffn=lambda *args: calls.append(args))
+    rank.ops = SimpleNamespace(async_mega_ffn=lambda *args: calls.append(args))
     rank.lane = SimpleNamespace(buffer="window", stream="s0", completions=deque())
 
     for _ in range(9):
         rank.execute_next_experts()
-    assert calls == [(*rank.layered_weights, "window")] * 8
+    assert calls == [("window",)] * 8
 
     # Release one slot at a time, including reused slots on the second lap.
     for index in range(16):
@@ -271,12 +242,12 @@ class _ShutdownStore:
     """Deterministic transport: missing peers fail the explicitly bounded wait."""
 
     def __init__(self, peers=(), disconnected=False):
-        self.messages = {f"drained/{rank}": "1" for rank in peers}
+        self.messages = {f"finished/{rank}": "1" for rank in peers}
         self.disconnected = disconnected
         self.waited = []
 
     def set_timeout(self, timeout):
-        assert 0 < timeout.total_seconds() <= 5
+        self.timeout = timeout
 
     def set(self, key, value):
         if self.disconnected:
@@ -308,11 +279,20 @@ def closing_connector(connector_class):
         connector.layer_ids = [0]
         connector.layer_slots = {0: 0}
         connector.layered_weights = (["weights"],)
+
+        def finish():
+            # Mirror the operator barrier after the device-side close.
+            if rank == 0:
+                assert store.messages["drained/0"] == "1"
+            store.set(f"finished/{rank}", "1")
+            store.wait(["finished/0", "finished/1"], store.timeout)
+            released.append("window")
+
         connector.lane = SimpleNamespace(
             stream=SimpleNamespace(
                 record_event=lambda: SimpleNamespace(query=lambda: device_done)
             ),
-            buffer=SimpleNamespace(destroy=lambda: released.append("window")),
+            buffer=SimpleNamespace(union_store=store, finish=finish, slots=[]),
             group=SimpleNamespace(destroy=lambda: released.append("group")),
         )
         return connector, released
@@ -333,8 +313,8 @@ def test_close_retains_resources_when_peer_cannot_acknowledge(
     assert released == []
     assert connector.layered_weights == (["weights"],)
     if not disconnected:
-        assert store.messages == {"drained/0": "1"}
-        assert store.waited == [["drained/0", "drained/1"]]
+        assert store.messages == {"drained/0": "1", "finished/0": "1"}
+        assert store.waited == [["finished/0", "finished/1"]]
 
 
 def test_failed_local_drain_leaves_peer_wait_bounded(closing_connector):
@@ -347,7 +327,7 @@ def test_failed_local_drain_leaves_peer_wait_bounded(closing_connector):
     with pytest.raises(RuntimeError, match="peers did not confirm shutdown"):
         drained.close()
     assert failed_released == drained_released == []
-    assert store.messages == {"drained/0": "1"}
+    assert store.messages == {"drained/0": "1", "finished/0": "1"}
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -356,8 +336,8 @@ def test_close_releases_only_after_all_ranks_acknowledge(closing_connector, rank
     connector, released = closing_connector(store, rank=rank)
     connector.close()
     connector.close()  # Already closed: no second destruction or handshake.
-    assert store.messages == {"drained/0": "1", "drained/1": "1"}
-    assert store.waited == [["drained/0", "drained/1"]]
+    assert store.messages.keys() >= {"finished/0", "finished/1"}
+    assert store.waited == [["finished/0", "finished/1"]]
     if rank == 0:
         # An early Attention rank must cover the other producers' drain.
         assert 30 < store.wait_seconds <= 45
@@ -366,23 +346,27 @@ def test_close_releases_only_after_all_ranks_acknowledge(closing_connector, rank
     assert released == ["window", "group"]
 
 
-@pytest.mark.parametrize("dp_size,tp_size", [(1, 1), (1, 2), (2, 2)])
-def test_mega_eager_dbo_admits_attention_topology(monkeypatch, dp_size, tp_size):
+@pytest.mark.parametrize("dp_size,tp_size", [(2, 1), (1, 2), (4, 1), (2, 2), (1, 4)])
+def test_mega_eager_dbo_admits_symmetric_attention(monkeypatch, dp_size, tp_size):
     model_utils = ModuleType("afd_plugin.model_executor.models.model_utils")
     monkeypatch.setattr(
         model_utils, "has_afd_model_registration", lambda config: True, raising=False
     )
     monkeypatch.setitem(sys.modules, model_utils.__name__, model_utils)
-    config = npu_async_cam_target_graph_config(
+    config = npu_vllm_config(
+        connector=MEGA_CONNECTOR,
+        async_dp=True,
+        compute_gate_on_attention=True,
+        num_attention_ranks=dp_size * tp_size,
+        num_ffn_ranks=dp_size * tp_size,
         data_parallel_size=dp_size,
         tensor_parallel_size=tp_size,
-        num_attention_ranks=dp_size * tp_size,
+        extra_config={"attn_ranks_per_dp": tp_size},
+        enable_dbo=True,
+        use_ubatching=True,
+        num_ubatches=2,
     )
-    config.additional_config["afd"]["connector"] = "CAMAsyncMegaAFDConnector"
-    config.model_config.enforce_eager = True
-    config.parallel_config.enable_dbo = True
-    config.parallel_config.use_ubatching = True
-    config.parallel_config.num_ubatches = 2
+    config.model_config.hf_text_config.model_type = "deepseek_v4"
     validate_npu_model_runner_v2_config(
         config, expected_role="attention", device_type="npu"
     )

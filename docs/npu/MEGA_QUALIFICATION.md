@@ -153,23 +153,16 @@ route weights before the second MXFP8 quantization. Performance preflight
 checks up to 32 rows per A by default. Reported event times include peer
 waits and exclude input packing, CPU checks, preflight and warmup.
 
-## Legacy CANN qualification
-
-The following service cases, guard and historical results apply to upstream
-[`b5454a3a`](https://github.com/vllm-project/afd-plugin/blob/b5454a3a36349a5e0b781eea2f7fc7fd1e6cff93/docs/npu/MEGA_QUALIFICATION.md).
-The DeepGEMM model connector is pending.
-
 ## Environment and shared-machine reservation
 
-For legacy model E2E only, follow the
-[upstream reservation procedure](https://github.com/vllm-project/afd-plugin/blob/b5454a3a36349a5e0b781eea2f7fc7fd1e6cff93/docs/npu/MEGA_QUALIFICATION.md#environment-and-shared-machine-reservation).
-The standalone DeepGEMM commands above run directly with `torchrun`.
+Reserve all participating cards with the site scheduler or team before using the
+guard. The guard checks process ownership on Linux and records the reservation.
+Use a fresh output path for each run. Set the same transport variables on both
+roles as in the [connector guide](CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#build-and-operator-dependencies).
 
 ## Model E2E matrix
 
-For the [four-card functional run](../../tests/e2e/README.md#four-card-ascend-950dt),
-run each deployment under a fresh guard. For a persistent service template, use the
-[4A4F deployment recipe](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md).
+For an interactive service use the [4A4F deployment recipe](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md).
 The pytest entry below starts and cleans up its own services.
 
 ```bash
@@ -177,16 +170,21 @@ export AFD_E2E_BACKEND=npu
 export AFD_NPU_E2E_MODEL=/models/DeepSeek-V4-Flash
 
 python -m tests.npu.mega_device_guard \
-  --devices 0,1,2,3 --reserve 0,1,2,3,4,5,6,7 \
+  --devices 0,1,2,3,4,5,6,7 --reserve 0,1,2,3,4,5,6,7 \
   --reservation TEAM-20261201-PM --timeout-seconds 28800 \
   --output results/mega-e2e-reservation \
   -- python -m pytest -q -s \
-  'tests/e2e/models/deepseek_v4_flash/test_mega_npu.py::test_deepseek_v4_flash_mega[mega-2a2f-tp1-dbo]' \
+  'tests/e2e/models/deepseek_v4_flash/test_mega_npu.py::test_deepseek_v4_flash_mega[mega-4a4f-tp1-dbo]' \
   --basetemp=results/mega-e2e-artifacts
 ```
 
 Use a fresh `--basetemp`: pytest clears it at startup. Select one case per
-reservation. 4A4F cases require eight visible devices.
+reservation. For 2A2F, set both `--devices` and `--reserve` to `0,1,2,3`
+on a four-card allocation and select a 2A2F ID. For example, use
+`mega-2a2f-tp1-dbo` with Attention on 0,1 and FFN on 2,3. Use the
+full reserved set for `--reserve` when it is larger than the device list.
+The four-card cases set `HCCL_BUFFSIZE=512` to leave room for EP2 weights.
+4A4F cases require eight visible devices and retain `HCCL_BUFFSIZE=4096`.
 
 | IDs | Layout and switches |
 | --- | --- |
@@ -207,7 +205,7 @@ exactly eight copies of the sum separated by single spaces and finish with
 `stop`. An extra equation or explanation fails the check. DBO cases require actual completed two-stage Attention execution
 through the existing MRV2 probe during concurrent/prefill phases. Startup
 exercises profile initialization; repeated live layers exercise layer selection
-and sequence reuse. Prolonged serving remains a separate soak qualification.
+and slot reuse. Prolonged serving remains a separate soak qualification.
 
 The default benchmark uses 64 random requests, seed 603, 4096 input tokens,
 one output token and RPS 3. Overriding the count, rate or dataset via
@@ -233,7 +231,9 @@ topology. No unmeasured performance acceptance ratio is imposed.
 
 ## Evidence status
 
-On the [current four-card stack](../support.md#ascend-950dt-results), both
+The two 2A2F and six 4A4F cases require A5 verification with DeepGEMM.
+
+On the [legacy CANN four-card stack](../support.md#ascend-950dt-results), both
 `mega-2a2f-tp1` and `mega-2a2f-tp1-dbo` passed all five phases and graceful
 shutdown. The DBO run recorded 18 two-stage steps on each Attention rank
 in each concurrent decode round and 33 per rank during prefill. The guard
@@ -242,7 +242,7 @@ processes or telemetry errors. Final device process lists were empty and
 no owned workers remained alive. Whole-domain exclusivity was not established,
 so these results do not qualify performance.
 
-The other six model cells, standalone operator precision, matched timing
+Standalone operator precision, matched timing
 and long-duration soak still need device evidence. The Linux ARM64 runner
 suite passed all 79 tests on this stack. Record the AFD commit, runtime,
 checkpoint, command, reservation and raw results for each run.

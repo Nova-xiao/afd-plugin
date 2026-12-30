@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Target and draft contexts publish independent AFD transaction metadata."""
+"""Ascend V2 model loading and target/draft AFD transaction contracts."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -15,6 +15,7 @@ from vllm.v1.worker.dp_utils import should_skip_dp_coordination  # noqa: E402
 
 from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (  # noqa: E402
     AFDNPUAttentionModelRunnerV2,
+    NPUModelRunnerV2,
 )
 from tests.unit.fakes.vllm_config import npu_vllm_config  # noqa: E402
 
@@ -30,6 +31,29 @@ def metadata_runner():
     runner._afd_transaction_counter = 0
     runner._is_warmup = runner._afd_is_profile = False
     return runner
+
+
+@pytest.mark.parametrize("needs_model", [False, True])
+def test_load_initializes_connector_after_native_weights(
+    metadata_runner, monkeypatch, needs_model
+):
+    runner = metadata_runner
+    model = object()
+    events = []
+
+    def load(self, *args, **kwargs):
+        events.append("load")
+        self.model = model
+
+    monkeypatch.setattr(NPUModelRunnerV2, "load_model", load)
+    monkeypatch.setattr(runner, "get_model", lambda: runner.model)
+    runner.connector.is_initialized = False
+    runner.connector.init_afd_connector = lambda: events.append("default")
+    if needs_model:
+        runner.connector.init_from_attention_model = events.append
+
+    runner.load_model()
+    assert events == ["load", model if needs_model else "default"]
 
 
 def _context(num_tokens):

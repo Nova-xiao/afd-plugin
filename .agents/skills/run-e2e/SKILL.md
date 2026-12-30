@@ -1,6 +1,6 @@
 ---
 name: run-e2e
-description: Use when the user asks to run, validate, or diagnose the AFD plugin's DeepSeek-V2-Lite GPU/NPU, Qwen3 MoE GPU, Qwen3.6 MoE CUDA (through the Qwen3.5/3.6 adapter family), Gemma 4 MoE CUDA, or four-card Ascend 950DT DeepSeek-V4-Flash end-to-end tests, including PR-gate E2E, GSM8K-7 accuracy, graph, eager, DBO, or 2A2F scenarios.
+description: Use when the user asks to run, validate, or diagnose the AFD plugin's DeepSeek-V2-Lite GPU/NPU, Qwen3 MoE GPU, Qwen3.6 MoE CUDA (through the Qwen3.5/3.6 adapter family), Gemma 4 MoE CUDA, or Ascend 950DT DeepSeek-V4-Flash end-to-end tests, including PR-gate E2E, GSM8K-7 accuracy, graph, eager, DBO, sync 2A2F or Async Mega 4A4F scenarios.
 ---
 
 # Run AFD E2E Tests
@@ -15,16 +15,20 @@ Run one of the model suites:
   evidence for the Qwen3.5/3.6 adapter family)
 - `tests/e2e/models/gemma4/test_gemma4.py` on CUDA (text-only Gemma 4
   26B-A4B; DeepEP M2N on the standalone FFN service only)
+- `tests/e2e/models/deepseek_v4_flash/test_mega_npu.py` on four or eight Ascend 950 cards
 
-The following Mega model cases require the legacy CANN checkout at `b5454a3a`.
-This branch only provides standalone DeepGEMM operators for Async Mega.
-For a complete **four-card 950DT** request on that checkout, follow the
-[serial E2E commands](../../../tests/e2e/README.md#four-card-ascend-950dt)
-and [Mega reservation procedure](../../../docs/npu/MEGA_QUALIFICATION.md#environment-and-shared-machine-reservation).
-Use seven V2-Lite pytest IDs, V4-Flash sync 2A2F, both Mega 2A2F TP1
-pytest IDs, and the two separate CLI scenarios `afd-eager-dbo-2a2f` and
-`afd-dsv4-flash-mega-eager-2a2f`. Run all three Mega entries under the
-device guard. Keep the four-case V2-Lite gate for requests limited to that gate.
+For the **four-card 950DT** suite, follow the
+[serial E2E commands](../../../tests/e2e/README.md#four-card-ascend-950dt).
+Run seven V2-Lite pytest cases, V4-Flash sync 2A2F and the V2-Lite CLI
+scenario `afd-eager-dbo-2a2f`. Keep the four-case V2-Lite gate for requests
+limited to that gate.
+
+For **Async Mega 2A2F and 4A4F**, use the bundled DeepGEMM operators and the
+[four- and eight-card matrix](../../../docs/npu/MEGA_QUALIFICATION.md#model-e2e-matrix).
+Run one case per reservation under `tests.npu.mega_device_guard`. A full
+matrix covers two 2A2F TP1 cases with DBO off/on and six 4A4F cases across
+TP1, TP2, DBO and FlashComm1. The separate eager CLI accepts
+`afd-dsv4-flash-mega-eager-2a2f` and `afd-dsv4-flash-mega-eager-4a4f`.
 
 To split a scenario's ranks across multiple pods/nodes on a Kubernetes
 cluster instead of running single-process, see
@@ -63,7 +67,7 @@ capture work and empty second microbatches do not qualify.
 Pure eager and native baseline cases do not load the probe,
 and performance comparisons omit it. No per-step logging or runner identity
 checks are used. On Ascend, verify the per-rank live counters on both
-roles for V2-Lite graph and DBO. For Mega DBO verify both Attention ranks
+roles for V2-Lite graph and DBO. For Mega DBO verify every Attention rank
 during the concurrent decode phases and prefill. The fused FFN uses one lane.
 
 DeepSeek 2A2F cases use 2 Attention ranks and 2 FFN ranks.
@@ -124,7 +128,7 @@ export AFD_E2E_DEVICES=0,1,2,3
 # Optional: export AFD_GPU_E2E_VLLM_BIN=/path/to/vllm
 ~~~
 
-For NPU:
+For NPU (four-card suite):
 
 ~~~bash
 export HF_HOME=/path/to/huggingface
@@ -134,6 +138,10 @@ export AFD_E2E_DEVICES=0,1,2,3
 # export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V2-Lite
 # Optional: export AFD_NPU_E2E_VLLM_BIN=/path/to/vllm
 ~~~
+
+For Async Mega, pass four or eight assigned IDs to the device guard. It sets
+`AFD_E2E_DEVICES` for the child process. The first half runs Attention
+and the second half runs FFN.
 
 Device order defines roles: DeepSeek DP2 cases use the first two devices
 for Attention DP2/TP1 and the last two for FFN DP2/TP1/EP2. The P2P TP2 cases
@@ -234,10 +242,14 @@ On cancellation, forward SIGTERM and allow over 90 seconds for cleanup.
 
 ### 5. Report
 
-For the four-card 950DT selection report 10 pytest and two CLI outcomes,
+For the four-card 950DT selection report eight pytest and one CLI outcome,
 the sample counts, live graph and DBO evidence, port and device cleanup,
 and any forced worker exits. Distinguish default-size E2E from a separate
 full GSM8K run (`export AFD_GSM8K_LIMIT=all` on this revision).
+
+For Async Mega, report decode, GSM8K, prefill and DBO evidence per selected
+case. Report graceful shutdown and device release separately. A forced or
+abnormal exit fails qualification even if all requests completed.
 
 Success means all selected cases pass with zero skips: eleven for the GPU
 DeepSeek gate; four for the NPU DeepSeek gate or GPU Qwen3 MoE suite;
@@ -258,7 +270,7 @@ actionable error, and cleanup status. Any skip is a gate failure.
 | Variable | Backend | Required |
 |---|---|---|
 | AFD_E2E_BACKEND | both | yes: gpu or npu |
-| AFD_E2E_DEVICES | both | yes: four unique IDs for the default suite |
+| AFD_E2E_DEVICES | both | four unique IDs for the default suite, four or eight set by the guard for Async Mega |
 | AFD_GPU_E2E_MODEL | GPU | no; downloads the selected suite's model when unset |
 | AFD_GPU_E2E_VLLM_BIN | GPU | no; defaults to vllm |
 | AFD_NPU_E2E_MODEL | NPU | V4-Flash requires a local path. V2-Lite can download its checkpoint if the variable is unset. |

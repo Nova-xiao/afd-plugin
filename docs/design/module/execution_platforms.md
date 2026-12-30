@@ -386,9 +386,9 @@ target topology.
 For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see
 [communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
 
-The original single-window `CAMAsyncMegaAFDConnector` at `b5454a3a` used
-the A5 CANN vendor package. The new extension exposes the DeepGEMM operator
-API only. Connector integration is pending.
+`CAMAsyncMegaAFDConnector` loads the bundled DeepGEMM API after model load.
+The host derives the window layout and JIT geometry from the checkpoint.
+The two Attention slots share one ordered FFN submission stream per owner.
 
 ### NPU profiling
 

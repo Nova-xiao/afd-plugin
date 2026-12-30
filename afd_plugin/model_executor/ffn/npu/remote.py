@@ -299,15 +299,10 @@ class AFDAsyncMegaMoERunner(AFDRemoteMoERunner):
             topk_weights=payload.topk_weights,
             topk_ids=payload.topk_ids,
         )
-        shared = (
-            shared_experts(hidden_states)
-            if shared_experts is not None and hidden_states.shape[0]
-            else None
-        )
+        # Recv computes the shared expert from this slot's MXFP8 input and
+        # adds routed replies. The next ubatch may publish before this Recv.
         maybe_apply_dbo_yield(hidden_states, role="attention")
-        output = receive()
-        output = restore_cam_dispatch_output(output, payload.layout)
-        return output if shared is None else output + shared
+        return restore_cam_dispatch_output(receive(), payload.layout)
 
     def _prepare_dispatch(
         self,

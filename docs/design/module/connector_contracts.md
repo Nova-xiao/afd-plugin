@@ -113,7 +113,7 @@ Unknown fields fail in the selected connector parser.
 | `DeepEPM2NAFDConnector` | `transport` (default `afdep`, `nccl` or `nixl_afd`, see [`transport.py`](../../../afd_plugin/connectors/gpu/deepep_m2n/transport.py)), `capacity_tokens_per_rank`, `num_lanes`, `bucket_granularity`, `cpu_sync_min_tokens`, `num_sms`, `num_qps`, `expert_num_sms`, `combine_sm_handoff`, `cpu_timeout_s`, `gpu_timeout_s`, and a nested `network` mapping (`gin`, `hybrid`, `rdma_traffic_class`). All are optional; see the [DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#connector_extra_config) for defaults. |
 | `CAMP2pAFDConnector` | `core_num`, optional `attn_core_num` / `ffn_core_num`, `compute_gate_on_attention`, `quant_mode`, and optional positive `hccl_buffer_size`. Core counts must be positive. Gate placement follows the common `afd.compute_gate_on_attention` field; the connector-local copy is kept for compatibility and does not select the mode. `true` requires DeepSeek-V4 at TP=1; DBO/ubatching also needs Attention DP > 1 with exactly two microbatches. `quant_mode` accepts `0` (BF16 activation) and `4` (E4M3 activation with its E8M0 MX scale); `4` additionally requires the common gate field to be `true`, equal Attention and FFN rank counts between 1 and 32 per side, at least three AIV cores, and an `a2e` operator whose schema takes `x_scale` and `quant_mode`. |
 | `CAMAsyncAFDConnector` | `dynamicQuant`, `ffn_mega_moe`, `attn_ranks_per_dp`, and optional positive `hccl_buffer_size`. Attention microbatching uses native DBO configuration. |
-| `CAMAsyncMegaAFDConnector` | Optional `attn_ranks_per_dp` (number of Attention ranks per DP replica, TP x PCP). Experimental Ascend A5 eager connector; requires `async_dp=true`, `compute_gate_on_attention=true`, and `enable_fused_mc2=0`. |
+| `CAMAsyncMegaAFDConnector` | Optional `attn_ranks_per_dp` (number of Attention ranks per DP replica, TP x PCP). Experimental Ascend A5 2A2F or 4A4F eager connector; requires `async_dp=true`, `compute_gate_on_attention=true`, and `enable_fused_mc2=0`. |
 
 The common `afd_process_group_timeout_s` defaults to 120 seconds and controls
 AFD rendezvous. `hccl_buffer_size` sizes connector-owned HCCL domains in MB;
@@ -345,24 +345,23 @@ metadata is present.
 | CUDA DeepEP M2N | AFD process group, a CPU bootstrap group for the handshake, a CPU transport group when the physical rank order differs from the role order, the connector's NCCL control group, and per lane an afdEP-comm transport buffer with compiled dispatch/combine kernels per bucket (`afdep`), a vLLM `PyNcclCommunicator` over the role world (`nccl`), or a NIXL AFD `ElasticBuffer` (`nixl_afd`). | FFN-first role ordering, any `A/F`, `num_experts % F == 0`, FFN TP 1. With `afdep` and `nixl_afd`, every NVLink domain must hold the same number of ranks, and either the FFN ranks fill the first domains (afdEP-comm FFN prefix) or every domain holds the same number of FFN ranks (afdEP-comm per-domain mode); the transport sees the ranks domain by domain, FFN first in each. With `nccl`, any placement; the lanes see the role world and the FFN receives token-major rows. The startup handshake checks payload format, model shapes, lanes, network settings, the transport's GPU generation (SM90+ for `afdep` and `nixl_afd`, SM80+ for `nccl`), and the FFN expert deployment on every rank before buffers are allocated. Before any communicator exists, `nccl` also gathers every rank's PyNCCL availability and whether its allocator runs with `expandable_segments:True`; a rank that cannot run the transport then fails its peers instead of leaving them blocked. |
 | Ascend CAMP2P | AFD process group, one HCCL communication group per ubatch, FFN HCCL state, Gloo metadata group, custom-op state and transfer handles. | FFN-first ordering and `A >= F`; group construction derives each FFN/Attention mapping. |
 | Ascend CAM async | Attention-first HCCL group, plugin-owned routed-only CAM operator state, per-stage pending Attention payload queues, and connector work-item state. | Role ranks map into a combined Attention-first world; Compact metadata determines the actual layer and expert interval; counts.sum() gives this chunk’s routed token count. |
-| Ascend Async Mega | One shared window and HCCL group per rank, Attention tickets and one fused FFN queue. | Attention-first ordering, static experts, sequential claims across microbatches. |
+| Ascend Async Mega | One shared window and HCCL group per rank, two Attention slots and one fused FFN queue. | Attention-first ordering, static experts, sequential claims across microbatches. |
 
 ### Ascend 950 Async Mega shutdown
 
-The Attention rank rejects a close with an outstanding receive. Once the
-device is idle it publishes `drained/<world_rank>`. FFN keeps its daemon
+The Attention rank rejects a close with an acquired slot or an outstanding
+ticket. Recv consumes its ticket on submission. Before publishing
+`drained/<world_rank>`, Attention waits for the last device event on every
+used slot, including work queued on a different DBO stream. A timeout keeps
+the window registered and the drain flag unset. FFN keeps its daemon
 active until every Attention rank has published. A failed wait is final,
 including on a repeated stop request.
 
-The FFN host then sets a stop word in the first non-Attention slot of its
-local control region. Only the claim leader writes the terminal device
-cursor, after a final sweep of every DP finds no work. An empty route
-can still be pending when Attention finishes. The existing barrier lets all
-cores retire the same unclaimed call and queued calls observe the terminal
-cursor. After the worker joins, device drain and peer acknowledgement
-precede window destruction. A timeout retains the resources. See the
-[Mega guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#architecture-and-protocol)
-for the timeouts and rebuild requirement.
+Each A posts its device close in `AsyncMegaBuffer.finish()`. The FFN
+claim loop checks pending tickets before testing the four close flags.
+After its host loop joins, F drains the stream and enters the same finish
+barrier. The window remains registered until every peer acknowledges.
+See the [Mega guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#architecture-and-protocol).
 
 ### Ascend 910C Async CAM sessions
 

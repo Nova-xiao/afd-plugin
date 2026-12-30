@@ -299,8 +299,8 @@ class AFDNPUFFNWorker(NPUWorker):
             self._ffn_shutdown_event = None
             return
         if isinstance(self.model_runner, MegaNPUFFNModelRunner):
-            # SIGTERM reaches both roles together. Keep the daemon serving
-            # the last decode before waking idle device polls and joining it.
+            # Keep posting until every Attention rank has drained its Recvs.
+            # Attention signals device close separately for already queued calls.
             if event is not None and not event.is_set():
                 self.model_runner.mega_connector.stop_after_attention()
                 event.set()

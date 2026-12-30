@@ -1,13 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Mega Attention-side dispatch payload building.
-
-Mega selects and shards experts on the Attention side on top of its own operator
-protocol. This module keeps the Mega-specific TP token slicing and the UMDK
-padding route-id rule out of the shared CAM layout path. It reuses only that
-module's public payload/layout types; padding lives here so the Mega package
-does not reach into CAM's private helpers.
-"""
+"""Slice Attention tokens for Mega and mask TP padding in the dispatch payload."""
 
 from __future__ import annotations
 
@@ -17,6 +10,9 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layout import (
     CAMDispatchLayout,
     CAMDispatchPayload,
 )
+
+# DeepGEMM Send and Recv skip these routes while TP all-gather keeps equal rows.
+MASKED_EXPERT_ID = -1
 
 
 def plain_tp_layout(
@@ -90,25 +86,22 @@ def build_mega_dispatch_payload(
         hidden_states = hidden_states[rows]
         topk_weights = topk_weights[rows]
         topk_ids = topk_ids[rows]
-        tokens = hidden_states.shape[0]
     padded_tokens = layout.local_tokens
-    padded_ids = _pad_dispatch_rows(topk_ids, padded_tokens)
-    if padded_tokens > tokens:
-        # Each padding route must address a distinct expert slot.
-        padded_ids[tokens:] = torch.arange(
-            topk_ids.shape[1], device=topk_ids.device, dtype=topk_ids.dtype
-        )
     return CAMDispatchPayload(
         hidden_states=_pad_dispatch_rows(hidden_states, padded_tokens),
         topk_weights=_pad_dispatch_rows(topk_weights, padded_tokens),
-        topk_ids=padded_ids,
+        topk_ids=_pad_dispatch_rows(
+            topk_ids, padded_tokens, fill_value=MASKED_EXPERT_ID
+        ),
         router_logits=None,
         layout=layout,
     )
 
 
-def _pad_dispatch_rows(tensor: torch.Tensor, padded_tokens: int) -> torch.Tensor:
-    """Pad the token dimension to the TP slice rounded up to ``tp_size``."""
+def _pad_dispatch_rows(
+    tensor: torch.Tensor, padded_tokens: int, *, fill_value: int = 0
+) -> torch.Tensor:
+    """Pad this TP shard to the common number of rows."""
     current_tokens = int(tensor.shape[0])
     if current_tokens > padded_tokens:
         raise ValueError(
@@ -118,4 +111,4 @@ def _pad_dispatch_rows(tensor: torch.Tensor, padded_tokens: int) -> torch.Tensor
     if current_tokens == padded_tokens:
         return tensor
     padding_shape = (padded_tokens - current_tokens, *tensor.shape[1:])
-    return torch.cat((tensor, tensor.new_zeros(padding_shape)), dim=0)
+    return torch.cat((tensor, tensor.new_full(padding_shape, fill_value)), dim=0)

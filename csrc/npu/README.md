@@ -1,8 +1,7 @@
 # Ascend NPU Custom Ops Build
 
 Ascend 950 builds include the [asynchronous DeepGEMM operators](#ascend-950-asynchronous-megamoe)
-and the ACLNN operators used by CAMP2P. The framework port of the
-asynchronous Mega connector is pending.
+for `CAMAsyncMegaAFDConnector` and the ACLNN operators used by CAMP2P.
 
 AFD CAMP2P depends on plugin-owned Ascend custom operators for
 Attention-to-Expert and Expert-to-Attention transfers:

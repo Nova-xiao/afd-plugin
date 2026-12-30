@@ -1,9 +1,5 @@
 # AFD configuration
 
-> **A5 operator migration**  The legacy CANN Async Mega service and its
-> qualification commands apply to the upstream `b5454a3a` checkout. This branch
-> removes that native ABI. Framework integration is pending.
-
 Pass settings through vLLM `--additional-config` under the `afd` key. Omit
 `afd` to disable the plugin. When `--worker-cls` is omitted, AFD selects the
 Attention or FFN worker for CUDA or standard Ascend NPU. Explicit worker paths
@@ -72,7 +68,7 @@ Each guide owns its extra fields, topology rules and launch examples:
 - [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#afd-configuration): NPU;
   requires `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1`.
 - [CAM async Mega (A5)](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#configuration-contract): experimental
-  Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
+  Ascend A5 2A2F or 4A4F. Requires `async_dp=true`, `compute_gate_on_attention=true`, and
   `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.
 
 For native DBO or explicit ubatching, AFD selects
@@ -144,8 +140,8 @@ prefixes:
 
 The [DeepGEMM build](../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
 uses the following environment variables. Apply identical runtime settings
-on every rank before creating the buffer. These are independent of
-the vLLM service configuration.
+on every rank before creating the buffer. Both the standalone harness and the connector use these settings.
+For serving, the Attention token budget divided by TP must fit in one slot.
 
 | Variable | Default | Scope |
 | --- | --- | --- |
@@ -159,7 +155,7 @@ the vLLM service configuration.
 | `AFD_DG_COMBINE_MESH_AIVS`, `AFD_DG_COMBINE_P1_AIVS` | `10`, `6` for URMA | Assign the same 32 cores independently for Combine. |
 | `AFD_DG_SEND_BUCKET` | `1` | Bucket routes by expert for each A slot with at least 5120 input rows. The compiled slot must fit 20-bit route indices and 256 KiB of metadata per AIV. Reduce `AFD_MAX_MBT` at build time or set this flag to `0` for larger layouts. |
 | `AFD_DG_EARLY_REDUCE` | `1` | Reduce completed expert contributions on A while the shared expert runs. |
-| `AFD_DG_FFN_PROFILE` | `0` | Set 1 for FFN diagnostics and supply a 32-word int64 profile tensor per launch. |
+| `AFD_DG_FFN_PROFILE` | `0` | Standalone only. Set 1 for FFN diagnostics and supply a 32-word int64 profile tensor per launch. |
 
 For each URMA direction, setting either AIV count replaces both defaults.
 An omitted count becomes zero. The sum must be at most 32. For three-way

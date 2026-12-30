@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Fixed DSV4 Flash deployment and acceptance parameters.
 
-Two transports are covered: the asynchronous CAM connector, and the
-synchronous CAMP2P connector, which needs no CAM vendor package.
+The asynchronous CAM and Mega connectors and the synchronous CAMP2P
+connector have separate launch profiles.
 """
 
 from __future__ import annotations
@@ -15,7 +15,10 @@ from typing import NamedTuple
 
 DSV4_ASYNC_CAM_SCENARIO = "afd-dsv4-flash-async-cam-dp2tp4-ep8"
 DSV4_ASYNC_CAM_MEGA_SCENARIO = "afd-dsv4-flash-async-cam-pull-mega-dp2tp4-ep8"
-DSV4_MEGA_SCENARIO = "afd-dsv4-flash-mega-eager-2a2f"
+DSV4_MEGA_SCENARIOS = {
+    "afd-dsv4-flash-mega-eager-2a2f": 2,
+    "afd-dsv4-flash-mega-eager-4a4f": 4,
+}
 DSV4_SYNC_CAMP2P_A5_SCENARIO = "afd-dsv4-flash-sync-camp2p-2a2f"
 DSV4_SYNC_CAMP2P_A3_SCENARIO = "afd-dsv4-flash-sync-camp2p-8a8f"
 # Restore A5 MXFP8 4A4F once the bundled A2E supports it (issue #802).
@@ -25,7 +28,7 @@ DSV4_SYNC_CAMP2P_SCENARIOS = (
 )
 DSV4_SCENARIOS = (
     DSV4_ASYNC_CAM_SCENARIO,
-    DSV4_MEGA_SCENARIO,
+    *DSV4_MEGA_SCENARIOS,
     *DSV4_SYNC_CAMP2P_SCENARIOS,
 )
 DSV4_ATTENTION_RANKS = 8

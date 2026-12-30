@@ -407,7 +407,14 @@ selects the runner when the layer is built.
 | CAMP2P, gate on FFN | Every layer sends its normalized activation and rank-local token IDs, then receives the complete MoE output. |
 | CAMP2P, gate on Attention | Send the activation and top-k IDs/weights, run shared experts on the original rows, yield, receive on the sending stage, then add shared once. FFN runs external routing. Both roles use TP 1. DBO requires Attention DP > 1, two microbatches and speculative decoding disabled. |
 | Async CAM, gate on Attention | Dispatch rank-local rows and routes, run shared experts and yield. The owning microbatch restores the combined result's TP/SP layout before adding shared. The connector-driven FFN executor uses `dynamicQuant=1`. |
-| Async Mega, gate on Attention | Send rows and routes through the shared window. The FFN operator selects the published layer and computes from its MXFP4 expert bank. Attention restores the layout and adds shared experts once. |
+| Async Mega, gate on Attention | Send rows and routes through the shared window. The FFN operator selects the published layer and computes from its MXFP4 expert bank. Recv adds the shared expert once before Attention restores the layout. |
+
+After native weight loading, the NPU Attention runner calls
+`init_from_attention_model(model)` on connectors that provide this hook.
+Other connectors keep their normal `init_afd_connector()` lifecycle.
+For Async Mega, both Flash wrappers expose their shared expert bank through
+`get_mega_shared_weights()` and their local routed bank through
+`get_mega_expert_weights(rank)`. The wrappers own access to the decoder layers.
 
 The common `compute_gate_on_attention` field selects the placement.
 With the gate on Attention, the CAM runners project the local token rows in
@@ -455,8 +462,10 @@ separate from the routed layered executor: W4A8 applies the model's
 The synchronous 2A2F and 8A8F E2E profiles check concurrent serving.
 Async CAM profiles also check answers. The
 [950DT results](../../support.md#ascend-950dt-results) cover the synchronous
-2A2F smoke case and Async Mega 2A2F, including the default-size GSM8K check
-with and without Attention DBO. DSpark, W4A8 and W8A8 still need 910C
+2A2F smoke case and the legacy CANN Async Mega 2A2F runs with and without
+Attention DBO. The bundled DeepGEMM operators use the
+[4A4F test matrix](../../npu/MEGA_QUALIFICATION.md#model-e2e-matrix).
+DSpark, W4A8 and W8A8 still need 910C
 device validation on the current stack. See [E2E testing](e2e_testing.md)
 and the [layered guide](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#w4a8-and-w8a8-layered-gmm).
 

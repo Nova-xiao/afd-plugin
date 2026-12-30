@@ -1,9 +1,5 @@
 # DeepSeek-V4-Flash on A5 with Async Mega
 
-> **A5 operator migration**  The legacy CANN Async Mega service and its
-> qualification commands apply to the upstream `b5454a3a` checkout. This branch
-> removes that native ABI. Framework integration is pending.
-
 Single-host, eight-NPU deployment using `CAMAsyncMegaAFDConnector` and the three
 operators bundled in AFD. The primary example assigns four cards to Attention
 DP4/TP1 and four to FFN EP4. Both roles use eager MRV2; Attention enables DBO,
@@ -36,8 +32,9 @@ retain the site's required HCCL setup when reproducing that environment.
   Initialize CANN in the current shell. These eight-card launch templates
   have no hardware evidence on this pair. The
   [four-card results](../../../../docs/support.md#ascend-950dt-results)
-  cover a different layout.
-- Build both the native extension and OPP following the
+  cover the original CANN operators.
+- Build the DeepGEMM extension with its JIT headers and check the node
+  inventory for URMA following the
   [Mega guide](../../../../docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#build-and-operator-dependencies).
 - Native DeepSeek-V4-Flash checkpoint with MXFP4 routed experts and BF16
   activations. These scripts let the checkpoint select quantization; they do

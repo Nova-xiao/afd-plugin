@@ -26,7 +26,7 @@ def agree_layer_selection(
 ) -> dict[int, int]:
     """Publish preparation outcomes and adopt one layer map on all A/F ranks.
 
-    FFN joins even when weight conversion failed. Every rank reads and
+    Each rank joins even when weight conversion failed. Every rank reads and
     acknowledges the outcomes before raising, so the Store owner cannot exit
     before peers have obtained the original failure.
     """
@@ -71,10 +71,10 @@ def agree_layer_selection(
         raise
     if errors:
         raise RuntimeError(error_message) from preparation_error
-    configs = [entry["layers"] for entry in entries[attn_size:]]
+    configs = [entry["layers"] for entry in entries]
     if any(config != configs[0] for config in configs[1:]):
-        raise ValueError("All Mega FFN ranks must agree on layer IDs")
+        raise ValueError("All Mega Attention and FFN ranks must agree on layer IDs")
     ids = configs[0]
     if not ids or ids[0] < 0 or len(set(ids)) != len(ids):
-        raise ValueError("Mega requires unique nonnegative FFN layer IDs")
+        raise ValueError("Mega requires unique nonnegative layer IDs")
     return {layer: slot for slot, layer in enumerate(ids)}

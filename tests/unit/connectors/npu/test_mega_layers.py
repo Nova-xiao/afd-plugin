@@ -19,9 +19,11 @@ from afd_plugin.connectors.npu.async_mega.mega_weights import (  # noqa: E402
 
 @pytest.fixture
 def startup():
-    def run(ffn_layers, error=None):
+    def run(ffn_layers, error=None, attention_layers=None):
         store = torch.distributed.HashStore()
-        layers = [[]] + ffn_layers
+        layers = [
+            ffn_layers[0] if attention_layers is None else attention_layers
+        ] + ffn_layers
         with ThreadPoolExecutor(max_workers=len(layers)) as pool:
             futures = [
                 pool.submit(
@@ -49,15 +51,21 @@ def startup():
 
 def test_bank_order_matches_sparse_model_layer_mapping(startup):
     weights = {
-        7: tuple([object()] for _ in range(4)),
-        2: tuple([object()] for _ in range(4)),
+        7: ((object(), object()), (object(), object())),
+        2: ((object(), object()), (object(), object())),
     }
     bank = pack_layer_weights(weights)
     attention, ffn = startup([[7, 2]])
     assert attention == ffn == {2: 0, 7: 1}
     for layer, slot in ffn.items():
-        for part in range(4):
-            assert bank[part][slot] is weights[layer][part][0]
+        assert bank[slot] is weights[layer]
+
+
+def test_shared_and_routed_layer_tables_must_match(startup):
+    outcomes = startup([[2, 7]], attention_layers=[2, 8])
+    assert all(
+        isinstance(exc, ValueError) and "must agree" in str(exc) for exc in outcomes
+    )
 
 
 def test_disagreement_between_ffn_ranks_is_rejected(startup):
@@ -86,7 +94,7 @@ def test_weight_conversion_failure_reaches_attention_and_all_ffn_peers(startup):
 
 
 def test_bank_rejects_per_expert_or_missing_projection_lists():
-    with pytest.raises(ValueError, match="stacked expert tensors"):
+    with pytest.raises(ValueError, match="two .* pairs"):
         pack_layer_weights({0: ([object(), object()], [], [], [])})
 
 

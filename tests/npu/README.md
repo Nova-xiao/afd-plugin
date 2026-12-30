@@ -41,11 +41,9 @@ hardware follow-up:
 They use the compact routed-only protocol and do not use the external CAM
 connector, model weights, or shared-expert tensors.
 
-The A5 Mega model E2E matrix requires the legacy CANN runtime at `b5454a3a`.
-See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for precision
-budgets, rank layouts, timing boundaries and E2E reservation commands. The
-[950DT results](../../docs/support.md#ascend-950dt-results) apply to model
-E2E runs. Standalone operator precision and timing require separate evidence.
+See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for 2A2F and 4A4F
+standalone and service checks. The [950DT results](../../docs/support.md#ascend-950dt-results)
+cover the original 2A2F CANN connector.
 
 The second group covers the layered routed-expert operators,
 `gmm_swiglu_quant_v2_layered` (W13) and `grouped_matmul_layered` (W2), which

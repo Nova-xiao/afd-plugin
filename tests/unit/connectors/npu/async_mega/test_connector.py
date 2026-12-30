@@ -4,28 +4,32 @@
 
 from __future__ import annotations
 
+import sys
 import threading
-from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 
 torch = pytest.importorskip("torch")
-pytest.importorskip("vllm")
 
-from torch import Tensor  # noqa: E402
-
+from afd_plugin.config import parse_afd_config  # noqa: E402
+from afd_plugin.connectors.npu import async_mega  # noqa: E402
 from afd_plugin.connectors.npu.async_mega import (  # noqa: E402
     connector as connector_module,
 )
-from afd_plugin.connectors.npu.async_mega.mega_layout import SplitLayout  # noqa: E402
+from tests.unit.fakes.vllm_config import npu_vllm_config  # noqa: E402
 
 
 def _host_connector():
     # The Worker may close the connector while its FFN loop is still running;
     # build the connector without process groups or device buffers.
     connector = object.__new__(connector_module.CAMAsyncMegaAFDConnector)
-    connector.lane = connector_module.MegaLane(group=object(), buffer=SimpleNamespace())
+    connector.lane = connector_module.MegaLane(
+        group=object(), buffer=SimpleNamespace(slots=[])
+    )
     connector.ubatch_tickets = []
     connector.layer_ids = [0]
     connector.layer_slots = {0: 0}
@@ -35,6 +39,8 @@ def _host_connector():
     connector.world_rank = 0
     connector.attn_size, connector.ffn_size = 1, 0
     connector._shutdown_store = torch.distributed.HashStore()
+    connector.lane.buffer.union_store = connector._shutdown_store
+    connector.lane.stream = SimpleNamespace(record_event=_CompletedEvent)
     return connector
 
 
@@ -51,7 +57,7 @@ def host_close(monkeypatch):
     monkeypatch.setattr(
         torch,
         "npu",
-        SimpleNamespace(synchronize=lambda: None, Event=_CompletedEvent),
+        SimpleNamespace(stream=lambda _: nullcontext(), Event=_CompletedEvent),
         raising=False,
     )
     monkeypatch.setattr(
@@ -59,28 +65,18 @@ def host_close(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("attention_ranks", [1, 2, 127, 767])
-def test_stop_word_follows_attention_slots_inside_ffn_control_region(attention_ranks):
-    layout = SplitLayout(attention_ranks, 1, 8, 128, 1024, 1, is_attention=False)
-    # MTE reserves 60 KiB for dumps, followed by 48 KiB of 64-byte peer slots.
-    assert layout.ffn_stop_offset == 60 * 1024 + 64 * attention_ranks
-    assert layout.ffn_stop_offset + 4 <= (60 + 48) * 1024
-
-
 @pytest.mark.parametrize("ready", [False, True])
 def test_mega_stop_requires_every_attention_rank_to_drain(monkeypatch, ready):
     connector = _host_connector()
     connector.world_rank = connector.attn_size = 2
     connector.ffn_size = 1
-    stopped = threading.Event()
-    connector.lane.buffer.stop_idle_ffn = stopped.set
     store = connector._shutdown_store
     monkeypatch.setattr(connector_module, "ATTENTION_DRAIN_TIMEOUT_SECONDS", 0.01)
     store.set("drained/0", "1")
     if ready:
         store.set("drained/1", "1")
         connector.stop_after_attention()
-        assert stopped.is_set()
+        assert not connector.lane.drain_failed
     else:
         with pytest.raises(RuntimeError, match="Attention did not drain"):
             connector.stop_after_attention()
@@ -88,7 +84,7 @@ def test_mega_stop_requires_every_attention_rank_to_drain(monkeypatch, ready):
         store.set("drained/1", "1")
         with pytest.raises(RuntimeError, match="Attention did not drain"):
             connector.stop_after_attention()
-        assert not stopped.is_set()
+        assert connector.lane.drain_failed
 
 
 def test_pending_receive_prevents_publication_of_drain(host_close):
@@ -103,11 +99,55 @@ def test_pending_receive_prevents_publication_of_drain(host_close):
     assert connector.is_initialized
 
 
+@pytest.mark.parametrize("pending_slot", [0, 1])
+def test_close_keeps_ffn_serving_until_both_recvs_complete(
+    host_close, monkeypatch, pending_slot
+):
+    connector = _host_connector()
+    connector.ubatch_tickets = [None, None]
+    store = connector._shutdown_store
+    buffer = connector.lane.buffer
+    buffer.slots = [
+        SimpleNamespace(rows=None, last=_CompletedEvent()) for _ in range(2)
+    ]
+    buffer.slots[pending_slot].last = SimpleNamespace(query=lambda: False)
+    buffer.finish = lambda: pytest.fail("cannot close an active slot")
+    monkeypatch.setattr(connector_module, "CLOSE_DEVICE_TIMEOUT_SECONDS", 0)
+
+    with pytest.raises(RuntimeError, match="device work did not stop"):
+        connector.close()
+
+    assert not store.check(["drained/0"])
+    assert connector.is_initialized
+
+
+def test_close_rejects_acquired_slot_without_a_send_ticket(host_close):
+    connector = _host_connector()
+    connector.lane.buffer.slots = [SimpleNamespace(rows=0, last=None)]
+    with pytest.raises(RuntimeError, match="receive is pending"):
+        connector.close()
+    assert not connector._shutdown_store.check(["drained/0"])
+
+
+def test_close_publishes_drain_with_unused_dbo_slot(host_close):
+    connector = _host_connector()
+    buffer = connector.lane.buffer
+    buffer.slots = [
+        SimpleNamespace(rows=None, last=_CompletedEvent()),
+        SimpleNamespace(rows=None, last=None),
+    ]
+    store = connector._shutdown_store
+    buffer.finish = lambda: None
+    connector.close()
+    assert store.check(["drained/0"])
+    assert not connector.is_initialized
+
+
 def test_no_step_submits_after_close(host_close):
     connector = _host_connector()
-    connector.lane.buffer.destroy = lambda: None
+    connector.lane.buffer.finish = lambda: None
     submitted = []
-    connector.ops = SimpleNamespace(mega_ffn=lambda *args: submitted.append("op"))
+    connector.ops = SimpleNamespace(async_mega_ffn=lambda *args: submitted.append("op"))
 
     connector.execute_next_experts()
     connector.close()
@@ -121,14 +161,14 @@ def test_close_waits_for_the_in_flight_step(host_close):
     op_started = threading.Event()
     op_release = threading.Event()
     events = []
-    connector.lane.buffer.destroy = lambda: events.append("destroy")
+    connector.lane.buffer.finish = lambda: events.append("destroy")
 
     def mega_ffn(*_args):
         op_started.set()
         assert op_release.wait(5)
         events.append("op")
 
-    connector.ops = SimpleNamespace(mega_ffn=mega_ffn)
+    connector.ops = SimpleNamespace(async_mega_ffn=mega_ffn)
     step = threading.Thread(target=connector.execute_next_experts)
     step.start()
     assert op_started.wait(5)
@@ -151,13 +191,13 @@ def test_close_reports_a_step_that_does_not_return(host_close, monkeypatch):
     step_started = threading.Event()
     step_release = threading.Event()
     destroyed = []
-    connector.lane.buffer.destroy = lambda: destroyed.append("destroy")
+    connector.lane.buffer.finish = lambda: destroyed.append("destroy")
 
     def mega_ffn(*_args):
         step_started.set()
         assert step_release.wait(5)
 
-    connector.ops = SimpleNamespace(mega_ffn=mega_ffn)
+    connector.ops = SimpleNamespace(async_mega_ffn=mega_ffn)
     step = threading.Thread(target=connector.execute_next_experts)
     step.start()
     assert step_started.wait(5)
@@ -175,7 +215,7 @@ def test_close_reports_device_work_that_never_completes(host_close, monkeypatch)
     connector = _host_connector()
     monkeypatch.setattr(connector_module, "CLOSE_DEVICE_TIMEOUT_SECONDS", 0.05)
     destroyed = []
-    connector.lane.buffer.destroy = lambda: destroyed.append("destroy")
+    connector.lane.buffer.finish = lambda: destroyed.append("destroy")
 
     class _PendingEvent:
         def query(self):
@@ -190,124 +230,61 @@ def test_close_reports_device_work_that_never_completes(host_close, monkeypatch)
     assert connector.is_initialized
 
 
-class _FakeOps:
-    def __init__(self):
-        self.sent = []
-        self.received = []
-        self.sequence_calls = []
-        self._next_ticket = 0
-
-    @staticmethod
-    def split_sequence(iteration):
-        return (iteration - 1) % 32 + 1
-
-    def atten_send(self, _hidden, _ids, _weights, buffer, _members, sequence, **_kw):
-        self.sent.append((buffer, sequence))
-        self.sequence_calls.append(sequence)
-        self._next_ticket += 1
-        return SimpleNamespace(ticket=self._next_ticket)
-
-    def atten_recv(self, ticket, buffer):
-        self.received.append(ticket)
-        return SimpleNamespace(tensor=ticket.ticket, buffer=buffer)
-
-
-def _attention_connector(num_ubatches=2):
+@pytest.fixture
+def attention_slots(monkeypatch):
     connector = _host_connector()
-    connector.num_ubatches = num_ubatches
-    connector.ubatch_tickets = [None] * num_ubatches
-    connector.ubatch_outputs = [None] * num_ubatches
-    connector._recv_locks = [threading.Lock() for _ in range(num_ubatches)]
-    connector._send_lock = threading.Lock()
-    connector.attn_ranks_per_dp = 1
-    connector.role_rank = 0
-    connector.ops = _FakeOps()
-    return connector
+    slots = {}
+    events = []
 
+    def acquire(stage, rows):
+        slots[stage] = SimpleNamespace(
+            x=torch.empty(rows, 64, dtype=torch.float8_e4m3fn),
+            x_sf=torch.empty(rows, 1, dtype=torch.int16),
+            topk_idx=torch.empty(rows, 6, dtype=torch.int64),
+            topk_weights=torch.empty(rows, 6, dtype=torch.float32),
+        )
+        return slots[stage]
 
-def _send(connector, stage):
-    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=stage, layer_idx=0))
-    connector.send_attn_output(
-        torch.zeros(2, 4),
-        context,
-        topk_ids=torch.zeros(2, 1, dtype=torch.int64),
-        topk_weights=torch.zeros(2, 1),
+    def quantize(states, *, dst_type):
+        return states.to(dst_type), torch.tensor([[[1, 2]]], dtype=torch.uint8)
+
+    def send(buffer, stage, layer):
+        assert layer == 0
+        events.append(("send", stage))
+        return stage
+
+    def recv(buffer, ticket):
+        events.append(("recv", ticket))
+        return slots[ticket].x.float()
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu_dynamic_mx_quant=quantize)
     )
-    return context
+    connector.lane.buffer.acquire = acquire
+    connector.ops = SimpleNamespace(async_attn_send=send, async_attn_recv=recv)
+    return connector, slots, events
 
 
-def test_both_ubatches_share_one_window_and_one_sequence_ring(monkeypatch):
-    connector = _attention_connector()
-    monkeypatch.setattr(connector_module, "dbo_enabled", lambda: True)
-    monkeypatch.setattr(connector_module, "dbo_maybe_run_recv_hook", lambda: None)
-    hooks: list[Callable[[], Tensor]] = []
-    monkeypatch.setattr(connector_module, "dbo_register_recv_hook", hooks.append)
-
-    _send(connector, 0)
-    _send(connector, 1)
-
-    assert connector.ops.sent == [
-        (connector.lane.buffer, 1),
-        (connector.lane.buffer, 2),
-    ]
-    assert len(hooks) == 2
-
-
-def test_receive_hook_and_owner_return_the_same_result_once(monkeypatch):
-    connector = _attention_connector()
-    hooks: list[Callable[[], Tensor]] = []
-    monkeypatch.setattr(connector_module, "dbo_enabled", lambda: True)
-    monkeypatch.setattr(connector_module, "dbo_maybe_run_recv_hook", lambda: None)
-    monkeypatch.setattr(connector_module, "dbo_register_recv_hook", hooks.append)
-
-    _send(connector, 0)
-    hooks[0]()
-
-    first = connector.recv_ffn_output(ubatch_idx=0)
-    second = connector.recv_ffn_output(ubatch_idx=0)
-
-    assert first is second
-    assert len(connector.ops.received) == 1
-
-
-def test_peer_result_is_taken_back_before_the_next_send(monkeypatch):
-    connector = _attention_connector()
-    order = []
-
-    class _Hooks:
-        def __init__(self):
-            self.registered = []
-
-    hooks = _Hooks()
-
-    def register(hook):
-        hooks.registered.append(hook)
-
-    def run_hook():
-        if hooks.registered:
-            order.append("take_back")
-            hooks.registered.pop(0)()
-
-    def send(*args, **kwargs):
-        order.append("send")
-        return _attention_connector_ops_send(connector, *args, **kwargs)
-
-    monkeypatch.setattr(connector_module, "dbo_enabled", lambda: True)
-    monkeypatch.setattr(connector_module, "dbo_maybe_run_recv_hook", run_hook)
-    monkeypatch.setattr(connector_module, "dbo_register_recv_hook", register)
-    connector.ops.atten_send = send
-
-    _send(connector, 0)
-    _send(connector, 1)
-
-    assert order == ["send", "take_back", "send"]
-
-
-def _attention_connector_ops_send(
-    connector, _hidden, _ids, _weights, buffer, _members, sequence, **_kw
-):
-    connector.ops.sent.append((buffer, sequence))
-    return SimpleNamespace(ticket=len(connector.ops.sent))
+@pytest.mark.parametrize("stages", [(0,), (0, 1)])
+def test_mega_send_fills_each_slot_before_receiving(attention_slots, stages):
+    connector, slots, events = attention_slots
+    connector.num_ubatches = len(stages)
+    connector.ubatch_tickets = [None] * len(stages)
+    for i in stages:
+        ctx = SimpleNamespace(metadata=SimpleNamespace(stage_idx=i, layer_idx=0))
+        ids = torch.arange(6, dtype=torch.int32).reshape(1, 6) + i
+        weights = torch.ones(1, 6) * (i + 1)
+        connector.send_attn_output(
+            torch.full((1, 64), float(i)), ctx, topk_ids=ids, topk_weights=weights
+        )
+        assert slots[i].x_sf.view(torch.uint8).tolist() == [[1, 2]]
+        assert torch.equal(slots[i].topk_idx, ids.long())
+        assert torch.equal(slots[i].topk_weights, weights)
+    assert events == [("send", i) for i in stages]
+    for i in reversed(stages):
+        assert torch.all(connector.recv_ffn_output(ubatch_idx=i) == i)
+    with pytest.raises(RuntimeError, match="matching ubatch ticket"):
+        connector.recv_ffn_output(ubatch_idx=0)
 
 
 def test_factory_accepts_standard_mega_constructor_replacement(monkeypatch):
@@ -338,3 +315,170 @@ def test_factory_accepts_standard_mega_constructor_replacement(monkeypatch):
     instance = Factory.create_connector(0, 0, vllm_config(), config)
     assert isinstance(instance, Replacement)
     assert instance.role_rank == 0
+
+
+@pytest.fixture
+def startup_world(monkeypatch):
+    """Connect host ranks through the real startup agreement."""
+    store = torch.distributed.HashStore()
+
+    def init_group(*, store_callback, rank, **kwargs):
+        store_callback(store)
+        return rank
+
+    monkeypatch.setitem(
+        sys.modules,
+        "afd_plugin.distributed.afd_process_group",
+        SimpleNamespace(
+            init_afd_process_group=init_group,
+            DefaultProcessGroupSwitcher=lambda *args: nullcontext(),
+        ),
+    )
+    monkeypatch.setattr(connector_module, "STARTUP_TIMEOUT", timedelta(seconds=5))
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            Stream=lambda: SimpleNamespace(wait_stream=lambda _: None),
+            current_stream=lambda: None,
+        ),
+        raising=False,
+    )
+
+    def start(connectors, attention_model, weights):
+        def initialize(connector):
+            if connector.afd_config.role == "attention":
+                connector.init_from_attention_model(attention_model)
+            else:
+                connector.prepare_layers(weights)
+                connector.init_afd_connector()
+
+        with ThreadPoolExecutor(max_workers=len(connectors)) as pool:
+            futures = [pool.submit(initialize, c) for c in connectors]
+            return [future.exception(timeout=10) for future in futures]
+
+    return start
+
+
+@pytest.fixture
+def bound_layers(monkeypatch):
+    """Capture the layer table each rank actually exports to the operator."""
+    compiled = threading.local()
+    banks = {}
+
+    def compile_kernel(*, arch, shape, topology, attn_ranks_per_dp):
+        compiled.kernel = (arch, shape, topology, attn_ranks_per_dp)
+
+    class Buffer:
+        def __init__(
+            self, group, *, shape, topology, attn_ranks_per_dp, clamp, union_store
+        ):
+            if compiled.kernel != (3510, shape, topology, attn_ranks_per_dp):
+                raise RuntimeError("No compatible kernel")
+            self.rank = group
+            self.geometry = (shape, topology, attn_ranks_per_dp, clamp)
+
+        def bind_weights(self, layers):
+            banks[self.rank] = (*self.geometry, [layer[0][0] for layer in layers])
+
+    ops = SimpleNamespace(
+        MegaShape=lambda *dims: dims,
+        precompile_async=compile_kernel,
+        AsyncMegaBuffer=Buffer,
+    )
+    monkeypatch.setattr(async_mega, "ops", ops, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        f"{async_mega.__name__}.ops.mega.async_mega",
+        SimpleNamespace(CAPACITY=16384),
+    )
+    return banks
+
+
+def _flash_world(model_type, shape, ranks=4):
+    hidden, intermediate, experts, top_k = shape
+    connectors = []
+    for rank in range(2 * ranks):
+        role = "attention" if rank < ranks else "ffn"
+        config = npu_vllm_config(
+            role=role,
+            connector="CAMAsyncMegaAFDConnector",
+            num_attention_ranks=ranks,
+            num_ffn_ranks=ranks,
+            async_dp=True,
+            compute_gate_on_attention=True,
+            enable_dbo=rank < ranks,
+            num_ubatches=2 if rank < ranks else 1,
+        )
+        config.model_config.hf_config = SimpleNamespace(
+            model_type=model_type,
+            hidden_size=hidden,
+            moe_intermediate_size=intermediate,
+            n_routed_experts=experts,
+            num_experts_per_tok=top_k,
+            n_shared_experts=1,
+            expert_dtype="fp4",
+            swiglu_limit=9.0,
+        )
+        config.kernel_config = SimpleNamespace(moe_backend="auto")
+        afd = parse_afd_config(config, validate=False)
+        connectors.append(
+            connector_module.CAMAsyncMegaAFDConnector(
+                rank, rank, config, afd, rank % ranks
+            )
+        )
+    return connectors
+
+
+@pytest.mark.parametrize(
+    "model_type,shape,count",
+    [
+        ("deepseek_v4", (4096, 2048, 256, 6), 43),
+        ("deepseek_v41", (5120, 2304, 384, 6), 40),
+    ],
+)
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_startup_binds_each_roles_experts_in_model_order(
+    startup_world, bound_layers, model_type, shape, count, ranks
+):
+    connectors = _flash_world(model_type, shape, ranks)
+    shared = {i: ((f"shared-{i}", i), (i, i)) for i in reversed(range(count))}
+    routed = {i: ((f"routed-{i}", i), (i, i)) for i in reversed(range(count))}
+    model = SimpleNamespace(get_mega_shared_weights=lambda: shared)
+
+    assert startup_world(connectors, model, routed) == [None] * (2 * ranks)
+    assert all(c.is_initialized for c in connectors)
+    for rank in range(2 * ranks):
+        bank = "shared" if rank < ranks else "routed"
+        assert bound_layers[rank] == (
+            shape,
+            (ranks, ranks),
+            1,
+            9.0,
+            [f"{bank}-{i}" for i in range(count)],
+        )
+
+
+@pytest.mark.parametrize("missing_hook", [False, True])
+def test_shared_weight_failure_reaches_all_ranks_before_binding(
+    startup_world, bound_layers, missing_hook
+):
+    def fail():
+        raise ValueError("invalid shared weight scale")
+
+    connectors = _flash_world("deepseek_v4", (4096, 2048, 256, 6))
+    model = (
+        SimpleNamespace()
+        if missing_hook
+        else SimpleNamespace(get_mega_shared_weights=fail)
+    )
+    errors = startup_world(connectors, model, {0: ((0, 0), (0, 0))})
+    reason = (
+        "must provide get_mega_shared_weights"
+        if missing_hook
+        else "invalid shared weight scale"
+    )
+    for error in errors:
+        assert isinstance(error, RuntimeError)
+        assert "rank 0:" in str(error) and reason in str(error)
+    assert not bound_layers

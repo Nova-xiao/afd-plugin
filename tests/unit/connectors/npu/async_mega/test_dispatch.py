@@ -30,14 +30,15 @@ def test_layout_shards_only_replicated_tokens(
 
 
 @pytest.mark.parametrize("inputs_are_local", [False, True])
-def test_plain_payload_pads_padding_rows_with_distinct_route_ids(inputs_are_local):
-    # 5 real tokens over TP2 pad to 6; rank1's slice (rows 3..5) holds the pad row.
-    layout = dispatch.plain_tp_layout(parent_tokens=5, tp_rank=1, tp_size=2)
-    hidden = torch.arange(10, dtype=torch.float32).reshape(5, 2)
-    weights = torch.arange(10, dtype=torch.float32).reshape(5, 2)
-    ids = torch.zeros((5, 2), dtype=torch.int32)
+@pytest.mark.parametrize("tokens,start", [(5, 3), (1, 1)])
+def test_plain_tp_masks_only_padding_routes(inputs_are_local, tokens, start):
+    # TP rank 1 holds either two real rows and one pad, or just the pad.
+    layout = dispatch.plain_tp_layout(parent_tokens=tokens, tp_rank=1, tp_size=2)
+    hidden = torch.arange(tokens * 2, dtype=torch.float32).reshape(tokens, 2)
+    weights = torch.ones_like(hidden)
+    ids = torch.tensor([[0, 1]] * tokens, dtype=torch.int32)
 
-    rows = slice(3, None) if inputs_are_local else slice(None)
+    rows = slice(start, None) if inputs_are_local else slice(None)
     payload = dispatch.build_mega_dispatch_payload(
         hidden[rows],
         weights[rows],
@@ -46,13 +47,11 @@ def test_plain_payload_pads_padding_rows_with_distinct_route_ids(inputs_are_loca
         inputs_are_local=inputs_are_local,
     )
 
-    assert payload.topk_ids.shape == (3, 2)
-    # The pad row must carry arange(top_k) so each route maps to a distinct slot.
-    assert torch.equal(payload.topk_ids[2], torch.arange(2, dtype=torch.int32))
-    # Real rows keep their (zeroed) route ids.
-    assert torch.equal(payload.topk_ids[:2], torch.zeros((2, 2), dtype=torch.int32))
-    torch.testing.assert_close(payload.hidden_states[:2], hidden[3:])
-    torch.testing.assert_close(payload.topk_weights[:2], weights[3:])
+    torch.testing.assert_close(payload.topk_ids[:-1], ids[start:])
+    assert payload.topk_ids[-1].tolist() == [-1, -1]
+    torch.testing.assert_close(payload.hidden_states[:-1], hidden[start:])
+    torch.testing.assert_close(payload.topk_weights[:-1], weights[start:])
+    assert payload.hidden_states[-1].count_nonzero() == 0
     assert payload.topk_weights[-1].count_nonzero() == 0
 
 

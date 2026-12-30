@@ -498,8 +498,10 @@ event and reuses it for the next call when that slot is free. The stream runs
 the calls in order. Each call scans DP publication flags and selects its layer
 when it starts on the device. During shutdown the worker keeps its loop live
 until `stop_after_attention()` observes all Attention drain acknowledgements.
-It signals idle polls, stops submissions and joins the loop before runner
-shutdown. The [Mega drain protocol](connector_contracts.md#ascend-950-async-mega-shutdown)
+The worker then stops submissions and joins the host loop. Each Attention
+rank also sends a zero ticket to set its device close flag on every FFN rank.
+Queued FFN calls check for work first and return when all four flags are set.
+The [Mega drain protocol](connector_contracts.md#ascend-950-async-mega-shutdown)
 protects queued work and holds the communication windows on failure.
 
 Async eager does not use the synchronous DP-metadata graph cache. Its FULL

@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from types import MethodType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
 import vllm.envs as envs
@@ -59,6 +59,13 @@ if TYPE_CHECKING:
     from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
 
 _AFD_FULLGRAPH_HOOK_MARKER = "_afd_fullgraph_replay_hook_active"
+
+
+@runtime_checkable
+class _AttentionModelInitializer(Protocol):
+    """Optional connector hook for weights available only after model loading."""
+
+    def init_from_attention_model(self, model: torch.nn.Module) -> None: ...
 
 
 @contextmanager
@@ -340,7 +347,11 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         **kwargs,
     ) -> None:
         super().load_model(load_dummy_weights, *args, **kwargs)
-        if not self.connector.is_initialized:
+        if self.connector.is_initialized:
+            return
+        if isinstance(self.connector, _AttentionModelInitializer):
+            self.connector.init_from_attention_model(self.get_model())
+        else:
             self.connector.init_afd_connector()
 
     # Native MRV2 imports its factory by value; scope that binding while

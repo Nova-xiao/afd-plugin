@@ -5,12 +5,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from torch import Tensor
+    from .ops.mega.async_mega import Layer
 
-    LayerWeights = tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor]]
+    LayerWeights = Layer
+
+
+@runtime_checkable
+class MegaAttentionModel(Protocol):
+    def get_mega_shared_weights(self) -> dict[int, LayerWeights]: ...
 
 
 @dataclass(frozen=True)
@@ -21,4 +26,4 @@ class MegaModelSpec:
     intermediate_size: int
     num_experts: int
     top_k: int
-    activation_parameters: tuple[float, float, float]
+    clamp: float
