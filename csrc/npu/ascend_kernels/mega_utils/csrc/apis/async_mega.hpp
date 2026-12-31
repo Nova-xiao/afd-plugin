@@ -17,21 +17,25 @@ namespace deep_gemm::mega_moe::split {
 
 static void register_apis(py::module_& m) {
     py::class_<PeerLinks>(m, "_AsyncLinks", py::module_local())
-        .def(py::init([](const std::string& name, uint32_t rank, bool switched, bool mesh,
+        .def(py::init([](const std::string& name, uint32_t rank, const Geometry& shape, bool switched, bool mesh,
                          const std::vector<std::string>& p2, const std::vector<std::string>& p1) {
-            return PeerLinks(name, rank, kWorld, kAttention, switched, mesh, p2, p1);
+            return PeerLinks(name, rank, 2 * shape.ranks_per_role, shape.ranks_per_role,
+                             switched, mesh, p2, p1);
         }));
     py::class_<Geometry>(m, "_AsyncLayout", py::module_local())
-        .def(py::init([](uint32_t hidden, uint32_t intermediate, uint32_t experts, uint32_t topk) {
-            const Geometry shape{hidden, intermediate, experts, topk};
+        .def(py::init([](uint32_t hidden, uint32_t intermediate, uint32_t experts, uint32_t topk,
+                         uint32_t ranks_per_role) {
+            const Geometry shape{hidden, intermediate, experts, topk, ranks_per_role};
             if (!shape.valid())
                 throw py::value_error("Unsupported AsyncMega dimensions or workspace limits");
             return shape;
         }))
         .def("validate_send_bucket", &validate_send_bucket)
-        .def_property_readonly("sizes", [](const Geometry& shape) {
-            return py::make_tuple(shape.bytes(), shape.a_bytes(), shape.f_bytes<1>(),
-                                  shape.f_bytes<2>(), shape.f_bytes<4>());
+        .def_property_readonly("merge_capacity", &Geometry::merge_capacity)
+        .def("sizes", [](const Geometry& shape, uint32_t width) {
+            DJ_HOST_ASSERT(shape.valid_width(width));
+            return py::make_tuple(shape.bytes(), shape.a_bytes(), shape.f_bytes(width),
+                                  shape.inbox_bytes(), kStart);
         });
     py::class_<Endpoint>(m, "_AsyncEndpoint", py::module_local())
         .def(py::init<const PeerLinks&, float, uint32_t, uint32_t, bool, Geometry>())
@@ -53,17 +57,16 @@ static void register_apis(py::module_& m) {
         .def_readwrite("interleaved", &Endpoint::interleaved)
         .def("ffn", &async_mega_ffn::step, py::arg("serial"), py::arg("receipt"), py::arg("profile") = py::none())
         .def("recv", &async_attn_recv::recv);
-    m.attr("_async_dims") = py::make_tuple(kAttention, kOwners, kSlots, kCapacity, kMaxLayers, kTicketWords);
+    m.attr("_async_dims") = py::make_tuple(kSlots, kCapacity, kMaxLayers, kTicketWords);
     m.attr("_async_profile_words") = kProfileWords;
     m.attr("_async_send_bucket_min_tokens") = kSendBucketMinTokens;
     m.attr("_async_max_mbt") = kMaxMbt;
-    m.attr("_async_merge_capacity") = kMergeCapacity;
     m.attr("_async_return_on_idle") = kReturnOnIdle;
     m.def("_async_ticket", &ticket);
     m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width,
                                    bool dispatch, bool combine, bool profile, bool mesh_urma,
                                    bool bucket, bool mesh_write, bool early_reduce, const Geometry& shape) {
-        DJ_HOST_ASSERT(arch > 0 && valid_width(width));
+        DJ_HOST_ASSERT(arch > 0 && shape.valid_width(width));
         if (bucket)
             validate_send_bucket(shape);
         auto compiler = make_jit(version, root, arch);

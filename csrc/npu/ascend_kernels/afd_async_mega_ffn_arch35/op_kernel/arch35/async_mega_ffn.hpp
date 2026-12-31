@@ -1373,7 +1373,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
                                                  uint32_t interleaved, __gm__ void* channels, __gm__ void* p1_channels, __gm__ void* dispatch_routes,
                                                  __gm__ void* write_routes, uint32_t mesh_aivs, uint32_t p1_aivs,
                                                  uint32_t p1_readers, uint32_t mesh_writers, __gm__ uint64_t* profile) {
-    static_assert(CP == 1 || CP == 2 || CP == 4);
+    static_assert(kGeometry.valid_width(CP));
     asc_init();
     const auto core = static_cast<uint32_t>(block_idx);
     const auto base = local_base(sym);

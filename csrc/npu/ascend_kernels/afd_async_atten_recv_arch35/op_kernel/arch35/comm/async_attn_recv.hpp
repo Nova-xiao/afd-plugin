@@ -111,8 +111,9 @@ __aicore__ inline void reduce_ready_tokens(layout::SymBuffer sym, GM buffer, uin
         return !pending;
     };
     const auto timeout = [&]() __aicore__ {
-        __asc_aicore::printf("Early reduce timeout A=%u slot=%u tag=%llu AIV=%u F=%u,%u,%u,%u\n",
-                             sym.rank_idx, slot, tag, aiv_idx, end[0], end[1], end[2], end[3]);
+        for (uint32_t f = 0; f < kOwners; ++f)
+            __asc_aicore::printf("Early reduce timeout A=%u slot=%u tag=%llu AIV=%u F=%u end=%u\n",
+                                 sym.rank_idx, slot, tag, aiv_idx, f, end[f]);
     };
     if (sub == 0) {
         const uint32_t blocks = ceil_div(count, layout::BLOCK_M);

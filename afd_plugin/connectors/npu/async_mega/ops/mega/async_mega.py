@@ -5,7 +5,7 @@
 # Note: MIT covers this AsyncMega code. See the repository LICENSE.
 # History: 2026-12-30 document AsyncMega source attribution.
 
-"""Single-node 4A4F UBMEM endpoint and two independent DBO slot lifetimes."""
+"""Single-node 2A2F and 4A4F UBMEM endpoint and two independent DBO slot lifetimes."""
 
 import json
 import math
@@ -22,11 +22,12 @@ from .options import (
     AGREEMENT_WORDS,
     OperatorOptions,
     check_agreement,
+    ranks_per_role,
     setup_phase,
     switched_eids,
 )
 
-ATTENTION, OWNERS, SLOTS, CAPACITY, MAX_LAYERS, RECEIPT_WORDS = _C._async_dims
+SLOTS, CAPACITY, MAX_LAYERS, RECEIPT_WORDS = _C._async_dims
 
 
 class MegaShape(NamedTuple):
@@ -39,6 +40,7 @@ class MegaShape(NamedTuple):
 
 
 DEFAULT_SHAPE = MegaShape()
+DEFAULT_TOPOLOGY = (4, 4)
 MAX_GENERATION = (1 << 32) - 1
 DEFAULT_CLAMP = 10.0
 SOURCE_ORDERS = ("contiguous", "interleaved")
@@ -71,7 +73,7 @@ def profile_enabled() -> bool:
 def selected_transport(override: str | None) -> str:
     if override is not None:
         return override
-    default = "urma" if _C._async_merge_capacity > 1 else "mte"
+    default = "urma" if _C._async_max_mbt else "mte"
     return os.environ.get("AFD_DG_COMBINE_TRANSPORT", default)
 
 
@@ -108,7 +110,7 @@ class Slot:
 class AsyncMegaBuffer:
     """Construct collectively, bind packed weights once and drain together.
 
-    Ranks 0..3 serve attention. Ranks 4..7 own equal contiguous expert ranges.
+    Attention ranks come first. FFN ranks own equal contiguous expert ranges.
     A slot has a single host producer. FFN submissions use one stream per F.
     """
 
@@ -117,6 +119,7 @@ class AsyncMegaBuffer:
         group: dist.ProcessGroup,
         *,
         shape: MegaShape = DEFAULT_SHAPE,
+        topology: tuple[int, int] = DEFAULT_TOPOLOGY,
         attn_ranks_per_dp: int = 1,
         clamp: float = DEFAULT_CLAMP,
         union_store: dist.Store | None = None,
@@ -124,15 +127,28 @@ class AsyncMegaBuffer:
         combine_transport: str | None = None,
         dispatch_transport: str | None = None,
     ):
-        if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
-            raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
+        if not 0 <= group.rank() < group.size():
+            raise ValueError("Not a member of the Async Mega HCCL group")
         self.group = group
         self.rank = group.rank()
         self.device = torch.npu.current_device()
         # Agree before registering memory, including on invalid settings. No
         # host collective or environment lookup in Send, FFN or Recv.
         width = attn_ranks_per_dp
-        self.merge_capacity = _C._async_merge_capacity
+        # A different topology may round to the same registration size.
+        # Keep the agreement vector fixed even when one rank rejects its layout.
+        try:
+            ranks = ranks_per_role(topology, width, group.size())
+            if not isinstance(shape, MegaShape) or any(
+                type(n) is not int for n in shape
+            ):
+                raise TypeError("Expected integer MegaShape dimensions")
+            layout = _C._AsyncLayout(*shape, ranks)
+            dimensions = [*topology, width, *shape, *layout.sizes(width)]
+        except (TypeError, ValueError, OverflowError):
+            layout = None
+            dimensions = [0] * (3 + len(MegaShape._fields) + 5)
+        self.merge_capacity = layout.merge_capacity if layout is not None else 0
         dynamic = width == 1 and self.merge_capacity > 1
         self.merge_limit = 1
         if dynamic:
@@ -155,23 +171,11 @@ class AsyncMegaBuffer:
             *_C._async_dims,
             _C._async_send_bucket_min_tokens,
             {"0": 1, "1": 2}.get(profile, 0),
-            width if type(width) is int and width in (1, 2, 4) else 0,
+            *dimensions,
             SOURCE_ORDERS.index(source_order) + 1
             if source_order in SOURCE_ORDERS
             else 0,
         ]
-        # Check dimensions and derived workspace sizes before the first
-        # registration. Equal rounded window sizes can hide different layouts.
-        try:
-            if not isinstance(shape, MegaShape) or any(
-                type(n) is not int for n in shape
-            ):
-                raise TypeError("Expected integer MegaShape dimensions")
-            layout = _C._AsyncLayout(*shape)
-            config.extend((*shape, *layout.sizes))
-        except (TypeError, ValueError, OverflowError):
-            layout = None
-            config.extend([0] * (len(MegaShape._fields) + 5))
         # Always participate, even if one rank has a bad split or rootinfo.
         # Encode faults with the same vector length as a successful setup.
         try:
@@ -196,7 +200,7 @@ class AsyncMegaBuffer:
             "config",
             config,
             "clamp, model dimensions, compiled layout, AFD_DG_FFN_PROFILE, "
-            "attn_ranks_per_dp (1/2/4), "
+            "topology (2A2F or 4A4F matching the group), attn_ranks_per_dp, "
             f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
             f"AsyncMega transports, planes and kernel settings{problem}, "
             f"merge capacity and AFD_DG_MERGE_LIMIT (1..{self.merge_capacity})",
@@ -204,6 +208,7 @@ class AsyncMegaBuffer:
         assert options is not None  # Invalid options fail collective agreement above.
         assert layout is not None
         self.shape = shape
+        self.attention_ranks, self.ffn_ranks = topology
         self.options = options
         backend = group._get_backend(torch.device("npu"))
         if union_store is None:
@@ -216,15 +221,16 @@ class AsyncMegaBuffer:
         self.combine_transport = transport
         self.dispatch_transport = options.dispatch
         self.attn_ranks_per_dp = width
-        self.dp_size = ATTENTION // width
-        self.dp_id = self.rank // width if self.rank < ATTENTION else None
-        self.cp_rank = self.rank % width if self.rank < ATTENTION else None
+        self.dp_size = self.attention_ranks // width
+        self.dp_id = self.rank // width if self.rank < self.attention_ranks else None
+        self.cp_rank = self.rank % width if self.rank < self.attention_ranks else None
         # Identical rootinfo does not guarantee an identical live HCCL graph.
         # Keep the selected links for registration and every Mesh pairing round.
         with setup_phase("links", self._agree):
             links = _C._AsyncLinks(
                 name,
                 self.rank,
+                layout,
                 options.switched_read or options.combine == "urma",
                 bool(options.mesh_readers or options.combine_mesh),
                 p2_eids,
@@ -244,12 +250,12 @@ class AsyncMegaBuffer:
         self.endpoint.set_send_bucket(options.bucket)
         self.endpoint.set_early_reduce(options.early_reduce)
         self.endpoint.interleaved = source_order == "interleaved"
-        if dynamic and self.rank >= ATTENTION:
+        if dynamic and self.rank >= self.attention_ranks:
             self.endpoint.set_merge_limit(self.merge_limit)
         self._init_channels()
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
-            if self.rank < ATTENTION
+            if self.rank < self.attention_ranks
             else []
         )
         self.layers = 0
@@ -369,7 +375,7 @@ class AsyncMegaBuffer:
         # A failed drain is terminal. Only a successful device sync and peer
         # barrier permit reuse of the registered segment and its URMA channels.
         self.closed = True
-        if self.rank < ATTENTION:
+        if self.rank < self.attention_ranks:
             stream = torch.npu.current_stream()
             for s in self.slots:
                 if s.last is not None:

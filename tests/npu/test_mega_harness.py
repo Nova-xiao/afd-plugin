@@ -97,11 +97,34 @@ class MegaCliAndPlanningTests(unittest.TestCase):
             (4096, 2048, 256, 6, 43),
         )
 
+    def test_four_card_precision_and_timing(self) -> None:
+        for performance, width in ((False, 1), (False, 2), (True, 1), (True, 2)):
+            argv = [
+                "mega",
+                "--attention-ranks",
+                "2",
+                "--ffn-ranks",
+                "2",
+                "--tp",
+                str(width),
+            ]
+            if not performance and width == 1:
+                argv.extend(["--check-merge", "--layers", "2", "--iterations", "4"])
+            with (
+                self.subTest(performance=performance, width=width),
+                patch.object(sys, "argv", argv),
+            ):
+                args = mega_common.arguments(performance=performance)
+                self.assertEqual(
+                    (args.attention_ranks, args.ffn_ranks, args.tp), (2, 2, width)
+                )
+
     def test_arguments_rejects_invalid_geometry_and_budgets(self) -> None:
         invalid_cases = (
             ["--attention-ranks", "3", "--tp", "2"],
             ["--attention-ranks", "2"],
             ["--ffn-ranks", "2"],
+            ["--attention-ranks", "2", "--ffn-ranks", "2", "--tp", "4"],
             ["--check-merge", "--tp", "2"],
             ["--check-merge", "--layers", "1"],
             ["--check-merge", "--iterations", "3"],

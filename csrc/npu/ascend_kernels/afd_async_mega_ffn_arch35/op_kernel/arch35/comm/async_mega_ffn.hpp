@@ -26,9 +26,9 @@ __aicore__ inline uint64_t cycle() {
     return 0;
 }
 
-// CP1 packs up to eight physical (rank, slot) lanes in bits 0..23 and
-// their count in bits 24..31. Static CP groups retain their logical queue.
-constexpr uint32_t kLaneBits = 3;
+// CP1 packs one lane index per possible source, followed by the count.
+// Four lanes use 2 bits each, eight use 3. Static groups keep their queue.
+constexpr uint32_t kLaneBits = kLanes == 4 ? 2 : 3;
 constexpr uint32_t kSizeShift = kLaneBits * kLanes;
 static_assert(kLanes == (1u << kLaneBits) && kSizeShift <= 24);
 template <uint32_t CP>

@@ -144,13 +144,13 @@ prefixes:
 
 The [DeepGEMM build](../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
 uses the following environment variables. Apply identical runtime settings
-on all eight ranks before creating the buffer. These are independent of
+on every rank before creating the buffer. These are independent of
 the vLLM service configuration.
 
 | Variable | Default | Scope |
 | --- | --- | --- |
 | `AFD_MAX_MBT` | `32768` | Build-time token budget across both A slots. Accepts 1 to 131072. Each slot rounds half the budget up to a power of two, with a minimum of 4096 rows. Rebuild after changing the budget. |
-| `AFD_DG_MERGE_LIMIT` | `4` | CP1 can claim 1 to 8 ready slots for the same layer. Set 1 to disable merging. CP2 and CP4 use fixed groups. |
+| `AFD_DG_MERGE_LIMIT` | `4` | CP1 can claim 1 to 4 ready slots on 2A2F or 1 to 8 on 4A4F for the same layer. Set 1 to disable merging. CP2 and CP4 use fixed groups. |
 | `AFD_DG_SOURCE_ORDER` | `interleaved` | Read routed rows in interleaved or `contiguous` order. |
 | `AFD_DG_DISPATCH_TRANSPORT` | `urma` | Read attention inputs with URMA READ or `mte`. |
 | `AFD_DG_COMBINE_TRANSPORT` | `urma` | Return directly to the originating A rank using URMA WRITE or `mte`. |

@@ -111,8 +111,9 @@ def arguments(performance: bool) -> argparse.Namespace:
             "--check-routing requires CP1 precision, --uneven and --iterations 1"
         )
     valid = (
-        (args.attention_ranks, args.ffn_ranks) == (4, 4)
+        (args.attention_ranks, args.ffn_ranks) in ((2, 2), (4, 4))
         and args.tp in (1, 2, 4)
+        and args.attention_ranks % args.tp == 0
         and (
             not args.check_merge
             or (
@@ -383,20 +384,22 @@ def direct_control(
             "AFD_DG_EARLY_REDUCE": "0",
         },
     ):
+        topology = (args.attention_ranks, args.ffn_ranks)
         control = ops.AsyncMegaBuffer(
             group,
+            topology=topology,
             shape=ops.MegaShape(
                 args.hidden, args.intermediate, args.experts, args.top_k
             ),
             clamp=args.clamp,
         )
-        ops.precompile_async(arch=3510, shape=control.shape)
+        ops.precompile_async(arch=3510, shape=control.shape, topology=topology)
     control.bind_weights(bank)
     attention = control.rank < args.attention_ranks
     if attention:
         prepare_input(args, control, 0, 0)
         ticket = ops.async_attn_send(control, 0, 0)
-    # All four Sends must be visible for the four limit-one claims on each F.
+    # Every A publishes before each F makes one limit-one claim per A.
     torch.npu.synchronize()
     dist.barrier()
     result = None
@@ -424,9 +427,11 @@ def run(performance: bool) -> int:
         CAPACITY,
         MAX_LAYERS,
         RECEIPT_WORDS,
+        SLOTS,
     )
 
-    limit = ops._C._async_merge_capacity if args.check_merge else 1
+    topology = (args.attention_ranks, args.ffn_ranks)
+    limit = args.attention_ranks * SLOTS if args.check_merge else 1
     os.environ.setdefault("AFD_DG_MERGE_LIMIT", str(limit))
     shape = ops.MegaShape(args.hidden, args.intermediate, args.experts, args.top_k)
     if args.layers > MAX_LAYERS:
@@ -463,7 +468,9 @@ def run(performance: bool) -> int:
         dist.barrier()
     if args.check_reinit:
         store = dist.PrefixStore("reinit", dist.distributed_c10d._get_default_store())
-        first = ops.AsyncMegaBuffer(group, shape=shape, union_store=store, clamp=0.0)
+        first = ops.AsyncMegaBuffer(
+            group, shape=shape, topology=topology, union_store=store, clamp=0.0
+        )
         bank = weight_bank(args, rank)
         first.bind_weights(bank)
         first.finish()
@@ -475,6 +482,7 @@ def run(performance: bool) -> int:
     buffer = ops.AsyncMegaBuffer(
         group,
         shape=shape,
+        topology=topology,
         attn_ranks_per_dp=args.tp,
         clamp=args.clamp,
         union_store=store,
@@ -487,7 +495,9 @@ def run(performance: bool) -> int:
         raise ValueError("--check-routing requires URMA, bucketing and early reduction")
     if buffer.merge_limit != limit:
         raise ValueError(f"This measurement requires AFD_DG_MERGE_LIMIT={limit}")
-    ops.precompile_async(arch=3510, shape=shape, attn_ranks_per_dp=args.tp)
+    ops.precompile_async(
+        arch=3510, shape=shape, topology=topology, attn_ranks_per_dp=args.tp
+    )
     buffer.bind_weights(bank if bank is not None else weight_bank(args, rank))
     config["source_order"] = buffer.source_order
     config["operator_options"] = asdict(buffer.options)

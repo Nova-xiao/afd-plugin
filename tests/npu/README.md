@@ -6,14 +6,14 @@ run in the PR and merge unit-test jobs. Each entry states whether it needs a
 device, a multi-rank launch, or only a host Python environment.
 
 Launch the standalone Mega runners directly with `torchrun` using the [A5 DeepGEMM build](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe).
-See [standalone qualification](../../docs/npu/MEGA_QUALIFICATION.md#deepgemm-4a4f) for their current scope.
+See [standalone qualification](../../docs/npu/MEGA_QUALIFICATION.md#deepgemm-2a2f-and-4a4f) for their current scope.
 
 | File | Needs | Purpose |
 | --- | --- | --- |
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |
 | `afd_async_common.py` | - | Protocol planning, HCCL setup, and four-stage execution |
-| `mega_precision.py`, `mega_performance.py` | A5, torchrun, 8 ranks | DeepGEMM Mega precision and timing |
+| `mega_precision.py`, `mega_performance.py` | A5, torchrun, 4 or 8 ranks | DeepGEMM Mega precision and timing |
 | `mega_common.py`, `mega_reference.py` | - | Mega execution and independent CPU expert reference |
 | `mega_device_guard.py` | Linux, npu-smi | Reserved-card monitoring for Mega model E2E runs |
 | `mega_report.py` | CPU | Standalone timed-round summaries from `result.json` |

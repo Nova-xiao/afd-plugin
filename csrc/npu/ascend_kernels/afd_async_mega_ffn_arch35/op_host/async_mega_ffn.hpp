@@ -19,7 +19,7 @@ static std::string async_mega_ffn_source(const mega_moe::split::Geometry& shape,
     DJ_HOST_ASSERT(!mesh_write || combine);
     DJ_HOST_ASSERT(!mesh_urma || dispatch);
     return fmt::format(R"(
-#define AFD_DG_GEOMETRY {}, {}, {}, {}
+#define AFD_DG_GEOMETRY {}, {}, {}, {}, {}
 #define AFD_DG_EARLY_REDUCE {}
 #define AFD_DG_URMA_DISPATCH {}
 #define AFD_DG_URMA_COMBINE {}
@@ -31,7 +31,7 @@ static std::string async_mega_ffn_source(const mega_moe::split::Geometry& shape,
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_mega_ffn::async_mega_ffn_impl<{}>);
 }}
-)", shape.hidden, shape.intermediate, shape.experts, shape.topk,
+)", shape.hidden, shape.intermediate, shape.experts, shape.topk, shape.ranks_per_role,
     early_reduce ? 1 : 0, dispatch ? 1 : 0, combine ? 1 : 0, mesh_urma ? 1 : 0, mesh_write ? 1 : 0, profile ? 1 : 0, width);
 }
 

@@ -81,18 +81,23 @@ the following from outside the source checkout after installing the wheel.
 from afd_plugin.connectors.npu.async_mega import ops
 
 for shape in (ops.MegaShape(4096, 2048, 256, 6), ops.MegaShape(5120, 2304, 384, 6)):
-    for cp in (1, 2, 4):
-        ops.precompile_async(arch=3510, shape=shape, attn_ranks_per_dp=cp)
+    for topology, widths in (((2, 2), (1, 2)), ((4, 4), (1, 2, 4))):
+        for width in widths:
+            ops.precompile_async(
+                arch=3510, shape=shape, topology=topology, attn_ranks_per_dp=width
+            )
 ```
 
-Pass the same `shape` to `ops.AsyncMegaBuffer(group, shape=shape)` on all
-eight ranks. The dimensions are hidden size, intermediate size, routed expert
-count and TopK. Omitting the shape selects 5120/2304/384/6. The host derives
-the window offsets and the JIT specializes all three kernels from that shape.
-Bind one shared FP8 expert per layer on A and a contiguous quarter of the
-routed FP4 experts on F. The bound table determines the layer count.
+Pass the same `shape`, `topology` and `attn_ranks_per_dp` to
+`ops.AsyncMegaBuffer(group, ...)` on every rank. Defaults are
+5120/2304/384/6 (hidden size, intermediate size, routed experts, TopK),
+`(4, 4)` and 1. One wheel handles both topologies. The host calculates the
+window offsets and specializes all three kernels for each configuration.
+The HCCL group lists A ranks first. Bind one shared FP8 expert per layer
+on A and a contiguous half (2A2F) or quarter (4A4F) of the routed FP4
+experts on each F. The bound table determines the layer count.
 
-The 4A4F operators use two slots per Attention rank. `async_attn_send` publishes the routing
+Both topologies use two slots per Attention rank. `async_attn_send` publishes the routing
 metadata. `async_mega_ffn` pulls the inputs and writes each routed result to
 its source slot. `async_attn_recv` computes the shared expert and reduces
 the returned rows. The [operator settings](../../docs/configuration.md#ascend-950-megamoe-operator-settings)
@@ -102,7 +107,8 @@ three-way URMA split requires a node inventory at `AFD_DG_ROOTINFO`
 
 On CP1 each F can claim ready slots of the same layer across DPs and both
 DBO slots. Post FFN work on one ordered stream per F. A CP1 receipt is a
-contiguous int32 tensor of shape `[8, 5]`, including at merge limit 1.
+contiguous int32 tensor of shape `[4, 5]` on 2A2F or `[8, 5]` on 4A4F,
+including at merge limit 1.
 Each record contains generation, lane, layer, rows and local route count.
 If the first generation is zero, lane -1 means idle and another launch
 is needed. A nonnegative lane with zero generation means close.

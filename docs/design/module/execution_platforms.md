@@ -364,8 +364,10 @@ artifacts already exist.
 On Ascend 950, the [DeepGEMM target](../../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
 builds `_C_afd_async_mega` alongside `_C_ascend`. The former has a separate
 C++20 compilation unit and a packaged device include tree. It uses the same
-generated capacity header for allocation and JIT specialization. The 4A4F
-URMA path stores activations and results on the originating A rank.
+generated capacity header for allocation and JIT specialization. The HCCL group
+contains two A ranks followed by two F ranks, or four of each. The JIT
+specializes all three kernels for the configured rank counts. The URMA
+path stores activations and results on the originating A rank.
 
 The ACLNN build performs the CANN vendor build under `csrc/npu`, builds the PyTorch
 CMake extension, and packages `_cann_ops_custom`. Loading remains lazy:

@@ -67,7 +67,7 @@ struct Endpoint {
         DJ_HOST_ASSERT(!readers || (readers == mesh_aivs && (urma_dispatch || readers == kNumAICores)));
         if (readers)
             urma_dispatch = true;
-        handle.registration->init_mesh_channels(links.mesh, kAttention, readers, writers, exchange);
+        handle.registration->init_mesh_channels(links.mesh, shape.ranks_per_role, readers, writers, exchange);
         mesh_writers = writers;
     }
 
@@ -97,18 +97,18 @@ struct Endpoint {
     }
 
     void set_merge_limit(uint32_t limit) {
-        DJ_HOST_ASSERT(rank >= kAttention && width == 1 && limit >= 1 && limit <= kMergeCapacity);
+        DJ_HOST_ASSERT(rank >= shape.ranks_per_role && width == 1 && limit >= 1 && limit <= shape.merge_capacity());
         merge_limit = limit;
     }
 
     Endpoint(const PeerLinks& plan, float clamp, uint32_t width, uint32_t mesh_readers, bool paired_mte, Geometry geometry):
         rank(plan.rank), width(width), shape(geometry), attention(shape.attention()),
-        links(plan), handle(plan, shape.bytes(), paired_mte ? kAttention : 0),
+        links(plan), handle(plan, shape.bytes(), paired_mte ? shape.ranks_per_role : 0),
         clamp(static_cast<float>(c10::BFloat16(clamp))), mesh_aivs(mesh_readers) {
         DJ_HOST_ASSERT(mesh_readers <= kNumAICores);
         if (paired_mte)
             handle.registration->init_mte_reads();
-        DJ_HOST_ASSERT(valid_width(width));
+        DJ_HOST_ASSERT(shape.valid_width(width));
         DJ_HOST_ASSERT(std::isfinite(clamp) && clamp >= 0);
     }
 
@@ -126,10 +126,10 @@ struct Endpoint {
             DJ_HOST_ASSERT(std::get<0>(*pair).device() == handle.buffer.device());
             DJ_HOST_ASSERT(std::get<1>(*pair).device() == handle.buffer.device());
         }
-        const uint32_t experts = rank < kAttention ? 0 : shape.local();
+        const uint32_t experts = rank < shape.ranks_per_role ? 0 : shape.local();
         const auto l1 = check_weights(first, 2 * shape.intermediate / layout::BLOCK_N, shape.hidden, experts);
         const auto l2 = check_weights(second, shape.hidden / layout::BLOCK_N, shape.intermediate, experts);
-        if (rank < kAttention)
+        if (rank < shape.ranks_per_role)
             return {{}, {}, l1, l2};
         return {l1, l2, {}, {}};
     }
@@ -139,20 +139,20 @@ struct Endpoint {
         std::vector<int64_t> addresses;
         for (const auto& layer : packed) {
             const auto w = weights(layer);
-            if (rank >= kAttention) {
+            if (rank >= shape.ranks_per_role) {
                 for (auto matrix : {w.l1, w.l2}) {
                     addresses.push_back(reinterpret_cast<int64_t>(matrix.data));
                     addresses.push_back(reinterpret_cast<int64_t>(matrix.sf));
                 }
             }
         }
-        if (rank >= kAttention)
+        if (rank >= shape.ranks_per_role)
             pointers = torch::tensor(addresses, torch::TensorOptions().dtype(torch::kInt64)).to(handle.buffer.device());
         layers = packed;
     }
 
     auto inputs(uint32_t slot) const {
-        DJ_HOST_ASSERT(rank < kAttention && slot < kSlots);
+        DJ_HOST_ASSERT(rank < shape.ranks_per_role && slot < kSlots);
         const auto& buf = handle.buffer;
         const auto offset = kStart + slot * attention.num_aligned_bytes;
         return std::make_tuple(
@@ -163,7 +163,7 @@ struct Endpoint {
     }
 
     void check_ticket(uint32_t slot, uint64_t tag) const {
-        DJ_HOST_ASSERT(rank < kAttention && slot < kSlots && generation(tag) > 0);
+        DJ_HOST_ASSERT(rank < shape.ranks_per_role && slot < kSlots && generation(tag) > 0);
         DJ_HOST_ASSERT(layer(tag) < layers.size() && rows(tag) <= kCapacity);
     }
 };

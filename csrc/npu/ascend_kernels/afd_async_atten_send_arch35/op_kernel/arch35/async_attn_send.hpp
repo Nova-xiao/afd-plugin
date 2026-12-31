@@ -21,7 +21,7 @@ using namespace split;
 // A zero ticket is an explicit shutdown after draining, never an empty replay.
 template <uint32_t CP>
 __global__ __vector__ void async_attn_send_impl(layout::SymBuffer sym, uint32_t slot, uint64_t tag) {
-    static_assert(CP == 1 || CP == 2 || CP == 4);
+    static_assert(kGeometry.valid_width(CP));
     asc_init();
     const uint32_t core = block_idx;
     if (tag == 0) {

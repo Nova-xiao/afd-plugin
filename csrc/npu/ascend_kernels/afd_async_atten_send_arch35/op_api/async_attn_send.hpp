@@ -18,7 +18,7 @@ static void send(split::Endpoint& ep, uint32_t slot, uint64_t tag) {
     if (tag != 0)
         ep.check_ticket(slot, tag);
     else
-        DJ_HOST_ASSERT(ep.rank < split::kAttention && slot == 0);
+        DJ_HOST_ASSERT(ep.rank < ep.shape.ranks_per_role && slot == 0);
     launch_async_attn_send(ep.shape, ep.width, ep.address(), slot, tag, ep.send_bucket);
 }
 

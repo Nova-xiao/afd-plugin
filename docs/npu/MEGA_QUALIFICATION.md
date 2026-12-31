@@ -1,16 +1,42 @@
 # A5 async Mega device qualification
 
-## DeepGEMM 4A4F
+## DeepGEMM 2A2F and 4A4F
 
 Use the [A5 build](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
-on eight available devices. Launch from the repository root with a fresh
+on four or eight available devices. Launch from the repository root with a fresh
 output directory for each command. The caller manages device availability.
 These checks default to H5120/I2304/E384/K6 and need no model service.
-All cases use four A ranks followed by four F ranks. `--tp` sets the
-number of A ranks per DP (1, 2 or 4).
+All A ranks precede the F ranks. `--tp` sets the number of A ranks per DP.
+Use the same wheel for both topologies.
+
+| Topology | Processes | A ranks per DP | Experts per F (256 / 384 total) | CP1 receipt |
+| --- | --- | --- | --- | --- |
+| 2A2F | 4 | 1, 2 | 128 / 192 | `[4, 5]` |
+| 4A4F (default) | 8 | 1, 2, 4 | 64 / 96 | `[8, 5]` |
 
 Check the [link requirements and operator settings](../configuration.md#ascend-950-megamoe-operator-settings)
 on every rank. Each result records the selected operator options and compiled slot capacity.
+
+### Four-device checks
+
+Run the two-slot merge, grouped empty-member, routing and timing cases
+with a two-layer bank. The commands below use the V4 Flash dimensions.
+For V4.1 Flash use `--hidden 5120 --intermediate 2304 --experts 384`.
+
+```bash
+unset AFD_DG_MERGE_LIMIT
+four_cards() {
+  torchrun --standalone --nproc-per-node=4 -m "tests.npu.mega_$1" \
+    --attention-ranks 2 --ffn-ranks 2 --layers 2 --uneven \
+    --hidden 4096 --intermediate 2048 --experts 256 "${@:2}"
+}
+four_cards precision --tp 1 --check-merge --tokens 4 --iterations 4 --output results/merge-2a2f
+four_cards precision --tp 2 --empty-member --tokens 8 --iterations 2 --output results/group-2a2f
+four_cards precision --tp 1 --check-routing --tokens 5121 --capacity 8192 --iterations 1 --output results/routing-2a2f
+four_cards performance --tp 1 --tokens 4096 --output results/timing-2a2f
+```
+
+The remaining standalone examples use the default 4A4F topology.
 
 ### Runtime dimensions
 
@@ -60,7 +86,7 @@ precision --tp 2 --tokens 8 --iterations 2 --output results/cp2
 precision --tp 4 --tokens 8 --iterations 2 --empty-member --output results/cp4
 ```
 
-`--check-merge` selects merge limit 8. Its four rounds publish
+`--check-merge` selects merge limit 4 on 2A2F and 8 on 4A4F. Its four rounds publish
 two slots on one DP, one slot per DP, both slots on all DPs, then two
 different layers. All Sends complete before the first claim. Every owner
 must fill each claim up to the limit from one layer. The runner compares
@@ -103,7 +129,7 @@ clamp and one delayed rank before the measured run.
 
 ### Single-slot timing
 
-Use a 4A4F build for these commands. Timing and ordinary CP1 precision
+Timing and ordinary CP1 precision
 select merge limit 1. For 32K, build with `AFD_MAX_MBT=65536` and set
 both `--tokens` and `--capacity` to 32768.
 

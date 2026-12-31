@@ -30,7 +30,7 @@ constexpr uint32_t kOrdinalBits = kBucketOrdinalBits;
 constexpr uint32_t kOrdinalMask = kBucketOrdinalMask;
 constexpr uint32_t kMasked = ~0u;
 static_assert(kNumAIVs == 2 * kWarp && kExperts <= kThreads && kThreads == 512);
-static_assert(kOwners == 4 && kExpertsPerCore * kNumAIVs == kExperts);
+static_assert(kExpertsPerCore * kNumAIVs == kExperts);
 static_assert(kRoutes <= kOrdinalMask && kExperts < (1u << (32 - kOrdinalBits)));
 constexpr uint32_t kScratchWords = 2 * kGrid;
 static_assert(kScratchWords * sizeof(uint32_t) <= uint64_t{kRoutes} * kHidden * sizeof(uint16_t));
@@ -203,8 +203,9 @@ __aicore__ __forceinline__ void build_metadata(layout::SymBuffer sym, uint32_t s
 
     const auto f0 = inbox<CP>(peer(sym, kAttention), lane);
     const auto f1 = inbox<CP>(peer(sym, kAttention + 1), lane);
-    const auto f2 = inbox<CP>(peer(sym, kAttention + 2), lane);
-    const auto f3 = inbox<CP>(peer(sym, kAttention + 3), lane);
+    // Keep the SIMT call signature fixed without looking up absent peers on 2A2F.
+    const auto f2 = kOwners == 4 ? inbox<CP>(peer(sym, kAttention + 2), lane) : nullptr;
+    const auto f3 = kOwners == 4 ? inbox<CP>(peer(sym, kAttention + 3), lane) : nullptr;
     asc_vf_call<prefix>(threads, scratch, work, core, f0, f1, f2, f3);
     constexpr uint32_t kScanned = 10;
     asc_sync_inter_arrive(PIPE_V, kScanned);

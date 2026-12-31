@@ -5,7 +5,7 @@
 # Note: Adapted from DeepGEMM-Ascend. See SOURCE_NOTES.md for the upstream MIT notice.
 # History: 2026-12-30 document AsyncMega source attribution.
 
-"""Asynchronous 4A4F MegaMoE operators on Ascend."""
+"""Asynchronous 2A2F and 4A4F MegaMoE operators on Ascend."""
 
 from pathlib import Path
 
@@ -28,6 +28,7 @@ from .mega.async_attn_recv import async_attn_recv
 from .mega.async_attn_send import async_attn_send
 from .mega.async_mega import (
     DEFAULT_SHAPE,
+    DEFAULT_TOPOLOGY,
     AsyncMegaBuffer,
     MegaShape,
     Ticket,
@@ -35,7 +36,7 @@ from .mega.async_mega import (
     selected_transport,
 )
 from .mega.async_mega_ffn import async_mega_ffn
-from .mega.options import OperatorOptions
+from .mega.options import OperatorOptions, ranks_per_role
 
 __version__ = "0.1.6+afd.fd5d22d"
 _ROOT = str(Path(_C.__file__).resolve().parent / "_mega_jit")
@@ -63,11 +64,13 @@ def precompile_async(
     *,
     arch: int,
     shape: MegaShape = DEFAULT_SHAPE,
+    topology: tuple[int, int] = DEFAULT_TOPOLOGY,
     attn_ranks_per_dp: int = 1,
     combine_transport: str | None = None,
     dispatch_transport: str | None = None,
 ) -> dict[str, Path]:
-    """Build the 4A4F kernels without creating a process group or loading an ELF."""
+    """Build kernels for one topology without a process group or ELF load."""
+    ranks = ranks_per_role(topology, attn_ranks_per_dp)
     options = OperatorOptions.resolve(
         dispatch_transport, selected_transport(combine_transport)
     )
@@ -85,6 +88,6 @@ def precompile_async(
             options.bucket,
             bool(options.combine_mesh),
             options.early_reduce,
-            _C._AsyncLayout(*shape),
+            _C._AsyncLayout(*shape, ranks),
         ).items()
     }

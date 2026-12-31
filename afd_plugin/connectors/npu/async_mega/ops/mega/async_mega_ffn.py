@@ -9,7 +9,7 @@
 
 import torch
 
-from .async_mega import ATTENTION, AsyncMegaBuffer
+from .async_mega import AsyncMegaBuffer
 
 
 def async_mega_ffn(
@@ -24,7 +24,7 @@ def async_mega_ffn(
     records. Idle and close returns only initialize the first three profile words.
     """
     buffer.check_active()
-    if buffer.rank < ATTENTION:
+    if buffer.rank < buffer.attention_ranks:
         raise ValueError("Only F ranks may post FFN work")
     stream = torch.npu.current_stream()
     if buffer.consumer is not None and buffer.consumer != stream.npu_stream:

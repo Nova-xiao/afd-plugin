@@ -3,7 +3,7 @@
 > **A5 operator migration**  The legacy CANN Async Mega service and its
 > qualification commands apply to the upstream `b5454a3a` checkout. This branch
 > removes that native ABI. Only [standalone DeepGEMM operators](npu/MEGA_QUALIFICATION.md)
-> are available for Async Mega on 4A4F. Framework integration is pending.
+> cover Async Mega on 2A2F and 4A4F. Framework integration is pending.
 
 AFD is experimental. Registration and accepted configuration do not establish
 hardware qualification; evidence below is scoped to its model, topology and

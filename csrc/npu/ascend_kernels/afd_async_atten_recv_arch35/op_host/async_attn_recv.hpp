@@ -16,14 +16,14 @@ namespace deep_gemm {
 
 static std::string async_attn_recv_source(const mega_moe::split::Geometry& shape, uint32_t width, bool early_reduce) {
     return fmt::format(R"(
-#define AFD_DG_GEOMETRY {}, {}, {}, {}
+#define AFD_DG_GEOMETRY {}, {}, {}, {}, {}
 #define AFD_DG_EARLY_REDUCE {}
 #include <deep_gemm/async_attn_recv.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_attn_recv::async_attn_recv_impl<{}>);
 }}
-)", shape.hidden, shape.intermediate, shape.experts, shape.topk,
+)", shape.hidden, shape.intermediate, shape.experts, shape.topk, shape.ranks_per_role,
     early_reduce ? 1 : 0, width);
 }
 

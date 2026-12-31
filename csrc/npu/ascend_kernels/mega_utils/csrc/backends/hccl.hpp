@@ -281,7 +281,7 @@ private:
         group_name(links.name), comm(links.comm), rank_idx(links.rank),
         num_ranks(links.world), num_bytes(num_bytes), paired_attention(paired_attention) {
         if (paired_attention) {
-            DJ_HOST_ASSERT(num_ranks == 8 && paired_attention == 4);
+            DJ_HOST_ASSERT(num_ranks == 2 * paired_attention);
             alternate.resize(num_ranks);
         }
         DJ_ACL_CHECK(aclrtMalloc(&buffer, num_bytes, ACL_MEM_MALLOC_HUGE_FIRST));

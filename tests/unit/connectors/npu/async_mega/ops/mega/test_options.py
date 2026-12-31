@@ -30,6 +30,31 @@ def clean_settings(monkeypatch):
             monkeypatch.delenv(name)
 
 
+@pytest.mark.parametrize("ranks,width", [(2, 1), (2, 2), (4, 1), (4, 2), (4, 4)])
+def test_precompile_and_buffer_select_the_same_topology(options, ranks, width):
+    topology = (ranks, ranks)
+    assert options.ranks_per_role(topology, width) == ranks
+    assert options.ranks_per_role(topology, width, world=2 * ranks) == ranks
+
+
+@pytest.mark.parametrize(
+    "topology,width,world",
+    [
+        ((2, 4), 2, 6),
+        ((4, 2), 2, 6),
+        ((3, 3), 1, 6),
+        ((2, 2), 4, 4),
+        ((2, 2), 1, 8),
+        ((4, 4), 1, 4),
+        ((4, 4), 3, 8),
+        ((2, 2), 0, 4),
+    ],
+)
+def test_reject_inconsistent_group_geometry(options, topology, width, world):
+    with pytest.raises(ValueError):
+        options.ranks_per_role(topology, width, world)
+
+
 def test_default_and_partial_splits_are_independent(options, monkeypatch):
     default = options.OperatorOptions.resolve(None, "urma")
     assert (default.dispatch, default.dispatch_mesh, default.dispatch_p1) == (
@@ -93,14 +118,18 @@ def inventory(monkeypatch, tmp_path):
     return path, cards
 
 
-def test_endpoint_order_is_irrelevant_but_membership_must_match(options, inventory):
+@pytest.mark.parametrize("world,devices", [(4, 4), (4, 8), (8, 8)])
+def test_endpoint_order_is_irrelevant_but_membership_must_match(
+    options, inventory, world, devices
+):
     path, cards = inventory
+    cards = cards[:devices]
     routes = options.OperatorOptions.resolve(None, "urma")
 
     def agreement():
         path.write_text(json.dumps({"rank_list": cards}))
-        p2, p1 = options.switched_eids(routes, 8)
-        assert len(p2) == len(p1) == 8
+        p2, p1 = options.switched_eids(routes, world)
+        assert len(p2) == len(p1) == devices
         assert bytes.fromhex("00" * 15 + "01") in p1
         return routes.agreement(p2, p1)
 

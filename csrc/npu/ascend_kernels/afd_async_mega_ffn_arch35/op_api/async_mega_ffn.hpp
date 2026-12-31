@@ -16,10 +16,10 @@ namespace deep_gemm::mega_moe::async_mega_ffn {
 
 static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch::Tensor>& receipt,
                  const std::optional<torch::Tensor>& profile) {
-    DJ_HOST_ASSERT(ep.handle.registration && ep.rank >= split::kAttention && serial > 0 && !ep.layers.empty());
+    DJ_HOST_ASSERT(ep.handle.registration && ep.rank >= ep.shape.ranks_per_role && serial > 0 && !ep.layers.empty());
     if (receipt) {
         DJ_HOST_ASSERT(receipt->device() == ep.handle.buffer.device() && receipt->scalar_type() == torch::kInt32);
-        const auto records = ep.width == 1 ? split::kMergeCapacity : 1u;
+        const auto records = ep.width == 1 ? ep.shape.merge_capacity() : 1u;
         DJ_HOST_ASSERT(receipt->is_contiguous() && receipt->numel() == records * split::kTicketWords);
     }
     if (profile) {

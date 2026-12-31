@@ -22,6 +22,20 @@ _DEFAULT_P1 = 6
 _DIGEST_BYTES = 16
 
 
+def ranks_per_role(
+    topology: tuple[int, int], width: int, world: int | None = None
+) -> int:
+    """Validate one symmetric A-then-F group before choosing a JIT variant."""
+    if topology not in ((2, 2), (4, 4)) or any(type(n) is not int for n in topology):
+        raise ValueError("Async Mega requires (2, 2) or (4, 4) Attention and FFN ranks")
+    attention, ffn = topology
+    if world is not None and attention + ffn != world:
+        raise ValueError("Async Mega topology must match the HCCL group size")
+    if type(width) is not int or width <= 0 or attention % width:
+        raise ValueError("attn_ranks_per_dp must divide the Attention rank count")
+    return attention
+
+
 def _integer(name: str, default: int, low: int, high: int) -> int:
     raw = os.environ.get(name, str(default))
     if raw not in {str(i) for i in range(low, high + 1)}:

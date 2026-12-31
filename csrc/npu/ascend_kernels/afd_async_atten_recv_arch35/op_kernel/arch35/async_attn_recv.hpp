@@ -567,13 +567,13 @@ template <uint32_t CP>
 __global__ __mix__(1, 2) void async_attn_recv_impl(layout::SymBuffer sym, uint32_t slot, uint64_t tag,
                                                   layout::Weights weights, float clamp,
                                                   __gm__ bfloat16_t* output) {
-    static_assert(CP == 1 || CP == 2 || CP == 4);
+    static_assert(kGeometry.valid_width(CP));
     asc_init();
     const auto core = static_cast<uint32_t>(block_idx);
     const auto buffer = local_base(sym) + slot_offset(slot);
     const uint32_t count = rows(tag);
     // A partial replay can leave this member empty. It still owns a ticket
-    // until all four F ranks acknowledge the published zero counts.
+    // until all F ranks acknowledge the published zero counts.
     if (!count) {
         if ASCEND_IS_AIV {
             if (core == 0 && asc_get_sub_block_id() == 0)
